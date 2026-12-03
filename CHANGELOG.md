@@ -4,6 +4,9 @@ All notable changes to Macget. Format follows [Keep a Changelog](https://keepach
 
 ## [Unreleased]
 
+### Fixed
+- **Out-of-range thread settings in `settings.json` are clamped on load.** The default connection count and max concurrent downloads now stay within 1–16 when decoded, matching what the Settings UI allows.
+
 ## [1.4.0] — 2026-10-12
 
 Connection bonding, a tuned BitTorrent engine, and a menu bar presence.

@@ -1,17 +1,17 @@
 // MacGet media capture — FIREFOX ONLY. Never packaged for Chrome.
 //
 // Loaded after shared/background.js, in the same global scope, so it can call
-// the core helpers directly (sendToMacget, recordHistory, flashBadge, notify,
-// getConfig, breakerAllows, recentByUrl, cookieHeaderFor, hostnameOf).
+// the core helpers directly (sendToMacget, recordHistory, flashBadge,
+// getConfig, passGate, cookieHeaderFor, hostnameOf).
 //
-// It registers itself through the core's extension points rather than the core
-// branching on a media kind:
+// It registers itself through the core's two extension points rather than the
+// core branching on a media kind:
 //
 //   MACGET_EXTRA_DEFAULTS   extra settings keys getConfig() should read
-//   MACGET_MENUS            context menu entries, appended before installMenus()
-//   MACGET_MENU_HANDLERS    id -> click handler
 //   MACGET_MESSAGE_HANDLERS type -> onMessage handler
-//   MACGET_TAB_CLEANUP      per-tab teardown
+//
+// Context menus, tab teardown and notifications exist only for this module, so
+// they live here too: the core requests none of those permissions.
 //
 // The core has no media-shaped seam and no idea this file exists. That is
 // deliberate: the Chrome package must contain no extraction code, and absence
@@ -54,27 +54,82 @@ try {
   console.warn("MacGet: webRequest sniffing unavailable:", e && e.message);
 }
 
-globalThis.MACGET_TAB_CLEANUP.push((tabId) => sniffedByTab.delete(tabId));
+// ---- tab teardown, notifications, context menus -----------------------------
+
+api.tabs.onRemoved.addListener((tabId) => sniffedByTab.delete(tabId));
+
+async function notify(title, message) {
+  if (!api.notifications) return;
+  try {
+    await api.notifications.create({
+      type: "basic",
+      iconUrl: api.runtime.getURL("icons/icon-128.png"),
+      title,
+      message,
+    });
+  } catch (_) {}
+}
+
+const MENUS = [
+  { id: "macget-media", title: "Download media with MacGet", contexts: ["video", "audio"] },
+  { id: "macget-page", title: "Send this page's video to MacGet", contexts: ["page"] },
+];
+
+/**
+ * Firefox's contextMenus.removeAll returns a Promise and ignores the callback;
+ * Chrome's takes a callback. Handle both and guard against running twice.
+ */
+function installMenus() {
+  if (!api.contextMenus) return;
+  let created = false;
+  const create = () => {
+    if (created) return;
+    created = true;
+    for (const m of MENUS) {
+      try { api.contextMenus.create(m); } catch (_) {}
+    }
+  };
+  try {
+    const pending = api.contextMenus.removeAll(create);
+    if (pending && typeof pending.then === "function") pending.then(create, create);
+  } catch (_) {
+    create();
+  }
+}
+
+api.runtime.onInstalled.addListener(installMenus);
+if (api.runtime.onStartup) api.runtime.onStartup.addListener(installMenus);
+
+if (api.contextMenus) {
+  api.contextMenus.onClicked.addListener(async (info, tab) => {
+    if (info.menuItemId !== "macget-media" && info.menuItemId !== "macget-page") return;
+    const tabId = tab && tab.id != null ? tab.id : undefined;
+    await captureMedia(info.pageUrl, { title: tab && tab.title, tabId });
+  });
+}
 
 // ---- capture ----------------------------------------------------------------
 
 /**
  * Send one page to Macget for extraction.
  *
- * Carries its own dedupe / breaker / history / notify wrapper rather than
- * sharing the core's captureURL. The duplication is the point: it keeps every
- * media-specific line inside this file.
+ * Carries its own history / notify wrapper. The duplication is the point: it
+ * keeps every media-specific line inside this file.
  */
 async function captureMedia(pageUrl, { title, tabId } = {}) {
   if (!isCapturable(pageUrl)) {
     return { ok: false, error: "MacGet can only download http and https links." };
   }
 
-  const now = Date.now();
-  if (!(await breakerAllows(now))) {
-    return { ok: false, error: "Capture is off — too many downloads at once." };
+  const gate = await passGate(pageUrl);
+  if (!gate.allow) {
+    return {
+      ok: false,
+      error: gate.reason === "duplicate"
+        ? "Already sent to MacGet a moment ago."
+        : "Too many downloads at once. Try again in a few seconds.",
+    };
   }
-  recentByUrl.set(pageUrl, now);
 
   const host = hostnameOf(pageUrl);
   const cookie = await cookieHeaderFor(pageUrl);
@@ -114,24 +169,12 @@ async function captureMedia(pageUrl, { title, tabId } = {}) {
   return {
     ok: false,
     error: result.error
-      ? "MacGet isn't connected. Turn on Browser integration in Macget → Settings."
-      : "Macget refused the download.",
+      ? "MacGet isn't connected. Turn on Browser integration in MacGet → Settings."
+      : "MacGet didn't take it. Turn on Download videos in MacGet → Settings.",
   };
 }
 
 // ---- registration -----------------------------------------------------------
-
-globalThis.MACGET_MENUS.push(
-  { id: "macget-media", title: "Download media with MacGet", contexts: ["video", "audio"] },
-  { id: "macget-page", title: "Send this page's video to MacGet", contexts: ["page"] }
-);
-
-Object.assign(globalThis.MACGET_MENU_HANDLERS, {
-  "macget-media": (info, tab, tabId) =>
-    captureMedia(info.pageUrl, { title: tab && tab.title, tabId }),
-  "macget-page": (info, tab, tabId) =>
-    captureMedia(info.pageUrl, { title: tab && tab.title, tabId }),
-});
 
 Object.assign(globalThis.MACGET_MESSAGE_HANDLERS, {
   "macget-media": (msg, sender, sendResponse, tabId) => {

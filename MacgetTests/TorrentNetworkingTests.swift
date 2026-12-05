@@ -73,4 +73,22 @@ final class TorrentNetworkingTests: XCTestCase {
         let a = args()
         XCTAssertFalse(a.contains { $0.hasPrefix("--peer-id-prefix") || $0.hasPrefix("--peer-agent") || $0.hasPrefix("--user-agent") })
     }
+
+    // MARK: Tracker list
+
+    /// A thin list starves peer discovery on poorly-seeded torrents. Keep a
+    /// solid set across UDP and HTTP(S), so a network that blocks UDP still
+    /// reaches some.
+    func test_bundledTrackerListIsSubstantialAndMixed() {
+        let list = TorrentTrackers.bundled
+        XCTAssertGreaterThanOrEqual(list.count, 18)
+        XCTAssertLessThanOrEqual(list.count, 30)
+        XCTAssertTrue(list.contains { $0.hasPrefix("udp://") })
+        XCTAssertTrue(list.contains { $0.hasPrefix("http://") || $0.hasPrefix("https://") })
+        XCTAssertTrue(list.contains("udp://tracker.opentrackr.org:1337/announce"))
+    }
+
+    func test_privateTorrentsStillGetNoTrackers() {
+        XCTAssertNil(TorrentTrackers.option(isPrivate: true, enabled: true))
+    }
 }

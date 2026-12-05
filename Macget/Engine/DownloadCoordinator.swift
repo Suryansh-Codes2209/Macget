@@ -1185,7 +1185,10 @@ actor DownloadCoordinator {
         } catch is CancellationError {
             // Paused/cancelled during the restart — caller already set status.
         } catch {
-            await fail(with: error)
+            // Same triage as a first run: a pause surfacing as
+            // `URLError.cancelled` is not a failure, and a stall waits to retry.
+            // `didRestartForValidatorChange` is already set, so this can't loop.
+            await handleRunError(error)
         }
     }
 

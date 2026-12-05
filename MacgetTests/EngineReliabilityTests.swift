@@ -41,6 +41,37 @@ final class NoRangeFlakyURLProtocol: URLProtocol {
     override func stopLoading() {}
 }
 
+/// First HEAD advertises Range + an ETag; every ranged GET answers 200 (the
+/// file "changed"), which triggers the coordinator's restart-from-scratch.
+/// Later HEADs answer only after `laterHeadDelay`, holding the restart in its
+/// probe so a pause can land there.
+final class ValidatorChangeURLProtocol: URLProtocol {
+    nonisolated(unsafe) static let tally = RequestTally()
+    nonisolated(unsafe) static var laterHeadDelay: TimeInterval = 3
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let total = 1_000_000
+        let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+                                   headerFields: ["Content-Length": String(total), "Accept-Ranges": "bytes", "ETag": "\"v1\""])!
+        if request.httpMethod == "HEAD" {
+            Self.tally.recordHead()
+            let delay = Self.tally.headCount == 1 ? 0 : Self.laterHeadDelay
+            DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [self] in
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            return
+        }
+        Self.tally.recordGet()
+        client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
 /// Coordinator-level reliability tests: transient failures must not fail a
 /// download. Reuses `PacedRangeURLProtocol` (EndgameStressTests) as the server.
 final class EngineReliabilityTests: XCTestCase {
@@ -198,5 +229,34 @@ final class EngineReliabilityTests: XCTestCase {
         XCTAssertEqual(out.status, .completed, "single-stream blip failed the download: \(out.error ?? "nil")")
         XCTAssertEqual(NoRangeFlakyURLProtocol.tally.getCount, 3)
         XCTAssertEqual(try? Data(contentsOf: dir.appendingPathComponent("f.bin")), NoRangeFlakyURLProtocol.body)
+    }
+
+    // MARK: restartFromScratch honours a pause
+
+    /// A pause that lands while the validator-change restart is re-probing
+    /// surfaces as `URLError.cancelled`; that is a pause, not a failure.
+    func test_pauseDuringRestartFromScratchIsNotAFailure() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        ValidatorChangeURLProtocol.tally.reset()
+        let c = URLSessionConfiguration.ephemeral
+        c.protocolClasses = [ValidatorChangeURLProtocol.self]
+        let log = CoordinatorStateLog()
+        let coord = DownloadCoordinator(
+            download: Download(url: URL(string: "https://changed.example.com/f.bin")!, destinationFolder: dir,
+                               filename: "f.bin", threadCount: 1),
+            session: URLSession(configuration: c),
+            hostCapStore: HostCapStore(fileURL: dir.appendingPathComponent("caps.json")),
+            onStateChange: { await log.add($0) }, onSnapshot: { _ in })
+        await coord.start()
+        for _ in 0..<50 where ValidatorChangeURLProtocol.tally.headCount < 2 {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertEqual(ValidatorChangeURLProtocol.tally.headCount, 2, "precondition: restart never re-probed")
+        await coord.pause()
+        let states = await log.states.map(\.status)
+        let out = await coord.currentDownload
+        XCTAssertFalse(states.contains(.failed), "pause during restart reported a failure: \(states)")
+        XCTAssertEqual(out.status, .paused)
     }
 }

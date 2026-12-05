@@ -1077,25 +1077,31 @@ actor DownloadCoordinator {
         await onStateChange(download)
     }
 
+    /// A deny-list, not an allow-list: only errors that a retry can never fix are
+    /// permanent. Everything else — DNS hiccups (`cannotFindHost`), a TLS
+    /// handshake cut short (`secureConnectionFailed`), a cellular `dataNotAllowed`
+    /// blip, a mangled body — retries. The old allow-list turned every unlisted
+    /// transient code into a whole-download failure that Resume then completed.
     static func isRetryable(_ error: Error) -> Bool {
         let nsErr = error as NSError
         if nsErr.domain == NSURLErrorDomain {
             switch nsErr.code {
-            case NSURLErrorTimedOut,
-                 NSURLErrorCannotConnectToHost,
-                 NSURLErrorNetworkConnectionLost,
-                 NSURLErrorNotConnectedToInternet,
-                 NSURLErrorDNSLookupFailed,
-                 NSURLErrorResourceUnavailable,
-                 NSURLErrorRequestBodyStreamExhausted,
-                 NSURLErrorZeroByteResource,
-                 // Server killed an in-flight response (e.g. Cloudflare Worker
-                 // execution-time limit). Worth one more attempt.
-                 NSURLErrorCannotParseResponse,
-                 NSURLErrorBadServerResponse:
-                return true
-            default:
+            case NSURLErrorBadURL,
+                 NSURLErrorUnsupportedURL,
+                 NSURLErrorUserAuthenticationRequired,
+                 NSURLErrorUserCancelledAuthentication,
+                 NSURLErrorServerCertificateHasBadDate,
+                 NSURLErrorServerCertificateUntrusted,
+                 NSURLErrorServerCertificateHasUnknownRoot,
+                 NSURLErrorServerCertificateNotYetValid,
+                 NSURLErrorClientCertificateRejected,
+                 NSURLErrorClientCertificateRequired,
+                 NSURLErrorFileDoesNotExist,
+                 NSURLErrorNoPermissionsToReadFile,
+                 NSURLErrorCancelled:
                 return false
+            default:
+                return true
             }
         }
         return true
@@ -1128,12 +1134,7 @@ actor DownloadCoordinator {
         }
         let nsErr = error as NSError
         if nsErr.domain == NSURLErrorDomain {
-            switch nsErr.code {
-            case NSURLErrorBadURL, NSURLErrorUnsupportedURL:
-                return true
-            default:
-                return !isRetryable(error)
-            }
+            return !isRetryable(error)
         }
         return false
     }

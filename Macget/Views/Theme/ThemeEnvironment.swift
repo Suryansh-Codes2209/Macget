@@ -38,6 +38,7 @@ struct ThemedRoot: ViewModifier {
     let palette: ThemePalette
     @AppStorage(AppearanceOverride.storageKey) private var appearanceRaw = AppearanceOverride.system.rawValue
     @Environment(\.colorScheme) private var systemScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var override: AppearanceOverride { AppearanceOverride(rawValue: appearanceRaw) ?? .system }
 
@@ -47,6 +48,7 @@ struct ThemedRoot: ViewModifier {
         return content
             .preferredColorScheme(override.colorScheme)
             .environment(\.theme, theme)
+            .environment(\.motion, Motion(reduceMotion: reduceMotion))
             .tint(theme.ink)
     }
 }

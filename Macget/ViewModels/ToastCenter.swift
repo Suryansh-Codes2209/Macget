@@ -29,6 +29,9 @@ final class ToastCenter {
     }
 
     func rowsChanged(_ rows: [DownloadRowItem]) {
+        // An empty list is "not loaded yet", not a baseline: the window asks
+        // before the engine has read the queue.
+        if completedIDs == nil, rows.isEmpty { return }
         let nowDone = Set(rows.filter { $0.status == .completed }.map(\.id))
         defer { completedIDs = nowDone }
         guard let before = completedIDs else { return }

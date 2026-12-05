@@ -261,6 +261,17 @@ final class DownloadListViewModel {
         }
     }
 
+    #if DEBUG
+    /// Fills the list with sample rows for `-MacgetDemoData YES`, without the
+    /// engine. Nothing is persisted.
+    func loadDemo(_ items: [DownloadRowItem]) {
+        allRows = items
+        rows = filtered(items)
+        totalSpeed = items.filter { $0.status == .downloading && !$0.isSeeding }.reduce(0) { $0 + $1.speedBytesPerSec }
+        linkTotals = LinkStat.aggregate(items.filter { $0.status == .downloading }.map(\.links))
+    }
+    #endif
+
     func filterRefreshed() {
         rebuildRows()
     }

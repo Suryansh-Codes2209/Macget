@@ -10,8 +10,6 @@ struct LibraryRow: View {
     let actions: DownloadActions
     @State private var hovering = false
 
-    static let timeFormat = Date.FormatStyle.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)
-
     var body: some View {
         let p = RowPresentation.make(row)
         let lit = hovering || isSelected
@@ -71,7 +69,7 @@ struct LibraryRow: View {
 
     private func timeText(_ p: RowPresentation) -> String {
         if p.pill == .paused { return p.secondaryMeta }
-        return row.createdAt.formatted(Self.timeFormat)
+        return row.createdAt.formatted(date: .omitted, time: .shortened)
     }
 
     @ViewBuilder

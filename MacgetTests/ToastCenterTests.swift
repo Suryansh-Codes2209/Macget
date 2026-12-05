@@ -33,6 +33,15 @@ final class ToastCenterTests: XCTestCase {
         XCTAssertNil(center.current)
     }
 
+    /// The window asks before the engine has loaded the queue, so the first
+    /// call sees an empty list; the history that arrives next must not toast.
+    func test_emptyFirstCall_isNotTheBaseline() {
+        let center = ToastCenter(sleep: { _ in try? await Task.sleep(for: .seconds(60)) })
+        center.rowsChanged([])
+        center.rowsChanged([makeRow("old.zip", status: .completed)])
+        XCTAssertNil(center.current)
+    }
+
     func test_dismissesAfterLifetime() async {
         let gate = Gate()
         let center = ToastCenter(sleep: { _ in await gate.wait() })

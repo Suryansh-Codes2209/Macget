@@ -21,12 +21,19 @@ struct MacgetApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView(listVM: listVM, appEnvironment: environment, mediaPick: environment.mediaPick, authPrompt: environment.authPrompt, inspector: inspector,
-                        settingsVM: settingsVM, connections: connections)
-                .frame(minWidth: 720, minHeight: 420)
+            MainWindowView(listVM: listVM, appEnvironment: environment, mediaPick: environment.mediaPick, authPrompt: environment.authPrompt, inspector: inspector,
+                           settingsVM: settingsVM, connections: connections)
+                .frame(minWidth: 860, minHeight: 560)
                 .themedRoot()
                 .task {
                     appDelegate.environment = environment
+                    // Demo data (Debug only) never bootstraps the engine, so the
+                    // real queue is neither loaded, resumed nor written.
+                    if DemoMode.isOn {
+                        DemoMode.load(list: listVM, inspector: inspector)
+                        appDelegate.installStatusBar(listVM: listVM)
+                        return
+                    }
                     listVM.bootstrap()
                     appDelegate.installStatusBar(listVM: listVM)
                     environment.clipboardWatcher.onURLDetected = { url in
@@ -50,6 +57,10 @@ struct MacgetApp: App {
                 // twice, and the loser came back as "already in the queue".
                 .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
         }
+        .defaultSize(width: 1180, height: 760)
+        .windowResizability(.contentMinSize)
+        .windowStyle(.hiddenTitleBar)
+        .windowToolbarStyle(.unified)
         .commands {
             CommandGroup(replacing: .appInfo) {
                 Button("About Macget") {
@@ -67,6 +78,16 @@ struct MacgetApp: App {
                     NotificationCenter.default.post(name: .openAddDownload, object: nil)
                 }
                 .keyboardShortcut("n", modifiers: .command)
+            }
+            CommandGroup(after: .newItem) {
+                Button("Focus Command Bar") {
+                    NotificationCenter.default.post(name: .focusCommandBar, object: nil)
+                }
+                .keyboardShortcut("k", modifiers: .command)
+                Divider()
+                Button("Clear Completed") {
+                    NotificationCenter.default.post(name: .clearCompleted, object: nil)
+                }
             }
         }
 

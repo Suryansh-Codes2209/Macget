@@ -71,6 +71,10 @@ final class InspectorModel {
 
     private let engine: DownloadEngine
     private let list: DownloadListViewModel
+    #if DEBUG
+    /// Sample pieces for `-MacgetDemoData YES`.
+    var demoInspection: ((UUID) -> DownloadInspection?)?
+    #endif
     private var targetID: UUID?
     private var pollTask: Task<Void, Never>?
 
@@ -141,7 +145,12 @@ final class InspectorModel {
         if let links = targetRow?.links, !links.isEmpty {
             linkSeries = Self.appendLinkSamples(links, to: linkSeries)
         }
+        #if DEBUG
+        let snapshot: DownloadInspection?
+        if let demo = demoInspection?(targetID) { snapshot = demo } else { snapshot = await engine.inspection(for: targetID) }
+        #else
         let snapshot = await engine.inspection(for: targetID)
+        #endif
         workerSeries.append(Double(snapshot?.activeWorkers ?? 0))
         inspection = snapshot
     }

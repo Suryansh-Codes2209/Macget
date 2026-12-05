@@ -173,4 +173,4 @@ Other invariants:
 
 ## Tests
 
-XCTest under `MacgetTests/` (unit tests for `ChunkPlanner`, `SpeedMeter`, `FilenameResolver`) and `MacgetUITests/` (XCUITest harness). The engine itself has no integration tests yet; if adding network-touching tests, prefer injecting a stub `URLSession` over hitting the live network — `DownloadEngine`/`DownloadCoordinator`/`ChunkWorker` all accept `session:` in their initializers.
+XCTest under `MacgetTests/` (unit tests for `ChunkPlanner`, `SpeedMeter`, `FilenameResolver`) and `MacgetUITests/` (XCUITest harness). Engine soak tests (`EndgameStressTests` E1–E3) are skipped unless `MACGET_STRESS=1` reaches the test runner — run them locally with `TEST_RUNNER_MACGET_STRESS=1 xcodebuild test … -only-testing:MacgetTests/EndgameStressTests`; they take minutes and flake on CI runners. If adding network-touching tests, prefer injecting a stub `URLSession` over hitting the live network — `DownloadEngine`/`DownloadCoordinator`/`ChunkWorker` all accept `session:` in their initializers.

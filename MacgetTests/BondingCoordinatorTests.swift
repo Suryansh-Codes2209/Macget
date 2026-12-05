@@ -251,7 +251,14 @@ final class BondingCoordinatorTests: XCTestCase {
         // Endgame splitting would eventually free the hung pieces anyway, so the
         // sharp check is that the phone's connections are gone right away.
         let before = await log.snapshots.count
-        try await Task.sleep(for: .milliseconds(500))
+        // The publish loop runs every 250 ms and the first snapshot after the
+        // switch may predate it, so wait for two fresh ones. A fixed 500 ms sleep
+        // fit exactly two with no margin and flaked; 3 s is still far below the
+        // 30 s stall watchdog this test is guarding against.
+        let waitStart = Date()
+        while await log.snapshots.count < before + 2, Date().timeIntervalSince(waitStart) < 3 {
+            try await Task.sleep(for: .milliseconds(50))
+        }
         let after = await log.snapshots.dropFirst(before + 1)
         XCTAssertFalse(after.isEmpty, "no snapshot published after disabling")
         let pinnedConnections = after.last?.links.first { $0.linkID == "en7" }?.activeConnections ?? 0

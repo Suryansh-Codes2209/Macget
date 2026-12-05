@@ -445,6 +445,7 @@ actor DownloadCoordinator {
         //    them, repeats. Demotion mid-loop lowers the cap; cancelled workers
         //    drain, the next iteration spawns at the lower cap. Per-chunk byte
         //    progress is preserved across respawns via Chunk.bytesWritten.
+        var idleRounds = 0
         while !download.chunks.allSatisfy(\.isComplete) {
             try Task.checkCancellation()
             if let err = pendingFatalError {
@@ -457,11 +458,18 @@ actor DownloadCoordinator {
             // `fillWorkersUpToTarget` returns. That is success, not a stall.
             if inFlight.isEmpty, download.chunks.allSatisfy(\.isComplete) { break }
             if inFlight.isEmpty {
-                // Defensive: we have incomplete chunks but couldn't spawn any.
-                // Shouldn't reach here — fillWorkersUpToTarget would have spawned
-                // at least one for any incomplete chunk.
-                throw ChunkError.unexpectedStatus(0)
+                // Every worker can finish or die during the spawn stagger's sleeps
+                // (a pinned link that fails instantly does exactly this), leaving
+                // incomplete pieces with nothing running. That is not a failure:
+                // spawn again. Repeated real failures still end the run through
+                // the attempt cap, link strikes or `pendingFatalError`; this guard
+                // only stops a loop that can't spawn anything at all.
+                idleRounds += 1
+                if idleRounds > Self.maxIdleSpawnRounds { throw ChunkError.noWorkersRunnable }
+                try await Task.sleep(nanoseconds: 50_000_000)
+                continue
             }
+            idleRounds = 0
             try await waitForAllChunks()
         }
     }
@@ -1244,6 +1252,10 @@ actor DownloadCoordinator {
 
     /// HTTP status codes that won't change on retry. 408 (timeout) and 429
     /// (rate limit) are intentionally excluded — those are transient.
+    /// Consecutive orchestration rounds that may end with nothing in flight before
+    /// the run gives up (~1 s at 50 ms apart). See the orchestration loop.
+    static let maxIdleSpawnRounds = 20
+
     static func isTerminalHTTPStatus(_ code: Int) -> Bool {
         switch code {
         case 401, 403, 404, 410, 451:
@@ -1263,7 +1275,7 @@ actor DownloadCoordinator {
                 return true
             case .unexpectedStatus(let code):
                 return isTerminalHTTPStatus(code)
-            case .noHttpResponse, .serverBusy, .linkRejected, .linkTransport:
+            case .noHttpResponse, .serverBusy, .linkRejected, .linkTransport, .noWorkersRunnable:
                 return false
             }
         }

@@ -103,4 +103,22 @@ final class ThemePaletteTests: XCTestCase {
         XCTAssertEqual(palette.resolved(for: .light).scheme, palette.day)
         XCTAssertEqual(palette.resolved(for: .dark).scheme, palette.night)
     }
+
+    /// The icon and wordmark are recoloured from the palette, not redrawn. The
+    /// old amber stops must be gone and the Moon haze ink must be present.
+    func test_brandSVGs_useOnlyMoonHazeStops() throws {
+        let repo = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let branding = repo.appendingPathComponent("Macget/Resources/Branding")
+        guard FileManager.default.fileExists(atPath: branding.path) else {
+            throw XCTSkip("source tree not reachable from #filePath")
+        }
+        for name in ["macget-icon.svg", "macget-wordmark.svg"] {
+            let svg = try String(contentsOf: branding.appendingPathComponent(name), encoding: .utf8).uppercased()
+            for amber in ["#F7C45E", "#F0A64E", "#E8963C", "#8A4A14"] {
+                XCTAssertFalse(svg.contains(amber), "\(name) still uses \(amber)")
+            }
+            XCTAssertTrue(svg.contains("#3A404E"), "\(name) is missing Moon haze ink")
+        }
+    }
 }

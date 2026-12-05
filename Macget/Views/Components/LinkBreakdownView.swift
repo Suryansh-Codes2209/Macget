@@ -2,6 +2,17 @@ import SwiftUI
 
 /// Stable colors per link kind, so "green" always means the phone.
 enum LinkPalette {
+    /// Moon haze link colours by position: first `ink`, second `haze`, third
+    /// `ink2`, then the muted text tone.
+    static func color(at index: Int, theme: ResolvedTheme) -> Color {
+        switch index {
+        case 0: return theme.ink
+        case 1: return theme.haze
+        case 2: return theme.ink2
+        default: return theme.muted
+        }
+    }
+
     static func color(for kind: NetworkLink.Kind) -> Color {
         switch kind {
         case .wifi: return .blue

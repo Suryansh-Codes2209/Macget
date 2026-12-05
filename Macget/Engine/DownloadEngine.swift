@@ -48,6 +48,8 @@ actor DownloadEngine {
     /// start jobs (and so relaunch aria2) after shutdown has stopped the daemon.
     private var isShuttingDown = false
     private var networkPausedIDs: Set<UUID> = []
+    /// Set while `pauseAll` runs, so slots it frees aren't refilled mid-loop.
+    private var isPausingAll = false
     private var lastPathSatisfied = true
 
     /// Quiet-hours scheduling. A periodic timer pauses active downloads when the
@@ -436,20 +438,26 @@ actor DownloadEngine {
     }
 
     func pauseAll() async {
-        for id in coordinators.keys {
-            await coordinators[id]?.pause()
-        }
-        for id in extractors.keys {
-            await extractors[id]?.pause()
-        }
-        for id in torrents.keys {
-            await torrents[id]?.pause()
-        }
-        for (id, var d) in downloads where d.status == .queued {
+        // Each pause below frees a slot, and the state change it reports
+        // re-runs the scheduler while this loop is suspended — which used to
+        // start the next queued row mid-pauseAll. Pause the queued rows first
+        // and hold the scheduler off until every job has stopped.
+        isPausingAll = true
+        defer { isPausingAll = false }
+        for (id, var d) in downloads where d.status == .queued && !hasLiveJob(id) {
             d.status = .paused
             downloads[id] = d
             await store.upsert(d)
             eventsContinuation.yield(.stateChanged(d))
+        }
+        for id in Array(coordinators.keys) {
+            await coordinators[id]?.pause()
+        }
+        for id in Array(extractors.keys) {
+            await extractors[id]?.pause()
+        }
+        for id in Array(torrents.keys) {
+            await torrents[id]?.pause()
         }
     }
 
@@ -779,6 +787,7 @@ actor DownloadEngine {
     private func scheduleNextDownloads() async {
         // Honor quiet hours: don't start new work while the window is closed.
         guard scheduleWindowOpen else { return }
+        guard !isPausingAll else { return }
         let activeCount = activeJobCount
         let slots = max(0, settings.maxConcurrentDownloads - activeCount)
         guard slots > 0 else { return }

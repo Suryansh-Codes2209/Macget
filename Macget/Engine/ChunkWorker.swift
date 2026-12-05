@@ -19,6 +19,9 @@ enum ChunkError: Error, LocalizedError {
     /// A pinned link's connection failed. Counts as a strike against the link;
     /// the piece goes straight back to the pool rather than backing off.
     case linkTransport(linkID: String, detail: String)
+    /// Pieces remain but no connection could be started for them, round after
+    /// round. Replaces a bare `unexpectedStatus(0)` that told users nothing.
+    case noWorkersRunnable
 
     var errorDescription: String? {
         switch self {
@@ -39,6 +42,7 @@ enum ChunkError: Error, LocalizedError {
             return refused ? "Server refused connections over \(id)." : "Network link \(id) is unusable for this download."
         case .linkTransport(let id, let detail):
             return "Connection over \(id) failed: \(detail)"
+        case .noWorkersRunnable: return "Couldn't start a connection for the remaining pieces."
         }
     }
 }

@@ -46,11 +46,14 @@ enum ChunkSplitter {
         let oldEnd = chunk.endByte
         let mid = nextOffset + chunk.remainingBytes / 2 - 1
 
+        // Both halves start with a clean attempt count: the original's history
+        // belongs to a connection that's being torn down, and inheriting it made
+        // the hard attempt cap fire near the end of long downloads.
         let shrunken = Chunk(
             startByte: chunk.startByte,
             endByte: mid,
             bytesWritten: chunk.bytesWritten,
-            attempts: chunk.attempts,
+            attempts: 0,
             lastError: chunk.lastError
         )
         let newChunk = Chunk(startByte: mid + 1, endByte: oldEnd)

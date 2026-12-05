@@ -363,6 +363,10 @@ actor DownloadCoordinator {
         }
 
 
+        // A new run (first start or a Resume) gets a fresh attempt budget; the
+        // persisted counts are history from connections that no longer exist.
+        for i in download.chunks.indices { download.chunks[i].attempts = 0 }
+
         // 4. Plan chunks (only if not already planned by a previous run).
         //    Slice range-capable downloads into smaller pieces than workers so
         //    finished workers steal the next outstanding piece (work-stealing);
@@ -733,6 +737,10 @@ actor DownloadCoordinator {
     private func reportBytes(chunkID: UUID, bytes: Int) async {
         guard let i = download.chunks.firstIndex(where: { $0.id == chunkID }) else { return }
         download.chunks[i].bytesWritten += Int64(bytes)
+        // A piece that's moving bytes is healthy, whatever its history. The
+        // attempt cap is for pieces that fail *without* progressing; counting
+        // every mid-body drop of a multi-GB piece made it fire near the end.
+        if bytes > 0 { download.chunks[i].attempts = 0 }
         // Read the route before suspending: the worker may finish (and drop its
         // route) while the speed meter is awaited.
         let route = inFlightRoute[chunkID]

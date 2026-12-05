@@ -73,13 +73,16 @@ struct StageShelfLayout: Equatable {
         )
     }
 
-    // TODO(track-D): use completedAt when Models gains it
+    /// The Library is a record of what landed, so a row sits under the day it
+    /// finished; rows that never finished (failed, paused) use when they were added.
+    static func libraryDate(_ row: DownloadRowItem) -> Date { row.completedAt ?? row.createdAt }
+
     static func groupByDay(_ rows: [DownloadRowItem], now: Date, calendar: Calendar) -> [LibraryDay] {
-        let buckets = Dictionary(grouping: rows) { calendar.startOfDay(for: $0.createdAt) }
+        let buckets = Dictionary(grouping: rows) { calendar.startOfDay(for: libraryDate($0)) }
         return buckets.keys.sorted(by: >).map { day in
             LibraryDay(id: day,
                        title: dayTitle(day, now: now, calendar: calendar),
-                       rows: buckets[day]!.sorted { $0.createdAt > $1.createdAt })
+                       rows: buckets[day]!.sorted { libraryDate($0) > libraryDate($1) })
         }
     }
 

@@ -143,6 +143,20 @@ final class StageShelfLayoutTests: XCTestCase {
         XCTAssertEqual(libraryNames(l), ["p"])
     }
 
+    func test_library_groupsByWhenTheDownloadFinished_notWhenItStarted() {
+        // Started yesterday evening, finished this morning: it belongs under Today.
+        var overnight = makeRow("overnight.iso", status: .completed,
+                                createdAt: now.addingTimeInterval(-20 * 3600))
+        overnight.completedAt = now.addingTimeInterval(-6 * 3600)
+        let started = makeRow("never-finished.zip", status: .failed,
+                              createdAt: now.addingTimeInterval(-20 * 3600))
+        let l = layout([overnight, started])
+        XCTAssertEqual(l.library.map(\.title), ["Today", "Yesterday"])
+        XCTAssertEqual(l.library.first?.rows.map(\.filename), ["overnight.iso"])
+        XCTAssertEqual(l.library.last?.rows.map(\.filename), ["never-finished.zip"],
+                       "rows that never finished fall back to when they were added")
+    }
+
     func test_library_groupsByDay_newestFirst_withTodayYesterdayWeekdayTitles() {
         let hour: TimeInterval = 3600, day: TimeInterval = 86_400
         let items = [

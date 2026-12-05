@@ -80,6 +80,11 @@ struct DownloadRowItem: Identifiable, Equatable {
     let uploadedBytes: Int64?
     let seeders: Int?
     let peers: Int?
+    /// Whether the torrent's listen port is reachable from outside (NAT-PMP).
+    /// Torrents only; nil until the daemon reports it.
+    var torrentPortStatus: TorrentPortStatus? = nil
+    /// When the download finished; nil until it completes.
+    var completedAt: Date? = nil
     /// True once a torrent has finished downloading and is only uploading.
     let isSeeding: Bool
     /// Files inside a multi-file torrent, once aria2 has resolved metadata.
@@ -232,6 +237,8 @@ final class DownloadListViewModel {
                 uploadedBytes: snap?.uploadedBytes ?? d.uploadedBytes,
                 seeders: snap?.seeders,
                 peers: snap?.peers,
+                torrentPortStatus: snap?.torrentPortStatus,
+                completedAt: d.completedAt,
                 isSeeding: snap?.isSeeding ?? false,
                 torrentFiles: d.torrentFiles,
                 links: snap?.links ?? []

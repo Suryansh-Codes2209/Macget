@@ -69,7 +69,8 @@ struct LibraryRow: View {
 
     private func timeText(_ p: RowPresentation) -> String {
         if p.pill == .paused { return p.secondaryMeta }
-        return row.createdAt.formatted(date: .omitted, time: .shortened)
+        // Same date the row is grouped by, so a row under "Today" shows today's time.
+        return StageShelfLayout.libraryDate(row).formatted(date: .omitted, time: .shortened)
     }
 
     @ViewBuilder

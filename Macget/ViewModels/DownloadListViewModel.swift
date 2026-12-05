@@ -130,6 +130,10 @@ struct DownloadRowItem: Identifiable, Equatable {
 @Observable
 final class DownloadListViewModel {
     private(set) var rows: [DownloadRowItem] = []
+    /// Every download in insertion order, untouched by `selectedFilter`,
+    /// `selectedKind` and `searchText`. The Stage & Shelf window lays these out
+    /// itself (see `StageShelfLayout`), so a filter can never hide a running one.
+    private(set) var allRows: [DownloadRowItem] = []
     var selectedFilter: StatusFilter = .all
     var selectedKind: KindFilter = .all
     var searchText: String = ""
@@ -233,6 +237,7 @@ final class DownloadListViewModel {
                 links: snap?.links ?? []
             )
         }
+        allRows = items
         rows = filtered(items)
         totalSpeed = items.filter { $0.status == .downloading }
                           .reduce(0) { $0 + $1.speedBytesPerSec }

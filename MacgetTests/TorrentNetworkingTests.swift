@@ -91,4 +91,42 @@ final class TorrentNetworkingTests: XCTestCase {
     func test_privateTorrentsStillGetNoTrackers() {
         XCTAssertNil(TorrentTrackers.option(isPrivate: true, enabled: true))
     }
+
+    // MARK: Port mapping wiring
+
+    func test_autoPortMappingFlowsFromSettingsAndIsOffForBareOptions() {
+        XCTAssertTrue(AppSettings().torrentOptions.autoPortMapping)
+        XCTAssertFalse(AppSettings(torrentAutoPortMapping: false).torrentOptions.autoPortMapping)
+        XCTAssertFalse(TorrentEngineOptions().autoPortMapping, "bare options (tests) must not touch the router")
+    }
+
+    /// Once the router forwards one port, aria2 must listen on exactly that one.
+    func test_mappedPortIsPassedAsOneConcretePort() {
+        var options = TorrentEngineOptions(listenPort: 6881, dhtEnabled: true)
+        options.mappedListenPort = 6883
+        let a = args(options)
+        XCTAssertTrue(a.contains("--listen-port=6883"))
+        XCTAssertTrue(a.contains("--dht-listen-port=6883"))
+        options.mappedListenPort = nil
+        XCTAssertTrue(args(options).contains("--listen-port=6881-6890"))
+    }
+
+    func test_mappedPortIsLaunchOnly() {
+        var options = TorrentEngineOptions()
+        options.mappedListenPort = 6883
+        XCTAssertEqual(options.mutableGlobalOptions, TorrentEngineOptions().mutableGlobalOptions)
+    }
+
+    func test_picksFirstLocallyFreePortInTheRange() {
+        XCTAssertEqual(Aria2Daemon.firstFreePort(from: 6881, isFree: { $0 > 6882 }), 6883)
+        XCTAssertNil(Aria2Daemon.firstFreePort(from: 6881, isFree: { _ in false }))
+    }
+
+    func test_portStatusRidesOnTorrentSnapshots() {
+        var snap = DownloadSnapshot(id: UUID(), status: .downloading, bytesDownloaded: 0, totalBytes: nil,
+                                    speedBytesPerSec: 0, etaSeconds: nil)
+        XCTAssertNil(snap.torrentPortStatus)
+        snap.torrentPortStatus = .closedNoMapping
+        XCTAssertEqual(snap.torrentPortStatus, .closedNoMapping)
+    }
 }

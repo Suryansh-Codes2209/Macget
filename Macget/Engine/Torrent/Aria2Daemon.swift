@@ -23,6 +23,16 @@ actor Aria2Daemon {
     /// Options applied at launch and refreshed via `changeGlobalOption`.
     private var currentOptions: TorrentEngineOptions = .init()
 
+    /// Keeps the listen port forwarded on the router while aria2 runs.
+    private let portMapper: PortMapper
+    /// Whether peers outside the router can reach aria2. Torrent snapshots
+    /// carry it so the UI can explain a slow, poorly-connected swarm.
+    private(set) var portStatus: TorrentPortStatus = .unknown
+
+    init(portMapper: PortMapper = .shared) {
+        self.portMapper = portMapper
+    }
+
     enum DaemonError: Error, LocalizedError {
         case toolMissing
         case launchFailed(String)
@@ -101,6 +111,7 @@ actor Aria2Daemon {
 
         let port = try Self.freePort()
         let secret = Self.makeSecret()
+        let options = await withPortMapping(options)
 
         try? FileManager.default.createDirectory(at: Self.supportDirectory, withIntermediateDirectories: true)
         let process = Process()
@@ -161,6 +172,8 @@ actor Aria2Daemon {
     private func performShutdown() async {
         isBondingFallbackActive = false
         startTask?.cancel()
+        await portMapper.unmapAll()
+        portStatus = .unknown
         if let client, isRunning {
             try? await client.shutdown()
         }
@@ -178,6 +191,50 @@ actor Aria2Daemon {
         }
         self.process = nil
         self.client = nil
+    }
+
+    /// Ask the router to forward a listen port before launch. On success aria2
+    /// gets that one concrete port; otherwise it keeps the usual range and the
+    /// status says the port is closed.
+    private func withPortMapping(_ options: TorrentEngineOptions) async -> TorrentEngineOptions {
+        var launch = options
+        launch.mappedListenPort = nil
+        guard options.autoPortMapping else {
+            portStatus = .unknown
+            return launch
+        }
+        guard let port = Self.firstFreePort(from: options.listenPort, isFree: Self.isPortFree) else {
+            portStatus = .closedNoMapping
+            return launch
+        }
+        portStatus = await portMapper.map(internalPort: UInt16(port))
+        if portStatus == .open { launch.mappedListenPort = port }
+        return launch
+    }
+
+    /// The first port in `start...start+span` nothing on this Mac holds — the
+    /// one aria2 would bind first out of its range anyway.
+    static func firstFreePort(from start: Int, span: Int = 9, isFree: (Int) -> Bool) -> Int? {
+        let low = max(1024, min(65535, start))
+        return (low...min(65535, low + span)).first(where: isFree)
+    }
+
+    /// True when both TCP and UDP can bind `port` on all interfaces.
+    static func isPortFree(_ port: Int) -> Bool {
+        [SOCK_STREAM, SOCK_DGRAM].allSatisfy { type in
+            let fd = socket(AF_INET, type, 0)
+            guard fd >= 0 else { return false }
+            defer { close(fd) }
+            var addr = sockaddr_in()
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = in_port_t(UInt16(port).bigEndian)
+            addr.sin_addr.s_addr = INADDR_ANY
+            return withUnsafePointer(to: &addr) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+                }
+            }
+        }
     }
 
     // MARK: - Launch configuration
@@ -298,7 +355,7 @@ actor Aria2Daemon {
             // aria2) already holds the preferred port, a single value makes aria2
             // fail outright with "Errors occurred while binding port". aria2's own
             // default is a range for exactly this reason.
-            "--listen-port=\(Self.portRange(from: options.listenPort))",
+            "--listen-port=\(Self.listenPortArgument(options))",
             "--seed-ratio=\(options.seedRatio)",
             "--seed-time=\(options.seedMinutes)",
             "--enable-dht=\(options.dhtEnabled)",
@@ -308,7 +365,7 @@ actor Aria2Daemon {
         if options.dhtEnabled {
             // One port covers IPv4 DHT, IPv6 DHT and UDP trackers. There is no
             // `--dht-listen-port6`; aria2 rejects it and never starts.
-            args.append("--dht-listen-port=\(Self.portRange(from: options.listenPort))")
+            args.append("--dht-listen-port=\(Self.listenPortArgument(options))")
             // Without a saved routing table or an entry point, DHT starts cold
             // and finds its first nodes only through peers. Bootstrap from a
             // well-known router and keep the table across launches.
@@ -352,6 +409,12 @@ actor Aria2Daemon {
         let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
         return base.appendingPathComponent("Macget", isDirectory: true)
+    }
+
+    /// The port aria2 listens on: the one the router forwarded, if any, else a
+    /// range (see `portRange`).
+    static func listenPortArgument(_ options: TorrentEngineOptions) -> String {
+        options.mappedListenPort.map(String.init) ?? portRange(from: options.listenPort)
     }
 
     /// Ten consecutive ports starting at the user's preference, clamped to the
@@ -434,6 +497,13 @@ struct TorrentEngineOptions: Sendable, Equatable {
     /// `--multiple-interface`). Empty = default route only. Launch-only: changing
     /// it means restarting the daemon, which `DownloadEngine` does.
     var bondingAddresses: [String] = []
+    /// Ask the router to forward the listen port (NAT-PMP). From
+    /// `AppSettings.torrentAutoPortMapping`; off for bare options so tests never
+    /// touch the network.
+    var autoPortMapping: Bool = false
+    /// The listen port the router forwarded for this launch. Set by
+    /// `Aria2Daemon` just before launch; launch-only, like the bonding addresses.
+    var mappedListenPort: Int?
 
     /// Options that can be changed on a running daemon via `changeGlobalOption`.
     /// Ports and session paths are launch-only and deliberately absent.
@@ -456,7 +526,8 @@ struct TorrentEngineOptions: Sendable, Equatable {
         requireEncryption: Bool = false,
         maxConcurrentDownloads: Int = 5,
         addPublicTrackers: Bool = true,
-        verifyOnResume: Bool = false
+        verifyOnResume: Bool = false,
+        autoPortMapping: Bool = false
     ) {
         self.seedRatio = seedRatio
         self.seedMinutes = seedMinutes
@@ -469,6 +540,7 @@ struct TorrentEngineOptions: Sendable, Equatable {
         self.maxConcurrentDownloads = max(1, maxConcurrentDownloads)
         self.addPublicTrackers = addPublicTrackers
         self.verifyOnResume = verifyOnResume
+        self.autoPortMapping = autoPortMapping
     }
 
     init(settings: AppSettings) {
@@ -483,7 +555,8 @@ struct TorrentEngineOptions: Sendable, Equatable {
             requireEncryption: settings.torrentRequireEncryption,
             maxConcurrentDownloads: settings.maxConcurrentDownloads,
             addPublicTrackers: settings.torrentAddPublicTrackers,
-            verifyOnResume: settings.torrentVerifyOnResume
+            verifyOnResume: settings.torrentVerifyOnResume,
+            autoPortMapping: settings.torrentAutoPortMapping
         )
     }
 }

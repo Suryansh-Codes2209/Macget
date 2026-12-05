@@ -18,6 +18,9 @@ struct DownloadSnapshot: Sendable, Equatable {
     var peers: Int? = nil
     /// True once a torrent has finished downloading and is only seeding.
     var isSeeding: Bool = false
+    /// Torrent-only: whether the listen port is reachable from outside the
+    /// router. `.closedNoMapping` means fewer peers can connect in.
+    var torrentPortStatus: TorrentPortStatus? = nil
     /// Per-link breakdown when more than one network link is carrying this
     /// download; empty otherwise. Live only, never persisted.
     var links: [LinkStat] = []

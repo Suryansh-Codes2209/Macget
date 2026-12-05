@@ -231,6 +231,7 @@ actor TorrentJob {
                 for: download.id, speed: Double(status.downloadSpeed), links: usable)
         }
 
+        let portStatus = await daemon.portStatus
         await onSnapshot(
             DownloadSnapshot(
                 id: download.id,
@@ -244,6 +245,7 @@ actor TorrentJob {
                 seeders: status.numSeeders,
                 peers: status.connections,
                 isSeeding: seeding,
+                torrentPortStatus: portStatus,
                 links: links
             )
         )

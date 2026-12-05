@@ -779,7 +779,7 @@ actor DownloadEngine {
     private func scheduleNextDownloads() async {
         // Honor quiet hours: don't start new work while the window is closed.
         guard scheduleWindowOpen else { return }
-        let activeCount = coordinators.count + extractors.count + torrents.count
+        let activeCount = activeJobCount
         let slots = max(0, settings.maxConcurrentDownloads - activeCount)
         guard slots > 0 else { return }
 
@@ -877,6 +877,13 @@ actor DownloadEngine {
         }
     }
 
+    /// Jobs holding a concurrency slot. Seeding torrents don't: they've
+    /// finished downloading and only upload until aria2's seed limit.
+    private var activeJobCount: Int {
+        coordinators.count + extractors.count
+            + torrents.keys.filter { downloads[$0]?.status != .completed }.count
+    }
+
     /// Whether some job already owns this download. One id must never have two,
     /// because they'd share a partial file path and fight over it.
     private func hasLiveJob(_ id: UUID) -> Bool {
@@ -967,6 +974,12 @@ actor DownloadEngine {
         if updated.status.isTerminal || updated.status == .paused {
             coordinators.removeValue(forKey: updated.id)
             extractors.removeValue(forKey: updated.id)
+            // A completed torrent keeps its job — it is seeding — but no longer
+            // counts against the concurrency budget (see `activeJobCount`).
+            // Every other stop frees the job so Resume can start a fresh one.
+            if updated.status != .completed {
+                torrents.removeValue(forKey: updated.id)
+            }
             updateActivityState()
             await scheduleNextDownloads()
         }

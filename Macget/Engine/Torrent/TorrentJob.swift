@@ -354,11 +354,12 @@ actor TorrentJob {
         isStopping = true
         pollTask?.cancel()
         pollTask = nil
-        if let client, let gid {
-            // Best-effort: a torrent aria2 has already dropped is fine to "fail"
-            // to pause — MacGet's own state is the source of truth for the row.
-            _ = try? await client.pause(gid: gid)
-        }
+        // The engine drops a paused job and Resume re-adds the torrent through
+        // the scheduler, so take it out of aria2 entirely: a paused GID left
+        // behind makes the re-add fail with "InfoHash … is already registered".
+        // Data and the `.aria2` control file stay on disk; `--continue` picks
+        // them up. Best-effort — MacGet's own state is the source of truth.
+        await releaseFromDaemon()
         guard !download.status.isTerminal else { return }
         download.status = .paused
         await onStateChange(download)
@@ -400,9 +401,19 @@ actor TorrentJob {
         pollTask = nil
     }
 
+    /// Remove this job's GID (and its stopped result) from aria2.
+    private func releaseFromDaemon() async {
+        guard let client, let gid else { return }
+        _ = try? await client.forceRemove(gid: gid)
+        try? await client.removeDownloadResult(gid: gid)
+        self.gid = nil
+    }
+
     private func fail(with error: Error) async {
         pollTask?.cancel()
         pollTask = nil
+        // A retry re-adds the torrent; don't leave the old GID registered.
+        await releaseFromDaemon()
         guard !download.status.isTerminal else { return }
         download.status = .failed
         download.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription

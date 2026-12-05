@@ -103,4 +103,89 @@ final class StuckReproTests: XCTestCase {
         task.cancel()
         XCTAssertEqual(result, .completed, "probe still waiting on the response body after 5 s")
     }
+
+    /// H3: a failed torrent job is never removed from `torrents`, so it keeps a
+    /// concurrency slot forever and blocks its own resume.
+    func test_H3_failedTorrentReleasesItsSlot() async throws {
+        try XCTSkipIf(TorrentToolLocator.locate() == nil, "aria2c not installed")
+        SlowProbeURLProtocol.body = Data((0..<100_000).map { UInt8($0 & 0xFF) })
+        SlowProbeURLProtocol.probeDelay = 0
+        SlowProbeURLProtocol.tally.reset()
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = DownloadStore(fileURL: dir.appendingPathComponent("queue.json"))
+        let settings = AppSettings(defaultDestination: dir, defaultThreadCount: 1, maxConcurrentDownloads: 1,
+                                   torrentsEnabled: true, torrentDHTEnabled: false,
+                                   torrentAddPublicTrackers: false, torrentAutoPortMapping: false)
+        let engine = DownloadEngine(store: store, settings: settings, session: stubSession(SlowProbeURLProtocol.self))
+
+        // Not a valid .torrent -> aria2 rejects the add -> TorrentJob.fail().
+        let tid = await engine.addTorrent(torrentData: Data("not a torrent".utf8), destinationFolder: dir, suggestedName: "bad")
+        var tStatus: DownloadStatus?
+        for _ in 0..<100 {
+            tStatus = await engine.currentDownloads().first(where: { $0.id == tid })?.status
+            if tStatus == .failed { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        print("H3 torrent status = \(String(describing: tStatus))")
+        XCTAssertEqual(tStatus, .failed, "precondition: torrent should have failed")
+
+        let hid = await engine.add(url: URL(string: "https://example.com/after.bin")!, destinationFolder: dir,
+                                   filename: "after.bin", threadCount: 1)
+        try await Task.sleep(for: .seconds(3))
+        let hStatus = await engine.currentDownloads().first(where: { $0.id == hid })?.status
+        print("H3 http status = \(String(describing: hStatus)) head=\(SlowProbeURLProtocol.tally.headCount)")
+
+        // And the failed torrent itself can never be retried.
+        await engine.resume(tid!)
+        try await Task.sleep(for: .seconds(3))
+        let retried = await engine.currentDownloads().first(where: { $0.id == tid })?.status
+        print("H3 torrent after resume = \(String(describing: retried))")
+
+        await engine.suspendAllForShutdown()
+        await Aria2Daemon.shared.shutdown()
+        XCTAssertEqual(hStatus, .completed, "HTTP download never got the slot held by the failed torrent")
+        XCTAssertNotEqual(retried, .queued, "resumed torrent is stranded in .queued")
+    }
+
+    /// H3b: a paused torrent releases its slot, and Resume re-adds it to aria2
+    /// instead of stranding it in .queued (or failing "already registered").
+    func test_H3b_pausedTorrentReleasesSlotAndResumes() async throws {
+        try XCTSkipIf(TorrentToolLocator.locate() == nil, "aria2c not installed")
+        SlowProbeURLProtocol.body = Data((0..<100_000).map { UInt8($0 & 0xFF) })
+        SlowProbeURLProtocol.probeDelay = 0
+        SlowProbeURLProtocol.tally.reset()
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = DownloadStore(fileURL: dir.appendingPathComponent("queue.json"))
+        let settings = AppSettings(defaultDestination: dir, defaultThreadCount: 1, maxConcurrentDownloads: 1,
+                                   torrentsEnabled: true, torrentDHTEnabled: false,
+                                   torrentAddPublicTrackers: false, torrentAutoPortMapping: false)
+        let engine = DownloadEngine(store: store, settings: settings, session: stubSession(SlowProbeURLProtocol.self))
+        // No DHT, no trackers: the magnet sits in its metadata phase, "downloading".
+        let hash = (0..<40).map { _ in String("0123456789abcdef".randomElement()!) }.joined()
+        let tid = await engine.addTorrent(magnet: URL(string: "magnet:?xt=urn:btih:\(hash)&dn=idle")!, destinationFolder: dir)!
+        func status(_ id: UUID) async -> DownloadStatus? { await engine.currentDownloads().first(where: { $0.id == id })?.status }
+        for _ in 0..<100 where await status(tid) != .downloading { try await Task.sleep(for: .milliseconds(100)) }
+        let started = await status(tid)
+        XCTAssertEqual(started, .downloading, "precondition: torrent should be running")
+
+        await engine.pause(tid)
+        let hid = await engine.add(url: URL(string: "https://example.com/after-pause.bin")!, destinationFolder: dir,
+                                   filename: "after-pause.bin", threadCount: 1)
+        for _ in 0..<50 where await status(hid) != .completed { try await Task.sleep(for: .milliseconds(100)) }
+        let hStatus = await status(hid)
+
+        await engine.resume(tid)
+        for _ in 0..<50 where await status(tid) != .downloading { try await Task.sleep(for: .milliseconds(100)) }
+        let resumed = await status(tid)
+        let err = await engine.currentDownloads().first(where: { $0.id == tid })?.error
+
+        await engine.suspendAllForShutdown()
+        await Aria2Daemon.shared.shutdown()
+        XCTAssertEqual(hStatus, .completed, "HTTP download never got the slot held by the paused torrent")
+        XCTAssertEqual(resumed, .downloading, "resumed torrent is \(String(describing: resumed)) (\(err ?? "no error"))")
+    }
 }

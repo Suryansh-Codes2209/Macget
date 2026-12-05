@@ -270,4 +270,33 @@ final class EngineReliabilityTests: XCTestCase {
         XCTAssertEqual(DownloadCoordinator.preflightDiskShortfall(total: 10 * gb, alreadyWritten: 2 * gb, available: 2 * gb), 8 * gb)
         XCTAssertEqual(DownloadCoordinator.preflightDiskShortfall(total: 10 * gb, alreadyWritten: 0, available: 2 * gb), 10 * gb)
     }
+
+    // MARK: pauseAll
+
+    /// Pausing the running download frees its slot mid-loop; that must not
+    /// start the next queued one before pauseAll reaches it.
+    func test_pauseAllLeavesNothingRunning() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        PacedRangeURLProtocol.totalBytes = 32 * 1024 * 1024
+        PacedRangeURLProtocol.sliceDelay = 0.02
+        let store = DownloadStore(fileURL: dir.appendingPathComponent("queue.json"))
+        let engine = DownloadEngine(store: store,
+                                    settings: AppSettings(defaultDestination: dir, maxConcurrentDownloads: 1),
+                                    session: session())
+        var ids: [UUID] = []
+        for name in ["a.bin", "b.bin", "c.bin"] {
+            ids.append(await engine.add(url: URL(string: "https://rel.example.com/\(name)")!, destinationFolder: dir,
+                                        filename: name, threadCount: 2))
+        }
+        for _ in 0..<50 {
+            if await engine.currentDownloads().first?.status == .downloading { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        await engine.pauseAll()
+        try await Task.sleep(for: .seconds(2))
+        let statuses = await engine.currentDownloads().map(\.status)
+        await engine.suspendAllForShutdown()
+        XCTAssertEqual(statuses, [.paused, .paused, .paused])
+    }
 }

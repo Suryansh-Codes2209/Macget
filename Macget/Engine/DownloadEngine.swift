@@ -48,6 +48,8 @@ actor DownloadEngine {
     /// start jobs (and so relaunch aria2) after shutdown has stopped the daemon.
     private var isShuttingDown = false
     private var networkPausedIDs: Set<UUID> = []
+    /// Set while `pauseAll` runs, so slots it frees aren't refilled mid-loop.
+    private var isPausingAll = false
     private var lastPathSatisfied = true
 
     /// Quiet-hours scheduling. A periodic timer pauses active downloads when the
@@ -121,21 +123,21 @@ actor DownloadEngine {
         startNetworkMonitoring()
         startScheduleTimer()
         let persisted = await store.load()
-        for d in persisted {
+        for var d in persisted {
+            // Nothing is running yet, so `.downloading` is stale — a crash,
+            // force-quit or lost shutdown write. Left as is, the scheduler
+            // (which only starts `.queued`) would never pick it up and the row
+            // would read "Downloading" forever with Pause/Resume dead.
+            if d.status == .downloading {
+                d.status = settings.resumeOnLaunch ? .queued : .paused
+                await store.upsert(d)
+            }
             downloads[d.id] = d
             insertionOrder.append(d.id)
             eventsContinuation.yield(.added(d))
         }
         if settings.resumeOnLaunch {
             await scheduleNextDownloads()
-        } else {
-            // Mark anything that was running as paused.
-            for (id, var d) in downloads where d.status == .downloading {
-                d.status = .paused
-                downloads[id] = d
-                await store.upsert(d)
-                eventsContinuation.yield(.stateChanged(d))
-            }
         }
     }
 
@@ -436,20 +438,26 @@ actor DownloadEngine {
     }
 
     func pauseAll() async {
-        for id in coordinators.keys {
-            await coordinators[id]?.pause()
-        }
-        for id in extractors.keys {
-            await extractors[id]?.pause()
-        }
-        for id in torrents.keys {
-            await torrents[id]?.pause()
-        }
-        for (id, var d) in downloads where d.status == .queued {
+        // Each pause below frees a slot, and the state change it reports
+        // re-runs the scheduler while this loop is suspended — which used to
+        // start the next queued row mid-pauseAll. Pause the queued rows first
+        // and hold the scheduler off until every job has stopped.
+        isPausingAll = true
+        defer { isPausingAll = false }
+        for (id, var d) in downloads where d.status == .queued && !hasLiveJob(id) {
             d.status = .paused
             downloads[id] = d
             await store.upsert(d)
             eventsContinuation.yield(.stateChanged(d))
+        }
+        for id in Array(coordinators.keys) {
+            await coordinators[id]?.pause()
+        }
+        for id in Array(extractors.keys) {
+            await extractors[id]?.pause()
+        }
+        for id in Array(torrents.keys) {
+            await torrents[id]?.pause()
         }
     }
 
@@ -640,12 +648,16 @@ actor DownloadEngine {
                 guard let coord = coordinators[id] else { continue }
                 networkPausedIDs.insert(id)
                 await coord.pause()
-                if var d = downloads[id] {
-                    d.error = "Waiting for network…"
-                    downloads[id] = d
-                    await store.upsert(d)
-                    eventsContinuation.yield(.stateChanged(d))
+                // The download may have finished while we awaited the pause; a
+                // completed row must not be labelled (or held) as waiting.
+                guard var d = downloads[id], d.status == .paused else {
+                    networkPausedIDs.remove(id)
+                    continue
                 }
+                d.error = "Waiting for network…"
+                downloads[id] = d
+                await store.upsert(d)
+                eventsContinuation.yield(.stateChanged(d))
             }
         } else {
             let toResume = networkPausedIDs
@@ -708,12 +720,15 @@ actor DownloadEngine {
                 } else if let job = torrents[id] {
                     await job.pause()
                 }
-                if var d = downloads[id] {
-                    d.error = "Outside scheduled hours"
-                    downloads[id] = d
-                    await store.upsert(d)
-                    eventsContinuation.yield(.stateChanged(d))
+                // Same race as the network hold: it may have completed meanwhile.
+                guard var d = downloads[id], d.status == .paused else {
+                    scheduledPausedIDs.remove(id)
+                    continue
                 }
+                d.error = "Outside scheduled hours"
+                downloads[id] = d
+                await store.upsert(d)
+                eventsContinuation.yield(.stateChanged(d))
             }
         }
     }
@@ -779,7 +794,8 @@ actor DownloadEngine {
     private func scheduleNextDownloads() async {
         // Honor quiet hours: don't start new work while the window is closed.
         guard scheduleWindowOpen else { return }
-        let activeCount = coordinators.count + extractors.count + torrents.count
+        guard !isPausingAll else { return }
+        let activeCount = activeJobCount
         let slots = max(0, settings.maxConcurrentDownloads - activeCount)
         guard slots > 0 else { return }
 
@@ -877,6 +893,13 @@ actor DownloadEngine {
         }
     }
 
+    /// Jobs holding a concurrency slot. Seeding torrents don't: they've
+    /// finished downloading and only upload until aria2's seed limit.
+    private var activeJobCount: Int {
+        coordinators.count + extractors.count
+            + torrents.keys.filter { downloads[$0]?.status != .completed }.count
+    }
+
     /// Whether some job already owns this download. One id must never have two,
     /// because they'd share a partial file path and fight over it.
     private func hasLiveJob(_ id: UUID) -> Bool {
@@ -959,7 +982,12 @@ actor DownloadEngine {
         downloads[updated.id] = updated
         await store.upsert(updated)
         eventsContinuation.yield(.stateChanged(updated))
-        if updated.status == .completed { stallRetryCount[updated.id] = nil }
+        if updated.status == .completed {
+            stallRetryCount[updated.id] = nil
+            // A finished download is under no hold; don't resume it later.
+            networkPausedIDs.remove(updated.id)
+            scheduledPausedIDs.remove(updated.id)
+        }
         if updated.status == .completed, !wasCompleted, settings.completionNotificationsEnabled {
             let name = updated.filename
             Task { @MainActor in CompletionNotifier.downloadCompleted(filename: name) }
@@ -967,6 +995,12 @@ actor DownloadEngine {
         if updated.status.isTerminal || updated.status == .paused {
             coordinators.removeValue(forKey: updated.id)
             extractors.removeValue(forKey: updated.id)
+            // A completed torrent keeps its job — it is seeding — but no longer
+            // counts against the concurrency budget (see `activeJobCount`).
+            // Every other stop frees the job so Resume can start a fresh one.
+            if updated.status != .completed {
+                torrents.removeValue(forKey: updated.id)
+            }
             updateActivityState()
             await scheduleNextDownloads()
         }

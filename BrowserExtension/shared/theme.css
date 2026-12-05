@@ -4,40 +4,52 @@
  * layout lives in each page's own <style>; anything that must look identical
  * across the two surfaces lives here.
  *
- * The palette is the app's: amber on dark brown. Status colors are the only
- * additions, and they exist because the popup now reports a real connection
- * state instead of echoing a checkbox.
+ * The palette is the app's Moon haze (ThemePalette.moonHaze in
+ * Macget/Views/Theme/ThemePalette.swift is the source of truth): slate ink on a
+ * moonlit cream ground by day, cream ink on slate by night. Status colours are
+ * the app's deepened inks, so every text pair passes WCAG AA.
+ *
+ * The --amber* names predate the rebrand and are kept as aliases because the
+ * pages still reference them; new rules should use --ink / --ink2 / --on-ink.
  */
 
 :root {
   /* brand */
-  --amber-top: #f7c45e;
-  --amber: #f0a64e;
-  --amber-deep: #8a4a14;
+  --ink: #3a404e;
+  --ink2: #747883;
+  --haze: #a19d98;
+  --on-ink: #f3eee5;
+  --focus: rgba(58, 64, 78, 0.35);
+  --amber-top: var(--ink2);
+  --amber: var(--ink);
+  --amber-deep: var(--ink);
 
   /* surfaces */
-  --bg: #f4f5f7;
-  --card: #ffffff;
-  --card-border: rgba(0, 0, 0, 0.06);
-  --card-inset: #f4f5f7;
-  --hairline: rgba(0, 0, 0, 0.07);
+  --bg: #e2d8c7;
+  --card: #f9f6f0;
+  --card-border: #d3cabb;
+  --card-inset: #f3eee5;
+  --hairline: rgba(35, 40, 54, 0.1);
+  --highlight: rgba(255, 255, 255, 0.7);
 
   /* ink */
-  --text: #1d1d1f;
-  --text-dim: #6e6e73;
-  --text-faint: #93939a;
+  --text: #232836;
+  --text-dim: #4a4e5a;
+  --text-faint: #5e6270;
 
   /* controls */
-  --track-off: #d7d7dc;
-  --shadow: 0 1px 2px rgba(0, 0, 0, 0.05), 0 6px 20px rgba(60, 40, 20, 0.08);
+  --track-off: #d3cabb;
+  --knob-on: #f9f6f0;
+  --shadow: inset 0 1px 0 var(--highlight), 0 18px 36px -28px rgba(35, 40, 54, 0.4);
 
   /* status */
-  --ok: #1a9d4b;
-  --warn: #c9761b;
-  --bad: #d0342c;
-  --ok-soft: rgba(26, 157, 75, 0.12);
-  --warn-soft: rgba(201, 118, 27, 0.12);
-  --bad-soft: rgba(208, 52, 44, 0.1);
+  --ok: #17602f;
+  --warn: #6a4400;
+  --bad: #9e2a20;
+  --on-ok: #f9f6f0;
+  --ok-soft: rgba(23, 96, 47, 0.1);
+  --warn-soft: rgba(106, 68, 0, 0.1);
+  --bad-soft: rgba(158, 42, 32, 0.1);
 
   /* type */
   --display: -apple-system, "SF Pro Display", BlinkMacSystemFont, sans-serif;
@@ -47,25 +59,34 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #161618;
-    --card: #1f1f22;
-    --card-border: rgba(255, 255, 255, 0.08);
-    --card-inset: #161618;
-    --hairline: rgba(255, 255, 255, 0.08);
+    --ink: #e2d8c7;
+    --ink2: #a19d98;
+    --haze: #747883;
+    --on-ink: #232836;
+    --focus: rgba(226, 216, 199, 0.35);
 
-    --text: #f2f2f4;
-    --text-dim: #9a9aa0;
-    --text-faint: #6e6e76;
+    --bg: #232836;
+    --card: #2c3240;
+    --card-border: #454b59;
+    --card-inset: #232836;
+    --hairline: rgba(226, 216, 199, 0.1);
+    --highlight: rgba(255, 255, 255, 0.07);
 
-    --track-off: #3a3a3f;
-    --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 8px 24px rgba(0, 0, 0, 0.35);
+    --text: #e2d8c7;
+    --text-dim: #b2ada6;
+    --text-faint: #a19d98;
 
-    --ok: #34c759;
-    --warn: #f0a64e;
-    --bad: #ff6b5e;
-    --ok-soft: rgba(52, 199, 89, 0.14);
-    --warn-soft: rgba(240, 166, 78, 0.14);
-    --bad-soft: rgba(255, 107, 94, 0.14);
+    --track-off: #454b59;
+    --knob-on: #232836;
+    --shadow: inset 0 1px 0 var(--highlight), 0 18px 36px -24px rgba(0, 0, 0, 0.6);
+
+    --ok: #6cc07b;
+    --warn: #dda04a;
+    --bad: #f48c79;
+    --on-ok: #232836;
+    --ok-soft: rgba(108, 192, 123, 0.14);
+    --warn-soft: rgba(221, 160, 74, 0.14);
+    --bad-soft: rgba(244, 140, 121, 0.14);
   }
 }
 
@@ -92,15 +113,15 @@ body {
   display: flex;
   align-items: center;
   gap: 12px;
-  color: #fff;
-  background: linear-gradient(160deg, #2c2621 0%, #221d19 48%, #14100d 100%);
+  color: #f9f6f0;
+  background: linear-gradient(160deg, #747883 0%, #3a404e 55%, #2c3240 100%);
   overflow: hidden;
 }
 .hero::before {
   content: "";
   position: absolute;
   inset: 0;
-  background: radial-gradient(120% 90% at 50% -20%, var(--glow, rgba(240, 166, 78, 0.22)), transparent 60%);
+  background: radial-gradient(120% 90% at 85% -20%, var(--glow, rgba(161, 157, 152, 0.38)), transparent 60%);
   transition: background 0.45s ease;
   pointer-events: none;
 }
@@ -108,12 +129,12 @@ body {
   content: "";
   position: absolute;
   inset: 0;
-  background: radial-gradient(80% 60% at 85% 130%, rgba(20, 10, 2, 0.45), transparent 70%);
+  background: radial-gradient(80% 60% at 85% 130%, rgba(35, 40, 54, 0.5), transparent 70%);
   pointer-events: none;
 }
-.hero[data-state="connected"] { --glow: rgba(240, 166, 78, 0.26); --edge: var(--amber); }
-.hero[data-state="paused"]    { --glow: rgba(255, 255, 255, 0.07); --edge: #6e6e73; }
-.hero[data-state="unreachable"] { --glow: rgba(208, 52, 44, 0.22); --edge: #ff6b5e; }
+.hero[data-state="connected"] { --glow: rgba(226, 216, 199, 0.34); --edge: #6cc07b; }
+.hero[data-state="paused"]    { --glow: rgba(161, 157, 152, 0.18); --edge: #a19d98; }
+.hero[data-state="unreachable"] { --glow: rgba(244, 140, 121, 0.24); --edge: #f48c79; }
 
 /* The signal bar: a hairline along the hero's bottom edge that carries the
  * same state color. Thin enough to be ambient, bright enough to notice change. */
@@ -123,7 +144,7 @@ body {
   right: 0;
   bottom: 0;
   height: 2px;
-  background: var(--edge, var(--amber));
+  background: var(--edge, #e2d8c7);
   opacity: 0.85;
   transition: background 0.45s ease;
 }
@@ -134,7 +155,7 @@ body {
   width: 46px;
   height: 46px;
   border-radius: 11px;
-  box-shadow: 0 4px 12px rgba(10, 6, 2, 0.5);
+  box-shadow: 0 4px 12px rgba(20, 22, 32, 0.5);
   flex: none;
 }
 .hero-text { flex: 1; min-width: 0; }
@@ -196,15 +217,13 @@ body {
   width: 20px;
   height: 20px;
   border-radius: 50%;
-  background: #fff;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+  background: #f9f6f0;
+  box-shadow: 0 1px 3px rgba(20, 22, 32, 0.3);
   transition: transform 0.25s cubic-bezier(0.3, 0.1, 0.3, 1);
 }
-.switch input:checked + .track {
-  background: linear-gradient(180deg, var(--amber-top), var(--amber));
-}
-.switch input:checked + .track::after { transform: translateX(18px); }
-.switch input:focus-visible + .track { box-shadow: 0 0 0 3px rgba(240, 166, 78, 0.45); }
+.switch input:checked + .track { background: var(--ink); }
+.switch input:checked + .track::after { transform: translateX(18px); background: var(--knob-on); }
+.switch input:focus-visible + .track { box-shadow: 0 0 0 3px var(--focus); }
 
 /* ---- stepper -------------------------------------------------------------- */
 .stepper {
@@ -229,7 +248,7 @@ body {
 .stepper input::-webkit-outer-spin-button,
 .stepper input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
 .stepper input:focus { outline: none; }
-.stepper:focus-within { border-color: var(--amber); box-shadow: 0 0 0 3px rgba(240, 166, 78, 0.22); }
+.stepper:focus-within { border-color: var(--ink); box-shadow: 0 0 0 3px var(--focus); }
 .stepper .unit { font-size: 11.5px; color: var(--text-dim); }
 
 /* ---- text inputs ---------------------------------------------------------- */
@@ -248,8 +267,8 @@ textarea { resize: vertical; min-height: 68px; }
 textarea:focus,
 select:focus {
   outline: none;
-  border-color: var(--amber);
-  box-shadow: 0 0 0 3px rgba(240, 166, 78, 0.22);
+  border-color: var(--ink);
+  box-shadow: 0 0 0 3px var(--focus);
 }
 
 /* ---- buttons -------------------------------------------------------------- */
@@ -269,12 +288,13 @@ select:focus {
 }
 .btn:hover { filter: brightness(0.97); }
 .btn:active { transform: translateY(0.5px); }
-.btn:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(240, 166, 78, 0.4); }
+.btn:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--focus); }
 .btn:disabled { opacity: 0.5; cursor: default; }
 .btn-accent {
   border-color: transparent;
-  background: linear-gradient(180deg, var(--amber-top), var(--amber));
-  color: #3a2103;
+  background: var(--ink);
+  color: var(--on-ink);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 4px 10px -6px rgba(35, 40, 54, 0.5);
 }
 @media (prefers-color-scheme: dark) {
   .btn:hover { filter: brightness(1.15); }
@@ -288,12 +308,12 @@ select:focus {
   bottom: 12px;
   transform: translate(-50%, 16px);
   background: var(--ok);
-  color: #fff;
+  color: var(--on-ok);
   font-size: 12px;
   font-weight: 600;
   padding: 6px 14px;
   border-radius: 999px;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25);
+  box-shadow: 0 6px 18px rgba(20, 22, 32, 0.25);
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.2s, transform 0.2s;

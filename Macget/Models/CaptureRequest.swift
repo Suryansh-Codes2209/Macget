@@ -10,7 +10,10 @@ enum CaptureKind: String, Codable, Sendable {
 }
 
 struct CaptureRequest: Codable, Sendable {
+    /// The URL to fetch: the browser's `finalUrl` (after redirects) when it had one.
     let url: String
+    /// The URL the download started from, before redirects. Informational.
+    var originalURL: String?
     var filename: String?
     var referer: String?
     var userAgent: String?
@@ -40,4 +43,26 @@ struct CaptureRequest: Codable, Sendable {
         if let cookie, !cookie.isEmpty { h["Cookie"] = cookie }
         return h
     }
+}
+
+/// Who sent a capture, as the native-messaging host saw it. Chromium passes the
+/// calling origin (`chrome-extension://<id>/`) as the host's first argument;
+/// Firefox passes the manifest path and then the add-on id.
+struct CaptureSender: Codable, Sendable, Equatable {
+    enum Browser: String, Codable, Sendable { case chromium, firefox, unknown }
+    let browser: Browser
+    let id: String
+}
+
+/// One inbox file, wire protocol v2: the extension's request wrapped with the
+/// sender and the time budget the host will wait for a verdict.
+struct CaptureEnvelope: Codable, Sendable {
+    let v: Int
+    let id: String
+    let sender: CaptureSender
+    /// Seconds since 1970, when the host received the message.
+    let receivedAt: Double
+    /// Seconds since 1970. The host gives up (and withdraws the file) here.
+    let deadline: Double
+    let request: CaptureRequest
 }

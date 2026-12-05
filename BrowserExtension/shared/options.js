@@ -204,7 +204,7 @@ api.storage.onChanged.addListener((changes, area) => {
 });
 
 // The permission request must be the first thing the change handler does:
-// Chrome only grants it while the click's user gesture is still live.
+// Chrome only grants it while the click that triggered it is still live.
 $("cookies").addEventListener("change", async (e) => {
   const toggle = e.currentTarget;
   try {

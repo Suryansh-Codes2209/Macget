@@ -4,8 +4,30 @@ All notable changes to Macget. Format follows [Keep a Changelog](https://keepach
 
 ## [Unreleased]
 
+## [1.5.0] — 2026-12-05
+
+A new look, and downloads that finish. MacGet moves to the Moon haze palette and a single-window Stage & Shelf layout, large downloads no longer end up Failed after a network blip, and the browser extension captures only real file downloads.
+
+### Added
+- **Stage & Shelf main window.** No sidebar: running downloads sit on the Stage (a large hero card with live piece ticks and the Wi-Fi/iPhone split, plus compact cards you can promote), queued ones in an Up next deck you drag to reorder, and finished ones in a Library grouped by the day they finished. Opens at 1180×760.
+- **⌘K command bar.** Paste a link or magnet and MacGet shows its type, size and whether it can resume before you add it; or type to search the Library.
+- **Library lenses that combine.** Pick Video and Archives together; lenses filter only finished downloads, so a running download is never hidden.
+- **Moon haze theme.** A new palette for the app, icon, wordmark, browser extension and website, with Day and Night variants that pass WCAG AA (the old light mode did not), plus an Appearance setting.
+- **Torrent port mapping.** MacGet now actually opens the listen port on your router via NAT-PMP, so other peers can reach you; torrent cards say when the port is closed.
+- **Bond torrents** setting (off by default), separate from connection bonding for normal downloads.
+
 ### Fixed
-- **Out-of-range thread settings in `settings.json` are clamped on load.** The default connection count and max concurrent downloads now stay within 1–16 when decoded, matching what the Settings UI allows.
+- **Large downloads no longer end up Failed when every byte arrived.** A single DNS or TLS blip on one piece used to fail the whole download (Resume then "finished" it instantly). Transient errors now always retry; a piece's retry count resets whenever it makes progress; a stalled download waits and retries on its own (30 s, 1 min, 2 min, then every 5 min) instead of failing.
+- **Resume never creates an all-zero "(2)" copy.** If the finished file is already in place, Resume adopts it; if the partial file is missing, the download starts over instead of claiming bytes it no longer has.
+- **A download no longer fails with "Unexpected HTTP status 0"** when all its connections drop at once, for example on a flaky phone link. It reconnects instead.
+- **Several downloads at once:** queue updates made within half a second of each other are no longer lost; rows left on "Downloading" after a crash or force-quit restart on launch; paused, failed and finished torrents no longer hold a download slot; Pause All no longer starts queued downloads mid-way.
+- **Servers without Range support** retry from the start instead of failing on the first blip, and a server that ignores Range no longer leaves the row stuck in Queued.
+- **Resume's disk-space check** counts only the bytes still to download.
+- **Out-of-range thread settings in `settings.json` are clamped on load.** The default connection count and max concurrent downloads now stay within 1–16 when decoded, matching what the Settings UI allows. Thanks to @Beehtrix, MacGet's first outside contributor.
+
+### Changed
+- **Torrents are faster to find peers:** DHT bootstraps from a known router and keeps its table between launches, the bundled tracker list grows to 21, tracker timeouts are shorter, and web-seeded torrents use up to 16 connections.
+- **Torrents no longer use the phone tether by default** when connection bonding is on; that is now the separate Bond torrents setting.
 
 ### Browser extension (1.5)
 - **Downloads made while capture was off are no longer replayed.** The extension now hands a download over only when MacGet accepts it: the capture host waits up to 3.5 s for the app's answer, withdraws the request if none comes, and the app deletes unread anything older than two minutes. Turning capture back on ingests nothing from before.

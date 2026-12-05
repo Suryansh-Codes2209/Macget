@@ -52,7 +52,6 @@ const HISTORY_CAP = 20;
 
 // Dedupe: url -> last-handoff timestamp.
 const recentByUrl = new Map();
-const DEDUPE_MS = 15000;
 
 // Circuit breaker: cap handoffs per rolling window.
 const BREAKER_WINDOW_MS = 10000;

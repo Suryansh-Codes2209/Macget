@@ -161,6 +161,41 @@ function captureDecision(item, cfg) {
   return no("unknown-size");
 }
 
+// ---- burst limit and dedupe -------------------------------------------------
+
+const DEDUPE_MS = 15000;
+const BURST_WINDOW_MS = 10000;
+const BURST_MAX = 25;
+
+/**
+ * Rate gate for handoffs. `state` is a plain `{ windowStart, count, recent }`
+ * object the caller keeps in storage.session so it survives a worker restart.
+ * A URL handed off in the last 15 s is a duplicate; past 25 handoffs in 10 s the
+ * excess is skipped. Either way the download simply stays in the browser — the
+ * gate never turns capture off. Returns a new state; never mutates the input.
+ */
+function burstGate(state, url, now) {
+  const prev = state || {};
+  const recent = {};
+  for (const [u, ts] of Object.entries(prev.recent || {})) {
+    if (now - ts <= DEDUPE_MS) recent[u] = ts;
+  }
+  let windowStart = Number.isFinite(prev.windowStart) ? prev.windowStart : now;
+  let count = Number.isFinite(prev.count) ? prev.count : 0;
+  if (now - windowStart > BURST_WINDOW_MS) {
+    windowStart = now;
+    count = 0;
+  }
+  if (Object.prototype.hasOwnProperty.call(recent, url)) {
+    return { allow: false, reason: "duplicate", state: { windowStart, count, recent } };
+  }
+  if (count >= BURST_MAX) {
+    return { allow: false, reason: "burst", state: { windowStart, count, recent } };
+  }
+  recent[url] = now;
+  return { allow: true, reason: "ok", state: { windowStart, count: count + 1, recent } };
+}
+
 // ---- history ----------------------------------------------------------------
 
 /**
@@ -213,6 +248,7 @@ if (typeof module !== "undefined" && module.exports) {
     isCapturable,
     isDenied,
     captureDecision,
+    burstGate,
     filenameFromUrl,
     pushHistory,
     formatBytes,

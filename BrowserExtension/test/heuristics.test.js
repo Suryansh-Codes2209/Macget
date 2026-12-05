@@ -222,3 +222,47 @@ test("captureDecision", async (t) => {
     assert.deepStrictEqual(d, { capture: true, reason: "ok" });
   });
 });
+
+test("burstGate", async (t) => {
+  const run = (n, start, urlOf) => {
+    let state = {};
+    const out = [];
+    for (let i = 0; i < n; i += 1) {
+      const r = h.burstGate(state, urlOf(i), start + i);
+      out.push(r);
+      state = r.state;
+    }
+    return { out, state };
+  };
+
+  await t.test("allows the first 25 in a 10 s window", () => {
+    const { out } = run(25, 1_000_000, (i) => `https://s.example/${i}.zip`);
+    assert.ok(out.every((r) => r.allow));
+  });
+  await t.test('skips the 26th and reports reason "burst"', () => {
+    const { out } = run(26, 1_000_000, (i) => `https://s.example/${i}.zip`);
+    assert.deepStrictEqual([out[25].allow, out[25].reason], [false, "burst"]);
+  });
+  await t.test("window resets after 10 s", () => {
+    const { state } = run(30, 1_000_000, (i) => `https://s.example/${i}.zip`);
+    const r = h.burstGate(state, "https://s.example/late.zip", 1_000_000 + 10_001);
+    assert.strictEqual(r.allow, true);
+  });
+  await t.test("same URL within 15 s is a duplicate", () => {
+    const first = h.burstGate({}, "https://s.example/a.zip", 5_000_000);
+    const again = h.burstGate(first.state, "https://s.example/a.zip", 5_000_000 + 14_000);
+    assert.deepStrictEqual([again.allow, again.reason], [false, "duplicate"]);
+    const later = h.burstGate(first.state, "https://s.example/a.zip", 5_000_000 + 15_001);
+    assert.strictEqual(later.allow, true);
+  });
+  await t.test("never returns a state that disables capture", () => {
+    const { out, state } = run(100, 1_000_000, (i) => `https://s.example/${i}.zip`);
+    assert.ok(out.every((r) => !("enabled" in r.state)));
+    assert.deepStrictEqual(Object.keys(state).sort(), ["count", "recent", "windowStart"]);
+  });
+  await t.test("does not mutate the state it was given", () => {
+    const state = { windowStart: 0, count: 0, recent: {} };
+    h.burstGate(state, "https://s.example/a.zip", 1);
+    assert.deepStrictEqual(state, { windowStart: 0, count: 0, recent: {} });
+  });
+});

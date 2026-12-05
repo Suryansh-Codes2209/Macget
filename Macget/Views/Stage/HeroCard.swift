@@ -18,11 +18,18 @@ struct HeroCard: View {
         let moving = row.status == .downloading && row.speedBytesPerSec > 0
         VStack(alignment: .leading, spacing: 0) {
             top(p)
-            ProgressRail(state: p.rail, height: Theme.Size.heroRail, showsHead: true, isMoving: moving)
-                .padding(.top, 9)
-                .padding(.bottom, 1)
-            PieceTicksView(ticks: ticks, isMoving: moving)
-            meta(p).padding(.top, 12)
+            // When the card is taller than its content (beside a taller stack
+            // of compact cards), the extra height is shared evenly above and
+            // below the rail and ticks, so the meta row sits on the bottom
+            // edge instead of leaving a dead band. At its natural height the
+            // spacers collapse to the mockup's 9 pt and 12 pt.
+            Spacer(minLength: 9)
+            VStack(spacing: 1) {
+                ProgressRail(state: p.rail, height: Theme.Size.heroRail, showsHead: true, isMoving: moving)
+                PieceTicksView(ticks: ticks, isMoving: moving)
+            }
+            Spacer(minLength: 12)
+            meta(p)
             ForEach(p.notes, id: \.self) { note in
                 Label(note, systemImage: "exclamationmark.circle")
                     .font(Theme.Typeface.meta)

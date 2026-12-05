@@ -96,7 +96,7 @@
           <div class="row">
             <div>
               <div class="row-title">Capture downloads</div>
-              <div class="row-desc">Hand browser downloads to Macget. Your browser keeps the download if Macget doesn't answer.</div>
+              <div class="row-desc">Hand file downloads to MacGet. Your browser keeps the download unless MacGet accepts it.</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="enabled" />
@@ -109,7 +109,7 @@
           <div class="row">
             <div>
               <div class="row-title">Skip files smaller than</div>
-              <div class="row-desc">Small files finish faster in the browser than they do round-tripping through Macget. 0 captures everything.</div>
+              <div class="row-desc">Small files finish faster in the browser than they do round-tripping through MacGet. 0 hands over any file whose size is known.</div>
             </div>
             <span class="stepper">
               <input type="number" id="minSize" min="0" step="1" />
@@ -121,11 +121,11 @@
         <div class="setting">
           <div class="row">
             <div>
-              <div class="row-title">Show a notification on capture</div>
-              <div class="row-desc">Also warns you once every ten minutes when Macget isn't connected.</div>
+              <div class="row-title">Send cookies so signed-in downloads work</div>
+              <div class="row-desc" id="cookiesHint">Lets MacGet download files from sites you are signed in to. Cookies go only to the MacGet app on this Mac.</div>
             </div>
             <label class="switch">
-              <input type="checkbox" id="notifications" />
+              <input type="checkbox" id="cookies" />
               <span class="track"></span>
             </label>
           </div>
@@ -135,7 +135,7 @@
           <div class="row">
             <div>
               <div class="row-title">Show a badge on the toolbar icon</div>
-              <div class="row-desc">A check mark after each capture, and a red mark while Macget is unreachable.</div>
+              <div class="row-desc">A check mark after each capture, and a red mark when a download stayed in the browser.</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="badge" />
@@ -149,35 +149,9 @@
     <section class="section">
       <div class="section-head">
         <h2>Filtering</h2>
-        <p>Rules for downloads that start on their own. Anything you ask for by hand — a context menu, a button — bypasses these.</p>
+        <p>Pages, images and page assets always stay in the browser. These rules narrow capture further.</p>
       </div>
       <div class="card">
-        <div class="setting">
-          <div class="row">
-            <div>
-              <div class="row-title">Block movie-proxy jumplinks</div>
-              <div class="row-desc">Drops popunder, redirect, and link-shortener downloads that fire without a real click.</div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" id="jumplinkFilter" />
-              <span class="track"></span>
-            </label>
-          </div>
-        </div>
-
-        <div class="setting">
-          <div class="row">
-            <div>
-              <div class="row-title">Count a click as intent for</div>
-              <div class="row-desc">A download starting within this long after you click counts as one you asked for. Raise it if slow sites lose downloads.</div>
-            </div>
-            <span class="stepper">
-              <input type="number" id="gestureWindow" min="0" step="250" />
-              <span class="unit">ms</span>
-            </span>
-          </div>
-        </div>
-
         <div class="setting">
           <div class="field-label">Never capture these domains</div>
           <div class="row-desc">One per line. Subdomains are included, so <code>example.com</code> also covers <code>files.example.com</code>.</div>
@@ -211,7 +185,7 @@
           <div class="row">
             <div>
               <div class="row-title">Clear recent captures</div>
-              <div class="row-desc">Empties the list in the popup. Downloads already in Macget aren't affected.</div>
+              <div class="row-desc">Empties the list in the popup. Downloads already in MacGet aren't affected.</div>
             </div>
             <button class="btn" id="clearHistory">Clear list</button>
           </div>

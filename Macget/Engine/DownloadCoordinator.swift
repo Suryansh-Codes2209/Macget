@@ -211,6 +211,16 @@ actor DownloadCoordinator {
         self.onStalled = onStalled
     }
 
+    /// Set by `runDownload` when the finished file is already at its destination
+    /// (a completed download whose final state write was lost).
+    private var adoptedFinishedFile = false
+
+    static func fileSize(at url: URL) -> Int64? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? NSNumber else { return nil }
+        return size.int64Value
+    }
+
     /// When on, `complete()` files the result into a type-based subfolder.
     private let autoSortByType: Bool
     /// Credential for this host (Basic/Digest/NTLM), resolved at run start.
@@ -387,6 +397,25 @@ actor DownloadCoordinator {
             let plannedThreads = download.supportsRange ? effectiveThreadCount() : 1
             let pieceCap = download.supportsRange ? ChunkPlanner.defaultTargetPieceBytes : nil
             download.chunks = ChunkPlanner.plan(totalBytes: total, requestedThreads: plannedThreads, maxPieceBytes: pieceCap)
+        }
+
+        // 4b. Recorded progress is only real if the partial holding it is still
+        //     there. A missing (or wrong-sized) partial would be recreated as a
+        //     sparse file of zeros that the chunk records claim is downloaded.
+        if download.bytesDownloaded > 0, Self.fileSize(at: download.partialFileURL) != total {
+            if Self.fileSize(at: download.partialFileURL) == nil,
+               download.chunks.allSatisfy(\.isComplete),
+               Self.fileSize(at: download.destinationURL) == total {
+                // Finished and moved into place, but the state write was lost
+                // (crash/force-quit between the move and the save). Adopt it
+                // rather than "completing" a zero-filled "(2)" copy.
+                Log.engine.info("\(self.download.filename) is already at its destination — marking completed.")
+                adoptedFinishedFile = true
+                return
+            }
+            Log.engine.warning("Partial for \(self.download.filename) is missing or the wrong size — re-downloading its recorded progress.")
+            try? FileManager.default.removeItem(at: download.partialFileURL)
+            for i in download.chunks.indices { download.chunks[i].bytesWritten = 0 }
         }
 
         // 5. Open writer over preallocated sparse file.
@@ -937,6 +966,24 @@ actor DownloadCoordinator {
         publishTask = nil
         await writer?.close()
         writer = nil
+
+        if adoptedFinishedFile {
+            if let expected = download.expectedChecksum, let alg = download.checksumAlgorithm {
+                do {
+                    try ChecksumVerifier.verify(fileAt: download.destinationURL, expectedHex: expected, algorithm: alg)
+                } catch {
+                    await fail(with: error)
+                    return
+                }
+            }
+            download.status = .completed
+            download.completedAt = download.completedAt ?? Date()
+            download.error = nil
+            collapseChunksForCompletion()
+            await publishSnapshot()
+            await onStateChange(download)
+            return
+        }
 
         // Integrity gate: verify the finished partial against an expected digest
         // before it's promoted to the final name. A mismatch fails the download

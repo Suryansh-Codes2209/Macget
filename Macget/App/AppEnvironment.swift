@@ -9,7 +9,11 @@ final class AppEnvironment {
     let engine: DownloadEngine
     let updater: UpdaterController
     let clipboardWatcher: ClipboardWatcher
-    let captureInbox: CaptureInbox
+    /// The browser-extension inbox. Lazy so its `decide` closure can reach
+    /// `self` for the current settings.
+    private(set) lazy var captureInbox = CaptureInbox { [weak self] envelope in
+        await self?.decideCapture(envelope) ?? .reject(.captureDisabled)
+    }
     let servicesProvider: DownloadServicesProvider
     /// Drives the per-download video quality picker sheet.
     let mediaPick = MediaPickModel()
@@ -29,15 +33,14 @@ final class AppEnvironment {
         self.updater = UpdaterController()
         self.clipboardWatcher = ClipboardWatcher()
         self.clipboardWatcher.setEnabled(initialSettings.clipboardWatchEnabled)
-        self.captureInbox = CaptureInbox()
         self.servicesProvider = DownloadServicesProvider()
         // Self-capturing handlers are assigned after the stored-property phase so
         // they can reference `self` (which is fully initialized by this point).
         self.servicesProvider.onURL = { [weak self] url in
             self?.add(url: url)
         }
-        self.captureInbox.onCapture = { [weak self] request in
-            self?.enqueueCaptured(request)
+        self.captureInbox.onAccepted = { [weak self] action in
+            self?.runAcceptedCapture(action)
         }
         // Route the engine's credential requests to the prompt sheet.
         let engineRef = engine
@@ -276,36 +279,76 @@ final class AppEnvironment {
         updateSettings(updated)
     }
 
-    /// Enqueue a download captured from a browser extension, carrying its request
-    /// headers (Cookie / Referer / User-Agent) so authenticated downloads work.
-    func enqueueCaptured(_ request: CaptureRequest) {
-        let dest = settings.defaultDestination
-        let headers = request.requestHeaders
+    // MARK: - Browser capture
 
-        // Media (video) captures go to the yt-dlp extractor, gated behind the
-        // (off-by-default) setting. `url` carries the page URL for media payloads.
-        if (request.kind ?? .file) == .media {
-            guard settings.mediaExtractionEnabled else {
-                Log.app.info("Ignored a media capture — 'Download videos' is off in Settings.")
-                return
-            }
-            guard let pageURL = URLValidation.parsePlausibleHTTPURL(request.pageURL ?? request.url) else { return }
-            startMediaPick(pageURL: pageURL, title: request.title, headers: headers.isEmpty ? nil : headers)
-            return
-        }
-
-        guard let url = URLValidation.parsePlausibleHTTPURL(request.url) else {
-            return
-        }
-        // Route through `add` so a video link captured as a plain file is still
-        // caught by the classifier and sent to the picker.
-        add(
-            url: url,
-            destinationFolder: dest,
-            filename: request.filename.map(FilenameResolver.sanitize),
-            requestHeaders: headers.isEmpty ? nil : headers,
-            title: request.title
+    /// Decide one browser capture inside the host's time budget: the policy
+    /// first, then (for a file) a probe capped at 2 s or the remaining budget,
+    /// whichever is shorter. Anything refused stays in the browser.
+    private func decideCapture(_ envelope: CaptureEnvelope) async -> CaptureDecision {
+        let precheck = CapturePolicy.precheck(
+            envelope,
+            browserCaptureEnabled: settings.browserCaptureEnabled,
+            mediaExtractionEnabled: settings.mediaExtractionEnabled,
+            now: Date()
         )
+        switch precheck {
+        case .reject(let reason):
+            return .reject(reason)
+        case .acceptMedia(let action):
+            return .accept(action)
+        case .needsProbe(let action):
+            guard case .file(let url, _, let headers) = action else { return .reject(.invalid) }
+            let remaining = envelope.deadline - CapturePolicy.deadlineMargin - Date().timeIntervalSince1970
+            let budget = min(2.0, remaining)
+            guard budget > 0 else { return .reject(.late) }
+            let probe = await Self.probe(url: url, headers: headers, timeout: budget)
+            return CapturePolicy.judge(action, probe: probe)
+        }
+    }
+
+    /// `RangeProbe.probe` raced against a timer.
+    private nonisolated static func probe(url: URL,
+                                          headers: [String: String],
+                                          timeout: TimeInterval) async -> Result<RangeProbeResult, Error> {
+        do {
+            let result = try await withThrowingTaskGroup(of: RangeProbeResult.self) { group in
+                group.addTask {
+                    try await RangeProbe.probe(url: url,
+                                               headers: headers.isEmpty ? nil : headers,
+                                               session: URLSessionFactory.metadata)
+                }
+                group.addTask {
+                    try await Task.sleep(for: .seconds(timeout))
+                    throw URLError(.timedOut)
+                }
+                defer { group.cancelAll() }
+                guard let first = try await group.next() else { throw URLError(.timedOut) }
+                return first
+            }
+            return .success(result)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    /// Run a capture the inbox has already acknowledged. A file goes straight to
+    /// the engine — never through `add(url:)`, whose media classifier must not
+    /// see browser file captures.
+    private func runAcceptedCapture(_ action: CaptureAction) {
+        switch action {
+        case .file(let url, let filename, let headers):
+            let dest = settings.defaultDestination
+            Task {
+                await engine.add(
+                    url: url,
+                    destinationFolder: dest,
+                    filename: filename,
+                    requestHeaders: headers.isEmpty ? nil : headers
+                )
+            }
+        case .media(let pageURL, let title, let headers):
+            startMediaPick(pageURL: pageURL, title: title, headers: headers.isEmpty ? nil : headers)
+        }
     }
 
     /// Present the quality picker for a video: probe formats, then on a user pick
@@ -428,7 +471,9 @@ final class AppEnvironment {
 
     /// The extension talks to Macget through one native-messaging host + inbox
     /// watcher, shared by file capture AND media (video) captures. Either feature
-    /// being on means the bridge must be running.
+    /// being on means the bridge must be running. With only media on, file
+    /// captures still reach the inbox and are refused by `CapturePolicy`
+    /// (`captureDisabled`), so the browser keeps them.
     private func extensionBridgeNeeded(_ s: AppSettings) -> Bool {
         s.browserCaptureEnabled || s.mediaExtractionEnabled
     }

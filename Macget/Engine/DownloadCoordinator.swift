@@ -466,6 +466,41 @@ actor DownloadCoordinator {
     /// Not resumable either way — a re-run restarts from byte 0 — so the partial
     /// is discarded up front. `start()` calls `complete()` after this returns.
     private func runSingleStream(knownTotal: Int64?) async throws {
+        try FileManager.default.createDirectory(
+            at: download.destinationFolder, withIntermediateDirectories: true
+        )
+        var attempt = 0
+        while true {
+            try Task.checkCancellation()
+            attempt += 1
+            do {
+                try await runSingleStreamOnce(knownTotal: knownTotal, announce: attempt == 1)
+                return
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // No Range means no resume — each retry restarts from byte 0 —
+                // but one dropped connection still shouldn't fail the download.
+                guard Self.isRetryableSingleStreamError(error), attempt < Self.maxSingleStreamAttempts else { throw error }
+                Log.engine.warning("\(self.download.filename): single-stream attempt \(attempt) failed (\(error.localizedDescription)); restarting from 0.")
+                await writer?.close()
+                writer = nil
+                let delay = Self.retryDelaySeconds(attempt: attempt, retryAfter: nil, random01: Double.random(in: 0..<1))
+                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            }
+        }
+    }
+
+    /// Attempts (first try included) for a download that can't use Range.
+    static let maxSingleStreamAttempts = 5
+
+    static func isRetryableSingleStreamError(_ error: Error) -> Bool {
+        if case CoordinatorError.truncatedStream = error { return true }
+        if error is ChunkError { return !isPermanentChunkError(error) }
+        return isRetryable(error)
+    }
+
+    private func runSingleStreamOnce(knownTotal: Int64?, announce: Bool) async throws {
         // Start clean: a leftover partial can't be range-resumed here.
         try? FileManager.default.removeItem(at: download.partialFileURL)
 
@@ -476,16 +511,15 @@ actor DownloadCoordinator {
         download.chunks = [chunk]
         download.supportsRange = false
 
-        try FileManager.default.createDirectory(
-            at: download.destinationFolder, withIntermediateDirectories: true
-        )
         let writer = try FileWriter(url: download.partialFileURL, totalBytes: knownTotal ?? 0)
         self.writer = writer
 
-        download.status = .downloading
-        download.error = nil
-        await onStateChange(download)
-        startPublishLoop()
+        if announce {
+            download.status = .downloading
+            download.error = nil
+            await onStateChange(download)
+            startPublishLoop()
+        }
 
         let worker = ChunkWorker(
             chunk: chunk,
@@ -512,8 +546,8 @@ actor DownloadCoordinator {
         }
 
         // Size was known up front, so a short read is detectable: the connection
-        // dropped mid-body. Fail instead of finalizing a truncated file — with no
-        // Range support there's nothing to resume, only a full restart.
+        // dropped mid-body. Don't finalize a truncated file — the caller retries
+        // from scratch, and fails only once its attempts run out.
         guard download.bytesDownloaded >= knownTotal else {
             throw CoordinatorError.truncatedStream(
                 expected: knownTotal, received: download.bytesDownloaded

@@ -9,6 +9,38 @@ actor CoordinatorStateLog {
     var last: Download? { states.last }
 }
 
+/// A server that ignores Range (no `Accept-Ranges`, GET always 200 with the
+/// whole body). The first `dropFirst` GETs die mid-body with a connection loss.
+final class NoRangeFlakyURLProtocol: URLProtocol {
+    nonisolated(unsafe) static var body = Data()
+    nonisolated(unsafe) static var dropFirst = 0
+    nonisolated(unsafe) static let tally = RequestTally()
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let headers = ["Content-Length": String(Self.body.count)]
+        let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!
+        if request.httpMethod == "HEAD" {
+            Self.tally.recordHead()
+            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
+        Self.tally.recordGet()
+        client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+        if Self.tally.getCount <= Self.dropFirst {
+            client?.urlProtocol(self, didLoad: Self.body.prefix(Self.body.count / 3))
+            client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+            return
+        }
+        client?.urlProtocol(self, didLoad: Self.body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
 /// Coordinator-level reliability tests: transient failures must not fail a
 /// download. Reuses `PacedRangeURLProtocol` (EndgameStressTests) as the server.
 final class EngineReliabilityTests: XCTestCase {
@@ -137,5 +169,34 @@ final class EngineReliabilityTests: XCTestCase {
         XCTAssertFalse(seen.contains(.failed), "stall failed the download: \(seen)")
         XCTAssertTrue(waitingTextSeen, "never showed waiting text: \(seen)")
         XCTAssertEqual(seen.last, .completed, "never retried: \(seen)")
+    }
+
+    // MARK: Single-stream (no Range) retries
+
+    /// A server without Range support can't resume mid-file, but one dropped
+    /// connection must still not fail the download: retry from byte 0.
+    func test_singleStreamRetriesTransientDropFromZero() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        NoRangeFlakyURLProtocol.body = Data((0..<300_000).map { UInt8(truncatingIfNeeded: $0 &* 7) })
+        NoRangeFlakyURLProtocol.dropFirst = 2
+        NoRangeFlakyURLProtocol.tally.reset()
+        let c = URLSessionConfiguration.ephemeral
+        c.protocolClasses = [NoRangeFlakyURLProtocol.self]
+        let log = CoordinatorStateLog()
+        let coord = DownloadCoordinator(
+            download: Download(url: URL(string: "https://norange.example.com/f.bin")!, destinationFolder: dir, filename: "f.bin"),
+            session: URLSession(configuration: c),
+            hostCapStore: HostCapStore(fileURL: dir.appendingPathComponent("caps.json")),
+            onStateChange: { await log.add($0) }, onSnapshot: { _ in })
+        await coord.start()
+        for _ in 0..<150 {
+            try await Task.sleep(for: .milliseconds(100))
+            if let last = await log.last, last.status.isTerminal { break }
+        }
+        let out = await coord.currentDownload
+        XCTAssertEqual(out.status, .completed, "single-stream blip failed the download: \(out.error ?? "nil")")
+        XCTAssertEqual(NoRangeFlakyURLProtocol.tally.getCount, 3)
+        XCTAssertEqual(try? Data(contentsOf: dir.appendingPathComponent("f.bin")), NoRangeFlakyURLProtocol.body)
     }
 }

@@ -121,21 +121,21 @@ actor DownloadEngine {
         startNetworkMonitoring()
         startScheduleTimer()
         let persisted = await store.load()
-        for d in persisted {
+        for var d in persisted {
+            // Nothing is running yet, so `.downloading` is stale — a crash,
+            // force-quit or lost shutdown write. Left as is, the scheduler
+            // (which only starts `.queued`) would never pick it up and the row
+            // would read "Downloading" forever with Pause/Resume dead.
+            if d.status == .downloading {
+                d.status = settings.resumeOnLaunch ? .queued : .paused
+                await store.upsert(d)
+            }
             downloads[d.id] = d
             insertionOrder.append(d.id)
             eventsContinuation.yield(.added(d))
         }
         if settings.resumeOnLaunch {
             await scheduleNextDownloads()
-        } else {
-            // Mark anything that was running as paused.
-            for (id, var d) in downloads where d.status == .downloading {
-                d.status = .paused
-                downloads[id] = d
-                await store.upsert(d)
-                eventsContinuation.yield(.stateChanged(d))
-            }
         }
     }
 

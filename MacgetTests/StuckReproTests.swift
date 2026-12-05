@@ -38,6 +38,34 @@ final class StuckReproTests: XCTestCase {
         return dir
     }
 
+    /// H1: a record persisted as `.downloading` (crash, force-quit, Xcode stop,
+    /// or the lost shutdown write in H2) is never scheduled on relaunch.
+    func test_H1_persistedDownloadingItemIsResumedOnLaunch() async throws {
+        SlowProbeURLProtocol.body = Data((0..<100_000).map { UInt8($0 & 0xFF) })
+        SlowProbeURLProtocol.probeDelay = 0
+        SlowProbeURLProtocol.tally.reset()
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = DownloadStore(fileURL: dir.appendingPathComponent("queue.json"))
+        let orphan = Download(url: URL(string: "https://example.com/orphan.bin")!,
+                              destinationFolder: dir, filename: "orphan.bin",
+                              status: .downloading, threadCount: 1)
+        await store.upsert(orphan)
+        await store.flushIfNeeded()
+
+        let engine = DownloadEngine(store: store, settings: AppSettings(defaultDestination: dir, resumeOnLaunch: true),
+                                    session: stubSession(SlowProbeURLProtocol.self))
+        await engine.loadPersistedAndResume()
+        try await Task.sleep(for: .seconds(3))
+
+        let status = await engine.currentDownloads().first?.status
+        XCTAssertGreaterThan(SlowProbeURLProtocol.tally.headCount + SlowProbeURLProtocol.tally.getCount, 0,
+                             "no request was ever made for the persisted .downloading item")
+        XCTAssertEqual(status, .completed, "item is stranded in \(String(describing: status))")
+        await engine.suspendAllForShutdown()
+    }
+
     /// H2: two upserts inside the 500 ms debounce — the first is lost.
     func test_H2_storeKeepsBothUpsertsInsideDebounceWindow() async throws {
         let dir = try tempDir()

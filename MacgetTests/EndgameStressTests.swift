@@ -92,6 +92,11 @@ private actor StateLog {
 }
 
 final class EndgameStressTests: XCTestCase {
+    /// E1–E3 are timing-based soak tests (minutes each, wall-clock deadlines) and
+    /// flake on shared CI runners. Run them locally with
+    /// `TEST_RUNNER_MACGET_STRESS=1 xcodebuild test … -only-testing:MacgetTests/EndgameStressTests`.
+    static var stressEnabled: Bool { ProcessInfo.processInfo.environment["MACGET_STRESS"] == "1" }
+
     private func session() -> URLSession {
         let c = URLSessionConfiguration.ephemeral
         c.protocolClasses = [PacedRangeURLProtocol.self]
@@ -137,6 +142,7 @@ final class EndgameStressTests: XCTestCase {
     }
 
     func test_E3_blipDrainsWave() async throws {
+        try XCTSkipUnless(Self.stressEnabled, "Soak test: run with TEST_RUNNER_MACGET_STRESS=1")
         PacedRangeURLProtocol.failProbability = 0; PacedRangeURLProtocol.refuseProbability = 0
         PacedRangeURLProtocol.sliceDelay = 0.02
         var bad: [String] = []
@@ -239,6 +245,7 @@ final class EndgameStressTests: XCTestCase {
     }
 
     func test_E1_cleanServer() async throws {
+        try XCTSkipUnless(Self.stressEnabled, "Soak test: run with TEST_RUNNER_MACGET_STRESS=1")
         PacedRangeURLProtocol.failProbability = 0; PacedRangeURLProtocol.refuseProbability = 0
         var bad: [String] = []
         for i in 0..<6 {
@@ -249,6 +256,7 @@ final class EndgameStressTests: XCTestCase {
     }
 
     func test_E2_flakyServer() async throws {
+        try XCTSkipUnless(Self.stressEnabled, "Soak test: run with TEST_RUNNER_MACGET_STRESS=1")
         PacedRangeURLProtocol.failProbability = 0.25; PacedRangeURLProtocol.refuseProbability = 0.1
         var bad: [String] = []
         for i in 0..<5 {

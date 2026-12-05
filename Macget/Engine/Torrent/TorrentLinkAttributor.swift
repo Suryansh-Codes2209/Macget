@@ -28,9 +28,15 @@ actor TorrentLinkAttributor {
     /// can't consume their canned `nettop` output.
     private let autoSample: Bool
 
+    /// The shared aria2 daemon's pid. A named function rather than a closure in the
+    /// default argument, which the compiler flagged as an `await` with no async work.
+    @Sendable static func daemonPID() async -> Int32? {
+        await Aria2Daemon.shared.processIdentifier
+    }
+
     init(
         sampler: @escaping @Sendable (Int32) async -> String? = TorrentLinkAttributor.runNettop,
-        pidProvider: @escaping @Sendable () async -> Int32? = { await Aria2Daemon.shared.processIdentifier },
+        pidProvider: @escaping @Sendable () async -> Int32? = TorrentLinkAttributor.daemonPID,
         autoSample: Bool = true
     ) {
         self.sampler = sampler

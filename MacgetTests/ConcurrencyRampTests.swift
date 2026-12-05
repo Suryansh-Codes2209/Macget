@@ -203,7 +203,10 @@ final class ConcurrencyRampTests: XCTestCase {
         let total: Int64 = 128 * 1024 * 1024
         RangeStubURLProtocol.totalBytes = total
         RangeStubURLProtocol.recorder = ConcurrencyRecorder()
-        RangeStubURLProtocol.responseDelay = 1.0
+        // Workers open 100 ms apart, so the 8th starts ~0.7 s in. A 1 s delay left
+        // ~0.3 s of slack and a slow CI runner saw the first piece finish before the
+        // 8th connection opened (peak 7). 3 s keeps the assertion meaningful.
+        RangeStubURLProtocol.responseDelay = 3.0
 
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("macget-ramp-\(UUID().uuidString)")

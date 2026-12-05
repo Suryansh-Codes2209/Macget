@@ -15,8 +15,9 @@ final class ClipboardWatcher {
         self.enabled = enabled
         if enabled {
             lastChangeCount = NSPasteboard.general.changeCount
-            timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
-                Task { @MainActor [weak self] in self?.tick() }
+            timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                Task { @MainActor in self.tick() }
             }
         } else {
             timer?.invalidate()

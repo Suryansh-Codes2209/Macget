@@ -24,6 +24,7 @@ struct MacgetApp: App {
             ContentView(listVM: listVM, appEnvironment: environment, mediaPick: environment.mediaPick, authPrompt: environment.authPrompt, inspector: inspector,
                         settingsVM: settingsVM, connections: connections)
                 .frame(minWidth: 720, minHeight: 420)
+                .themedRoot()
                 .task {
                     appDelegate.environment = environment
                     listVM.bootstrap()
@@ -71,6 +72,7 @@ struct MacgetApp: App {
 
         Settings {
             SettingsView(vm: settingsVM, connections: connections)
+                .themedRoot()
         }
     }
 }

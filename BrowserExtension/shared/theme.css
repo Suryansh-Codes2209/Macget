@@ -51,6 +51,12 @@
   --warn-soft: rgba(106, 68, 0, 0.1);
   --bad-soft: rgba(158, 42, 32, 0.1);
 
+  /* The hero is slate in both appearances, so its error state always uses
+   * Night's err ink (#f48c79), which is the one that reads on slate. */
+  --hero-bad: #f48c79;
+  --hero-bad-soft: rgba(244, 140, 121, 0.3);
+  --hero-bad-ring: rgba(244, 140, 121, 0.55);
+
   /* type */
   --display: -apple-system, "SF Pro Display", BlinkMacSystemFont, sans-serif;
   --body: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
@@ -134,7 +140,7 @@ body {
 }
 .hero[data-state="connected"] { --glow: rgba(226, 216, 199, 0.34); --edge: #6cc07b; }
 .hero[data-state="paused"]    { --glow: rgba(161, 157, 152, 0.18); --edge: #a19d98; }
-.hero[data-state="unreachable"] { --glow: rgba(244, 140, 121, 0.24); --edge: #f48c79; }
+.hero[data-state="unreachable"] { --glow: rgba(244, 140, 121, 0.24); --edge: var(--hero-bad); }
 
 /* The signal bar: a hairline along the hero's bottom edge that carries the
  * same state color. Thin enough to be ambient, bright enough to notice change. */

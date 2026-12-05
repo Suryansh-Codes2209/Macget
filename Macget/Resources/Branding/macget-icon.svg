@@ -1,32 +1,37 @@
 <svg viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="MacGet app icon">
   <defs>
-    <!-- Warm brand gradient (top: honey → mid: amber → bottom: deep umber).
-         Honey and amber are the app's BrandHoney/BrandAmber; umber has no app
-         equivalent — the UI never needs a dark end, but the icon does or the
-         squircle reads flat. -->
+    <!-- Moon haze ground: dusk at the top, ink in the middle, night at the
+         bottom. Values come from ThemePalette.moonHaze. -->
     <linearGradient id="bgGrad" x1="512" y1="0" x2="512" y2="1024" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#F7C45E"/>
-      <stop offset="0.5" stop-color="#E8963C"/>
-      <stop offset="1" stop-color="#8A4A14"/>
+      <stop offset="0" stop-color="#747883"/>
+      <stop offset="0.55" stop-color="#3A404E"/>
+      <stop offset="1" stop-color="#232836"/>
     </linearGradient>
 
-    <!-- Soft top gloss for the macOS Tahoe glass feel -->
+    <!-- Soft moonlight from above -->
     <radialGradient id="gloss" cx="512" cy="-100" r="780" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.45"/>
-      <stop offset="0.6" stop-color="#FFFFFF" stop-opacity="0.06"/>
-      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset="0" stop-color="#E2D8C7" stop-opacity="0.40"/>
+      <stop offset="0.6" stop-color="#E2D8C7" stop-opacity="0.06"/>
+      <stop offset="1" stop-color="#E2D8C7" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- The hero card's haze, off the top-right corner -->
+    <radialGradient id="haze" cx="870" cy="-200" r="760" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#A19D98" stop-opacity="0.38"/>
+      <stop offset="1" stop-color="#A19D98" stop-opacity="0"/>
     </radialGradient>
 
     <!-- Subtle bottom inner glow (gives the dome/spherical depth Apple icons have) -->
     <radialGradient id="bottomGlow" cx="512" cy="1100" r="600" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#5C2E08" stop-opacity="0.45"/>
-      <stop offset="1" stop-color="#5C2E08" stop-opacity="0"/>
+      <stop offset="0" stop-color="#232836" stop-opacity="0.50"/>
+      <stop offset="1" stop-color="#232836" stop-opacity="0"/>
     </radialGradient>
 
-    <!-- White elements: pure white at top, hint of warm at bottom (echoes the bg) -->
+    <!-- Bars and arrowhead: raised cream, lightened at the foot (#EEE8DE rather
+         than #E2D8C7) so the three bars hold apart from the tile at 16 px -->
     <linearGradient id="whiteGrad" x1="512" y1="220" x2="512" y2="860" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#FFFFFF"/>
-      <stop offset="1" stop-color="#FFF0DC"/>
+      <stop offset="0" stop-color="#F9F6F0"/>
+      <stop offset="1" stop-color="#EEE8DE"/>
     </linearGradient>
 
     <!-- Soft drop shadow under the arrow -->
@@ -51,6 +56,8 @@
     <rect width="1024" height="1024" fill="url(#bottomGlow)"/>
     <!-- Top glass highlight -->
     <rect width="1024" height="1024" fill="url(#gloss)"/>
+    <!-- Haze from the top-right -->
+    <rect width="1024" height="1024" fill="url(#haze)"/>
 
     <!-- The icon: 3 parallel download "chunks" merging into a single arrowhead.
          Heights are deliberately unequal — telling the multi-thread story:
@@ -72,7 +79,7 @@
     </g>
   </g>
 
-  <!-- Crisp 1px rim for definition on light backgrounds -->
+  <!-- Haze rim, so the tile keeps an edge on a dark Dock as well as a light one -->
   <rect x="0.5" y="0.5" width="1023" height="1023" rx="229.5" ry="229.5"
-        fill="none" stroke="rgba(0,0,0,0.10)" stroke-width="1"/>
+        fill="none" stroke="#A19D98" stroke-opacity="0.45" stroke-width="1"/>
 </svg>

@@ -32,6 +32,7 @@ struct SettingsView: View {
             set: { if !$0 { vm.torrentSetup.cancel() } }
         )) {
             TorrentSetupSheet(model: vm.torrentSetup)
+                .themedRoot()
         }
     }
 

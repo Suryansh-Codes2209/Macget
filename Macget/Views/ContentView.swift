@@ -124,30 +124,35 @@ struct ContentView: View {
                 vm: AddDownloadViewModel(environment: appEnvironment, settings: appEnvironment.settings),
                 isPresented: $showingAddSheet
             )
+            .themedRoot()
         }
         .sheet(isPresented: $showingBookBrowser) {
             BookBrowserView(
                 model: appEnvironment.bookBrowser(),
                 isPresented: $showingBookBrowser
             )
+            .themedRoot()
         }
         .sheet(isPresented: Binding(
             get: { mediaPick.isPresented },
             set: { if !$0 { mediaPick.cancel() } }
         )) {
             MediaPickSheet(model: mediaPick)
+                .themedRoot()
         }
         .sheet(isPresented: Binding(
             get: { authPrompt.isPresented },
             set: { if !$0 { authPrompt.cancel() } }
         )) {
             AuthPromptSheet(model: authPrompt)
+                .themedRoot()
         }
         .sheet(isPresented: Binding(
             get: { appEnvironment.torrentSetup.isPresented },
             set: { if !$0 { appEnvironment.torrentSetup.cancel() } }
         )) {
             TorrentSetupSheet(model: appEnvironment.torrentSetup)
+                .themedRoot()
         }
         .searchable(text: $listVM.searchText, prompt: "Search downloads")
         .onChange(of: listVM.searchText) { _, _ in listVM.filterRefreshed() }

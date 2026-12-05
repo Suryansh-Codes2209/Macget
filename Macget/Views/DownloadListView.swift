@@ -140,6 +140,7 @@ struct DownloadListView: View {
                     vm.updateTorrentFileSelection(row.id, selectedIndices: indices)
                 }
             )
+            .themedRoot()
         }
     }
 

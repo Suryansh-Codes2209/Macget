@@ -18,7 +18,7 @@
       white-space: nowrap;
     }
     .pill.off { background: rgba(0,0,0,.22); opacity: .8; }
-    .pill.bad { background: rgba(208,52,44,.45); box-shadow: inset 0 0 0 1px rgba(255,140,130,.5); }
+    .pill.bad { background: var(--hero-bad-soft); box-shadow: inset 0 0 0 1px var(--hero-bad-ring); }
 
     main { padding: 12px; display: flex; flex-direction: column; gap: 9px; }
 
@@ -83,7 +83,7 @@
       padding: 6px; border-radius: 8px; text-align: center;
     }
     .settings-link:hover { color: var(--text); background: var(--card); }
-    .settings-link:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(240,166,78,.4); }
+    .settings-link:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--focus); }
   </style>
 </head>
 <body>

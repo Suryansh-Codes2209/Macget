@@ -54,11 +54,12 @@ render "$ICON"  512 "$APPICON/icon_256x256@2x.png"
 render "$ICON"  512 "$APPICON/icon_512x512.png"
 render "$ICON" 1024 "$APPICON/icon_512x512@2x.png"
 
-echo "BrowserExtension"
-for browser in chromium firefox; do
-    for size in 16 32 48 128; do
-        render "$ICON" "$size" "BrowserExtension/$browser/icons/icon-$size.png"
-    done
+# One set for every browser: BrowserExtension/build.sh copies shared/icons into
+# each browser's build. (This used to write chromium/ and firefox/ folders that
+# no longer exist.)
+echo "BrowserExtension/shared/icons"
+for size in 16 32 48 128; do
+    render "$ICON" "$size" "BrowserExtension/shared/icons/icon-$size.png"
 done
 
 # launch/ is gitignored (social/marketing assets). Only refresh it if present.

@@ -67,7 +67,13 @@ enum RangeProbe {
         req.httpMethod = "GET"
         apply(headers, to: &req)
         req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
-        let (_, response) = try await data(for: req, credential: credential, session: session)
+        // Only the headers matter. A server that ignores Range answers 200 with
+        // the *whole* body; `data(for:)` would buffer all of it into RAM (and a
+        // multi-GB file would leave the row stuck in Queued), so stream it and
+        // cancel as soon as the response head is in.
+        let responder = AuthChallengeResponder(credential: credential)
+        let (bytes, response) = try await session.bytes(for: req, delegate: responder)
+        bytes.task.cancel()
         guard let http = response as? HTTPURLResponse else { throw RangeProbeError.noResponse }
 
         let acceptsRanges: Bool

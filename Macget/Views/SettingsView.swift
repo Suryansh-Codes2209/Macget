@@ -1,12 +1,14 @@
 import SwiftUI
 
 struct SettingsView: View {
+    @Environment(\.theme) private var theme
     @Bindable var vm: SettingsViewModel
     let connections: ConnectionsModel
     @State private var mediaToolStatus: String?
     /// nil until the first read of `HostCapStore` lands.
     @State private var learnedHostCount: Int?
     @State private var torrentBondingFallback = false
+    @AppStorage(AppearanceOverride.storageKey) private var appearance = AppearanceOverride.system.rawValue
 
     var body: some View {
         TabView {
@@ -38,6 +40,12 @@ struct SettingsView: View {
 
     private var generalTab: some View {
         Form {
+            Section {
+                Picker("Appearance", selection: $appearance) {
+                    ForEach(AppearanceOverride.allCases) { Text($0.displayName).tag($0.rawValue) }
+                }
+                .pickerStyle(.segmented)
+            }
             Section {
                 HStack {
                     Text("Default folder")
@@ -209,6 +217,15 @@ struct SettingsView: View {
         Form {
             Section {
                 Toggle("Combine internet connections", isOn: $vm.settings.bonding.enabled)
+                if let bondTorrents = TrackDBridge.bondTorrentsBinding(vm) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Toggle("Also combine connections for torrents", isOn: bondTorrents)
+                        Text("Off by default. Changing links restarts running torrents.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .disabled(!vm.settings.bonding.enabled)
+                }
                 if vm.settings.bonding.enabled {
                     if connections.links.isEmpty {
                         Text("Looking for connections…").foregroundStyle(.secondary)
@@ -219,7 +236,7 @@ struct SettingsView: View {
                             set: { vm.settings.bonding.setLink(link.id, enabled: $0) }
                         )) {
                             HStack(spacing: 6) {
-                                Circle().fill(LinkPalette.color(for: link.kind)).frame(width: 8, height: 8)
+                                Circle().fill(LinkPalette.color(for: link.kind, theme: theme)).frame(width: 8, height: 8)
                                 Text(link.displayName)
                                 Text(link.isDefaultRoute ? "Connected · default route" : "Connected")
                                     .font(.caption)

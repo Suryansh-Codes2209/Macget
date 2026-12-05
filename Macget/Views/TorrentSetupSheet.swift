@@ -127,17 +127,20 @@ struct TorrentSetupSheet: View {
         HStack {
             Spacer()
             Button("Cancel") { model.cancel() }
+                .buttonStyle(.moon(.ghost))
                 .keyboardShortcut(.cancelAction)
             switch model.phase {
             case .acknowledge:
                 Button(model.alreadyAcknowledged ? "Install aria2" : "Enable Torrents") {
                     model.confirm()
                 }
+                .buttonStyle(.moon(.primary))
                 .keyboardShortcut(.defaultAction)
             case .installing:
                 Button("Enable Torrents") {}.disabled(true)
             case .failed:
                 Button("Try Again") { model.retry() }
+                    .buttonStyle(.moon(.primary))
                     .keyboardShortcut(.defaultAction)
             }
         }

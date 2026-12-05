@@ -43,6 +43,7 @@ struct ConnectionsToolbarButton: View {
 
 /// Combine switch, one switch per link, and the mobile-data caveat.
 struct ConnectionsPopover: View {
+    @Environment(\.theme) private var theme
     let chips: [ConnectionChip]
     let settingsVM: SettingsViewModel
 
@@ -97,7 +98,7 @@ struct ConnectionsPopover: View {
         Toggle(isOn: linkEnabled(chip.id)) {
             HStack(spacing: 8) {
                 Circle()
-                    .fill(LinkPalette.color(for: chip.kind))
+                    .fill(LinkPalette.color(for: chip.kind, theme: theme))
                     .frame(width: 8, height: 8)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(chip.displayName)

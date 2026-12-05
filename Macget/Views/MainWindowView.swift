@@ -131,24 +131,28 @@ struct MainWindowView: View {
         .sheet(isPresented: $showingBookBrowser) {
             BookBrowserView(model: appEnvironment.bookBrowser(), isPresented: $showingBookBrowser)
                 .themedRoot()
+                .presentationBackground(theme.surface)
         }
         .sheet(isPresented: Binding(
             get: { mediaPick.isPresented },
             set: { if !$0 { mediaPick.cancel() } }
         )) {
             MediaPickSheet(model: mediaPick).themedRoot()
+                .presentationBackground(theme.surface)
         }
         .sheet(isPresented: Binding(
             get: { authPrompt.isPresented },
             set: { if !$0 { authPrompt.cancel() } }
         )) {
             AuthPromptSheet(model: authPrompt).themedRoot()
+                .presentationBackground(theme.surface)
         }
         .sheet(isPresented: Binding(
             get: { appEnvironment.torrentSetup.isPresented },
             set: { if !$0 { appEnvironment.torrentSetup.cancel() } }
         )) {
             TorrentSetupSheet(model: appEnvironment.torrentSetup).themedRoot()
+                .presentationBackground(theme.surface)
         }
         .sheet(item: $filePickerRow) { row in
             TorrentFilePickerSheet(
@@ -158,6 +162,7 @@ struct MainWindowView: View {
                 onApply: { listVM.updateTorrentFileSelection(row.id, selectedIndices: $0) }
             )
             .themedRoot()
+            .presentationBackground(theme.surface)
         }
         .task { connections.start() }
         .task {

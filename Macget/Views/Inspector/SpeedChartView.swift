@@ -14,6 +14,7 @@ import SwiftUI
 /// has nothing to interpolate, and a display-linked redraw of an idle panel is
 /// pure battery cost.
 struct SpeedChartView: View {
+    @Environment(\.theme) private var theme
     let series: SpeedSeries
     /// Drives the animated redraw and the leading dot. False when idle.
     let isLive: Bool
@@ -39,11 +40,11 @@ struct SpeedChartView: View {
                 .frame(height: height)
                 .background(
                     RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
-                        .fill(Theme.Palette.surfaceElevated)
+                        .fill(theme.raised)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
-                        .strokeBorder(Theme.Palette.stroke, lineWidth: 1)
+                        .strokeBorder(theme.stroke, lineWidth: 1)
                 )
                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
         }
@@ -77,7 +78,7 @@ struct SpeedChartView: View {
                 Text(ByteFormatter.speedString(series.current))
                     .font(.system(size: 22, weight: .semibold, design: .rounded))
                     .monospacedDigit()
-                    .foregroundStyle(Theme.progressGradient)
+                    .foregroundStyle(theme.text)
                     .contentTransition(.numericText())
                 if let caption {
                     Text(caption)
@@ -139,14 +140,14 @@ struct SpeedChartView: View {
         area.closeSubpath()
 
         context.fill(area, with: .linearGradient(
-            Gradient(colors: [Theme.Palette.amber.opacity(0.42),
-                              Theme.Palette.amber.opacity(0.02)]),
+            Gradient(colors: [theme.ink2.opacity(0.25),
+                              theme.ink2.opacity(0.02)]),
             startPoint: .zero,
             endPoint: CGPoint(x: 0, y: size.height)
         ))
 
         context.stroke(line, with: .linearGradient(
-            Gradient(colors: [Theme.Palette.amber, Theme.Palette.honey]),
+            Gradient(colors: [theme.ink, theme.ink]),
             startPoint: .zero,
             endPoint: CGPoint(x: size.width, y: 0)
         ), style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
@@ -191,7 +192,7 @@ struct SpeedChartView: View {
             line.addLine(to: next)
         }
 
-        context.stroke(line, with: .color(Theme.Palette.honey.opacity(0.55)),
+        context.stroke(line, with: .color(theme.haze.opacity(0.9)),
                        style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: [3, 2]))
     }
 
@@ -203,7 +204,7 @@ struct SpeedChartView: View {
             let y = size.height * fraction
             rule.move(to: CGPoint(x: 0, y: y))
             rule.addLine(to: CGPoint(x: size.width, y: y))
-            context.stroke(rule, with: .color(Theme.Palette.stroke.opacity(0.6)),
+            context.stroke(rule, with: .color(theme.stroke.opacity(0.6)),
                            style: StrokeStyle(lineWidth: 0.5, dash: [2, 3]))
         }
     }
@@ -213,10 +214,10 @@ struct SpeedChartView: View {
         context.drawLayer { layer in
             layer.addFilter(.blur(radius: 4))
             layer.fill(Path(ellipseIn: CGRect(x: p.x - 6, y: p.y - 6, width: 12, height: 12)),
-                       with: .color(Theme.Palette.honey.opacity(0.7)))
+                       with: .color(theme.ink.opacity(0.25)))
         }
         context.fill(Path(ellipseIn: CGRect(x: p.x - 2.5, y: p.y - 2.5, width: 5, height: 5)),
-                     with: .color(Theme.Palette.honey))
+                     with: .color(theme.ink))
     }
 
     /// Progress from the last sample toward the next, 0...1. Clamped so a paused

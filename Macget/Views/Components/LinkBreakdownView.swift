@@ -1,24 +1,17 @@
 import SwiftUI
 
 /// Stable colors per link kind, so "green" always means the phone.
+/// Moon haze link colours. The chart, the chips and the lists agree because
+/// they all key on the link's kind: Wi-Fi `ink`, the tethered phone `haze`,
+/// Ethernet `ink2`, anything else `muted`. In practice that is "first link
+/// ink, second haze, third ink2".
 enum LinkPalette {
-    /// Moon haze link colours by position: first `ink`, second `haze`, third
-    /// `ink2`, then the muted text tone.
-    static func color(at index: Int, theme: ResolvedTheme) -> Color {
-        switch index {
-        case 0: return theme.ink
-        case 1: return theme.haze
-        case 2: return theme.ink2
-        default: return theme.muted
-        }
-    }
-
-    static func color(for kind: NetworkLink.Kind) -> Color {
+    static func color(for kind: NetworkLink.Kind, theme: ResolvedTheme) -> Color {
         switch kind {
-        case .wifi: return .blue
-        case .tethered: return .green
-        case .wiredEthernet: return .orange
-        case .other: return .gray
+        case .wifi:          return theme.ink
+        case .tethered:      return theme.haze
+        case .wiredEthernet: return theme.ink2
+        case .other:         return theme.muted
         }
     }
 }
@@ -51,6 +44,7 @@ enum LinkBreakdownText {
 
 /// A thin stacked bar of each link's share of current speed, with a caption.
 struct LinkBreakdownView: View {
+    @Environment(\.theme) private var theme
     let links: [LinkStat]
     var showsCaption = true
 
@@ -63,7 +57,7 @@ struct LinkBreakdownView: View {
                 HStack(spacing: 1) {
                     ForEach(moving) { link in
                         Rectangle()
-                            .fill(LinkPalette.color(for: link.kind))
+                            .fill(LinkPalette.color(for: link.kind, theme: theme))
                             .frame(width: max(2, geo.size.width * link.speedBytesPerSec / total))
                     }
                 }

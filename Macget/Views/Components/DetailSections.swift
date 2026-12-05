@@ -57,9 +57,9 @@ struct DetailSections: View {
             section("Network links", subtitle: row.links.contains(where: \.isEstimate) ? "estimated" : "\(row.links.count)") {
                 VStack(alignment: .leading, spacing: 8) {
                     LinkSpeedChartView(series: model.linkSeries, links: row.links)
-                    ForEach(Array(row.links.enumerated()), id: \.element.id) { index, link in
+                    ForEach(row.links) { link in
                         HStack(spacing: 6) {
-                            Circle().fill(LinkPalette.color(at: index, theme: theme)).frame(width: 7, height: 7)
+                            Circle().fill(LinkPalette.color(for: link.kind, theme: theme)).frame(width: 7, height: 7)
                             Text(link.displayName).lineLimit(1)
                             Spacer()
                             if link.status == .active {

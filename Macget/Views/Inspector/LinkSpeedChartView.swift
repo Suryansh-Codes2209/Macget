@@ -4,6 +4,7 @@ import Charts
 /// Stacked throughput by network link: the height is total speed, each band is
 /// one link's contribution.
 struct LinkSpeedChartView: View {
+    @Environment(\.theme) private var theme
     let series: [String: SpeedSeries]
     let links: [LinkStat]
     var height: CGFloat = 72
@@ -35,7 +36,7 @@ struct LinkSpeedChartView: View {
         }
         .chartForegroundStyleScale(
             domain: links.map(\.linkID),
-            range: links.map { LinkPalette.color(for: $0.kind) }
+            range: links.map { LinkPalette.color(for: $0.kind, theme: theme) }
         )
         .chartXAxis(.hidden)
         .chartYAxis {

@@ -46,8 +46,8 @@ const HISTORY_CAP = 20;
 const HANDOFF_TIMEOUT_MS = 5000;
 const HEALTH_TTL_MS = 30000;
 const BADGE_FLASH_MS = 3000;
-const BADGE_OK = "#1A9D4B";
-const BADGE_BAD = "#D0342C";
+const BADGE_OK = "#17602F";   // Moon haze success ink; white badge text 7.6:1
+const BADGE_BAD = "#9E2A20";  // Moon haze error ink; white badge text 7.5:1
 
 const sessionArea = api.storage.session || api.storage.local;
 

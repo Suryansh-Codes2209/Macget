@@ -73,6 +73,11 @@ struct AppSettings: Codable, Equatable, Sendable {
     var torrentAutoPortMapping: Bool
     /// Combine several internet links (Wi-Fi + tethered phone, …) for one download.
     var bonding: BondingSettings
+    /// Also spread torrent peers across the bonded links (aria2
+    /// `--multiple-interface`). Off by default, separately from `bonding`:
+    /// bonded torrents restart aria2 on every link change and bind outgoing
+    /// peers to addresses that inbound peers can't reach.
+    var bondTorrents: Bool
 
     init(
         defaultDestination: URL = AppSettings.systemDownloadsFolder(),
@@ -108,7 +113,8 @@ struct AppSettings: Codable, Equatable, Sendable {
         torrentAddPublicTrackers: Bool = true,
         torrentRequireEncryption: Bool = false,
         torrentAutoPortMapping: Bool = true,
-        bonding: BondingSettings = BondingSettings()
+        bonding: BondingSettings = BondingSettings(),
+        bondTorrents: Bool = false
     ) {
         self.defaultDestination = defaultDestination
         self.defaultThreadCount = max(1, min(Download.maxThreadCount, defaultThreadCount))
@@ -148,6 +154,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         self.torrentRequireEncryption = torrentRequireEncryption
         self.torrentAutoPortMapping = torrentAutoPortMapping
         self.bonding = bonding
+        self.bondTorrents = bondTorrents
     }
 
     /// The torrent settings as a value object handed to the aria2 daemon.
@@ -206,6 +213,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         torrentRequireEncryption = try c.decodeIfPresent(Bool.self, forKey: .torrentRequireEncryption) ?? defaults.torrentRequireEncryption
         torrentAutoPortMapping = try c.decodeIfPresent(Bool.self, forKey: .torrentAutoPortMapping) ?? defaults.torrentAutoPortMapping
         bonding = try c.decodeIfPresent(BondingSettings.self, forKey: .bonding) ?? defaults.bonding
+        bondTorrents = try c.decodeIfPresent(Bool.self, forKey: .bondTorrents) ?? defaults.bondTorrents
     }
 
     static func systemDownloadsFolder() -> URL {

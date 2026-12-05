@@ -149,6 +149,7 @@ actor DownloadEngine {
     func updateSettings(_ newSettings: AppSettings) async {
         let oldMax = settings.maxConcurrentDownloads
         let oldBonding = settings.bonding
+        let oldBondTorrents = settings.bondTorrents
         let sessionChanged = newSettings.requestTimeoutSeconds != settings.requestTimeoutSeconds
             || newSettings.proxyHost != settings.proxyHost
             || newSettings.proxyPort != settings.proxyPort
@@ -164,11 +165,14 @@ actor DownloadEngine {
             )
             log.info("Rebuilt URLSession for new proxy/timeout settings (applies to new downloads).")
         }
-        if newSettings.bonding != oldBonding {
+        if newSettings.bonding != oldBonding || newSettings.bondTorrents != oldBondTorrents {
             // Queued on the restart chain, not awaited: an aria2 restart takes
             // seconds, and holding this call open that long is what let a stale
-            // settings value land after a newer one.
+            // settings value land after a newer one. A no-op (no aria2 restart)
+            // unless the torrent address set actually changes.
             enqueueTorrentBonding()
+        }
+        if newSettings.bonding != oldBonding {
             for coordinator in coordinators.values {
                 await coordinator.updateBonding(settings.bonding)
             }
@@ -587,7 +591,7 @@ actor DownloadEngine {
     /// restarted (resume re-adds a paused one through the scheduler).
     private func performTorrentBonding() async {
         guard !isShuttingDown else { return }
-        let addresses = BondingPolicy.torrentAddresses(links: lastLinkSnapshot.links, settings: settings.bonding)
+        let addresses = Self.torrentBondingAddresses(links: lastLinkSnapshot.links, settings: settings)
         guard !TorrentRestartPlan.sameAddressSet(addresses, torrentBondingAddresses) else { return }
         torrentBondingAddresses = addresses
 
@@ -633,6 +637,14 @@ actor DownloadEngine {
                   let d = downloads[id] else { continue }
             startTorrent(for: d)
         }
+    }
+
+    /// The addresses aria2 should spread peers across. Empty unless the user
+    /// opted torrents into bonding (`bondTorrents`) — and an unchanged empty
+    /// set is what keeps link changes from restarting aria2.
+    static func torrentBondingAddresses(links: [NetworkLink], settings: AppSettings) -> [String] {
+        guard settings.bondTorrents else { return [] }
+        return BondingPolicy.torrentAddresses(links: links, settings: settings.bonding)
     }
 
     private func handleNetworkPath(satisfied: Bool) async {

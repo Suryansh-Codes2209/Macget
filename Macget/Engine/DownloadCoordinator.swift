@@ -215,6 +215,12 @@ actor DownloadCoordinator {
     /// (a completed download whose final state write was lost).
     private var adoptedFinishedFile = false
 
+    /// Bytes still needed when they don't fit in 95% of free space, else nil.
+    static func preflightDiskShortfall(total: Int64, alreadyWritten: Int64, available: Int64) -> Int64? {
+        let needed = max(0, total - max(0, alreadyWritten))
+        return needed > Int64(Double(available) * 0.95) ? needed : nil
+    }
+
     static func fileSize(at url: URL) -> Int64? {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               let size = attrs[.size] as? NSNumber else { return nil }
@@ -359,10 +365,12 @@ actor DownloadCoordinator {
         }
 
         // 2. Disk space pre-check.
-        if let available = DiskSpaceChecker.availableBytes(at: download.destinationFolder) {
-            if total > Int64(Double(available) * 0.95) {
-                throw CoordinatorError.insufficientDiskSpace(required: total, available: available)
-            }
+        //    A resume needs room only for what's left — but recorded progress
+        //    counts only if its partial is really there (see step 4b).
+        let alreadyWritten = Self.fileSize(at: download.partialFileURL) == total ? download.bytesDownloaded : 0
+        if let available = DiskSpaceChecker.availableBytes(at: download.destinationFolder),
+           let required = Self.preflightDiskShortfall(total: total, alreadyWritten: alreadyWritten, available: available) {
+            throw CoordinatorError.insufficientDiskSpace(required: required, available: available)
         }
 
         // 2b. Size known, but the server refuses Range. Chunking is impossible:

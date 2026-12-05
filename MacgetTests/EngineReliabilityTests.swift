@@ -259,4 +259,15 @@ final class EngineReliabilityTests: XCTestCase {
         XCTAssertFalse(states.contains(.failed), "pause during restart reported a failure: \(states)")
         XCTAssertEqual(out.status, .paused)
     }
+
+    // MARK: Resume disk-space pre-check
+
+    /// A resume only needs room for what's left, not the whole file again —
+    /// the partial already holds the rest.
+    func test_resumeDiskPrecheckCountsOnlyRemainingBytes() {
+        let gb: Int64 = 1_000_000_000
+        XCTAssertNil(DownloadCoordinator.preflightDiskShortfall(total: 10 * gb, alreadyWritten: 9 * gb, available: 2 * gb))
+        XCTAssertEqual(DownloadCoordinator.preflightDiskShortfall(total: 10 * gb, alreadyWritten: 2 * gb, available: 2 * gb), 8 * gb)
+        XCTAssertEqual(DownloadCoordinator.preflightDiskShortfall(total: 10 * gb, alreadyWritten: 0, available: 2 * gb), 10 * gb)
+    }
 }

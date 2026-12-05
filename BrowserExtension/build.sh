@@ -10,9 +10,10 @@
 #   build/firefox/    loadable unpacked
 #   dist/*.zip        packages for the stores
 #
-# The Chrome package must contain NO media-extraction code. That is enforced by
-# test/no-media-in-chrome.test.js, which runs against the assembled output below
-# and fails the build on any hit — not by anyone remembering to check.
+# The Chrome package must be downloads-only: no extraction code, no media
+# wording, and exactly the downloads/nativeMessaging/storage permissions. That
+# is enforced by test/no-media-in-chrome.test.js, which runs against the
+# assembled output below and fails the build on any hit.
 # See docs/superpowers/specs/2026-07-31-chrome-safe-extension-split-design.md.
 set -e
 cd "$(dirname "$0")"
@@ -22,8 +23,8 @@ if ! command -v node >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "Running logic tests ..."
-node --test test/heuristics.test.js >/dev/null
+echo "Running logic tests (capture policy and handoff) ..."
+node --test test/heuristics.test.js test/background.test.js >/dev/null
 
 # ---- assemble ---------------------------------------------------------------
 
@@ -43,7 +44,7 @@ splice() { # splice <src> <fragment|""> <dest>
   ' "$1" > "$3"
 }
 
-CORE_JS="heuristics.js background.js content.js popup.js options.js theme.css"
+CORE_JS="heuristics.js background.js popup.js options.js theme.css"
 
 rm -rf build
 mkdir -p build/chromium build/firefox dist
@@ -66,7 +67,7 @@ splice shared/options.html media/options-media.html build/firefox/options.html
 
 # ---- verify -----------------------------------------------------------------
 
-echo "Verifying the Chrome package contains no media code ..."
+echo "Verifying the Chrome package is downloads-only ..."
 node --test test/no-media-in-chrome.test.js >/dev/null
 
 # ---- package ----------------------------------------------------------------

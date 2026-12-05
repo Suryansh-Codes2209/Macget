@@ -13,9 +13,10 @@ enum NativeMessagingInstaller {
     static let hostName = "com.suryansh.macget"
 
     /// Chromium extension IDs allowed to launch the host. Chromium requires
-    /// explicit origins — no wildcards — so we list both:
+    /// explicit origins — no wildcards — so we list each one:
     ///   • the unpacked-dev ID, pinned by the `key` in manifest.json, and
     ///   • the Chrome Web Store ID assigned to the published extension.
+    /// An Edge Add-ons listing gets its own ID; add it here when it exists.
     static let chromiumExtensionIDs = [
         "knccbiljmilfmhfellkfbdmilpbdkgni",  // unpacked dev (manifest `key`)
         "ldmhmgglgemkoogpokfcgplbpfokcejl",  // Chrome Web Store (published)
@@ -24,24 +25,40 @@ enum NativeMessagingInstaller {
     /// Firefox add-on id (from `browser_specific_settings.gecko.id`).
     static let firefoxExtensionID = "macget@suryansh"
 
-    private static var home: URL { FileManager.default.homeDirectoryForCurrentUser }
-    private static var appSupport: URL { home.appendingPathComponent("Library/Application Support") }
+    /// Each browser's own folder under `~/Library/Application Support`. A
+    /// manifest goes into `<folder>/NativeMessagingHosts` only when the folder
+    /// already exists, i.e. the browser has been run on this Mac.
+    ///
+    /// The Arc, Vivaldi and Opera paths are from their documentation and
+    /// memory, not yet confirmed on a Mac with each browser installed.
+    static let chromiumBrowserFolders = [
+        "Google/Chrome",
+        "Google/Chrome Beta",
+        "Google/Chrome Dev",
+        "Google/Chrome Canary",
+        "Google/Chrome for Testing",
+        "Chromium",
+        "Microsoft Edge",
+        "Microsoft Edge Beta",
+        "Microsoft Edge Dev",
+        "Microsoft Edge Canary",
+        "BraveSoftware/Brave-Browser",
+        "BraveSoftware/Brave-Browser-Beta",
+        "BraveSoftware/Brave-Browser-Nightly",
+        "Arc/User Data",
+        "Vivaldi",
+        "com.operasoftware.Opera",
+        "com.operasoftware.OperaGX",
+    ]
 
-    /// Chromium-family `NativeMessagingHosts` directories.
-    private static var chromiumHostDirs: [URL] {
-        [
-            "Google/Chrome",
-            "Google/Chrome Beta",
-            "Google/Chrome Canary",
-            "Microsoft Edge",
-            "BraveSoftware/Brave-Browser",
-            "Chromium",
-        ].map { appSupport.appendingPathComponent($0).appendingPathComponent("NativeMessagingHosts") }
+    static let firefoxBrowserFolder = "Mozilla"
+
+    private static var defaultAppSupport: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
     }
 
-    /// Firefox `NativeMessagingHosts` directory.
-    private static var firefoxHostDir: URL {
-        appSupport.appendingPathComponent("Mozilla/NativeMessagingHosts")
+    private static func hostsDirectory(_ folder: String, in appSupport: URL) -> URL {
+        appSupport.appendingPathComponent(folder).appendingPathComponent("NativeMessagingHosts")
     }
 
     /// Absolute path to the host executable inside the running app bundle. Lives
@@ -55,21 +72,27 @@ enum NativeMessagingInstaller {
 
     // MARK: - Public API
 
-    static func install() {
-        let path = hostExecutablePath
+    static func install(appSupport: URL? = nil, hostPath: String? = nil) {
+        let appSupport = appSupport ?? defaultAppSupport
+        let path = hostPath ?? hostExecutablePath
         guard FileManager.default.fileExists(atPath: path) else {
             log.error("Host executable missing at \(path); skipping manifest install.")
             return
         }
-        for dir in chromiumHostDirs {
-            write(manifest: chromiumManifest(path: path), to: dir)
+        let fm = FileManager.default
+        for folder in chromiumBrowserFolders
+        where fm.fileExists(atPath: appSupport.appendingPathComponent(folder).path) {
+            write(manifest: chromiumManifest(path: path), to: hostsDirectory(folder, in: appSupport))
         }
-        write(manifest: firefoxManifest(path: path), to: firefoxHostDir)
+        if fm.fileExists(atPath: appSupport.appendingPathComponent(firefoxBrowserFolder).path) {
+            write(manifest: firefoxManifest(path: path), to: hostsDirectory(firefoxBrowserFolder, in: appSupport))
+        }
     }
 
-    static func uninstall() {
-        for dir in chromiumHostDirs + [firefoxHostDir] {
-            let file = dir.appendingPathComponent("\(hostName).json")
+    static func uninstall(appSupport: URL? = nil) {
+        let appSupport = appSupport ?? defaultAppSupport
+        for folder in chromiumBrowserFolders + [firefoxBrowserFolder] {
+            let file = hostsDirectory(folder, in: appSupport).appendingPathComponent("\(hostName).json")
             try? FileManager.default.removeItem(at: file)
         }
     }

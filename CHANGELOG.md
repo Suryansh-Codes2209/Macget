@@ -7,6 +7,15 @@ All notable changes to Macget. Format follows [Keep a Changelog](https://keepach
 ### Fixed
 - **Out-of-range thread settings in `settings.json` are clamped on load.** The default connection count and max concurrent downloads now stay within 1–16 when decoded, matching what the Settings UI allows.
 
+### Browser extension (1.5)
+- **Downloads made while capture was off are no longer replayed.** The extension now hands a download over only when MacGet accepts it: the capture host waits up to 3.5 s for the app's answer, withdraws the request if none comes, and the app deletes unread anything older than two minutes. Turning capture back on ingests nothing from before.
+- **Images, saved pages and small files stay in the browser.** Only real file downloads are handed over: no web pages, images or page assets, and nothing under 1 MB by default (adjustable; unknown sizes only for file types such as archives, installers and documents). This also ends Chrome's "replace?" prompt after *Save image as*.
+- **No lost or duplicate downloads.** The browser's download is paused first and removed only after MacGet accepts it and while it is still running; otherwise it resumes. The app probes the URL first and refuses a web page or an unreachable server, so those stay in the browser too.
+- A burst of downloads no longer turns capture off; the excess just stays in the browser. Ordinary URLs such as `/download?link=report.pdf` are no longer filtered out as redirects.
+- Chrome extension is downloads-only: no context menus, no "Send this URL", no content script; permissions are `downloads`, `nativeMessaging` and `storage`, with cookies opt-in from the options page. Incognito downloads are never captured.
+- Browser captures go straight to the download engine; only the Firefox add-on can start a media extraction.
+- The host manifest is installed for more Chromium browsers (Arc, Vivaldi, Opera, Brave and Edge channels, Chrome Dev and for Testing), and only for browsers that are present.
+
 ## [1.4.0] — 2026-10-12
 
 Connection bonding, a tuned BitTorrent engine, and a menu bar presence.

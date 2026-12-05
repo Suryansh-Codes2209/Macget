@@ -21,8 +21,49 @@
     glyphs.media = '<svg viewBox="0 0 16 16" fill="currentColor"><path d="M6 4.2v7.6a.5.5 0 0 0 .76.43l6.1-3.8a.5.5 0 0 0 0-.86l-6.1-3.8A.5.5 0 0 0 6 4.2Z"/></svg>';
     classes.media = " video";
 
-    // runAction is declared by popup.js, which has not executed yet — resolved
-    // at click time, by which point it has.
+    const api = globalThis.browser || globalThis.chrome;
+    let noteTimer = null;
+
+    const showNote = (text, kind) => {
+      const note = $("actionNote");
+      note.textContent = text;
+      note.className = "action-note" + (kind ? " " + kind : "");
+      clearTimeout(noteTimer);
+      if (kind) noteTimer = setTimeout(() => { note.textContent = ""; note.className = "action-note"; }, 4000);
+    };
+
+    const currentTab = async () => {
+      const tabs = await api.tabs.query({ active: true, currentWindow: true });
+      return tabs && tabs[0];
+    };
+
+    // Run one capture action, keeping the button disabled until it resolves.
+    // loadRecent / refreshHealth are declared by popup.js, which runs after this
+    // file; they are resolved at click time, by which point it has.
+    const runAction = async (button, buildMessage, pendingText) => {
+      const tab = await currentTab();
+      if (!tab || !isCapturable(tab.url)) {
+        showNote("This page can't be captured — MacGet handles http and https only.", "bad");
+        return;
+      }
+      button.disabled = true;
+      showNote(pendingText);
+      try {
+        const result = await api.runtime.sendMessage(buildMessage(tab));
+        if (result && result.ok) {
+          showNote("Sent to MacGet.", "ok");
+          loadRecent();
+        } else {
+          showNote((result && result.error) || "MacGet didn't take it.", "bad");
+        }
+      } catch (_) {
+        showNote("The extension's background worker isn't responding.", "bad");
+      } finally {
+        button.disabled = false;
+        refreshHealth(false);
+      }
+    };
+
     $("sendVideo").addEventListener("click", (e) => {
       runAction(
         e.currentTarget,

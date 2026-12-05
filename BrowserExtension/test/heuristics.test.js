@@ -62,34 +62,6 @@ test("isCapturable", async (t) => {
   });
 });
 
-test("looksLikeJumplink", async (t) => {
-  await t.test("flags known shortener hosts", () => {
-    assert.ok(h.looksLikeJumplink("https://bit.ly/xyz"));
-    assert.ok(h.looksLikeJumplink("https://ouo.io/abc"));
-  });
-  await t.test("flags known ad/redirect networks", () => {
-    assert.ok(h.looksLikeJumplink("https://ads.doubleclick.net/x"));
-    assert.ok(h.looksLikeJumplink("https://popads.net/y"));
-  });
-  await t.test("flags redirect-shaped URLs", () => {
-    assert.ok(h.looksLikeJumplink("https://example.com/out?url=https://evil.test/f.exe"));
-    assert.ok(h.looksLikeJumplink("https://example.com/goto/123"));
-    assert.ok(h.looksLikeJumplink("https://example.com/away?to=x"));
-    assert.ok(h.looksLikeJumplink("https://example.com/x?redirect=y"));
-  });
-  await t.test("leaves ordinary download URLs alone", () => {
-    // These are the false positives that would silently eat real downloads.
-    assert.ok(!h.looksLikeJumplink("https://example.com/files/report.pdf"));
-    assert.ok(!h.looksLikeJumplink("https://cdn.example.com/v1/video.mp4?token=abc"));
-    assert.ok(!h.looksLikeJumplink("https://github.com/o/r/releases/download/v1/app.dmg"));
-    assert.ok(!h.looksLikeJumplink("https://example.com/checkout/complete"));
-  });
-  await t.test("returns false for unparseable input", () => {
-    assert.ok(!h.looksLikeJumplink("nonsense"));
-    assert.ok(!h.looksLikeJumplink(undefined));
-  });
-});
-
 test("isDenied", async (t) => {
   await t.test("blocks the host and its subdomains", () => {
     assert.ok(h.isDenied("mail.google.com", ["mail.google.com"]));
@@ -180,5 +152,117 @@ test("relativeTime", async (t) => {
   });
   await t.test("never reports a negative future time", () => {
     assert.strictEqual(h.relativeTime(now + 5000, now), "just now");
+  });
+});
+
+// ---- capture policy ----------------------------------------------------------
+
+const MB = 1024 * 1024;
+const dl = (o) => Object.assign({
+  id: 1,
+  url: "https://cdn.example.com/files/archive.zip",
+  finalUrl: "https://cdn.example.com/files/archive.zip",
+  state: "in_progress",
+  mime: "application/zip",
+  totalBytes: 50 * MB,
+  incognito: false,
+}, o);
+const cfg = (o) => Object.assign({ denylist: [] }, o);
+
+test("captureDecision", async (t) => {
+  await t.test("skips a saved page (text/html)", () => {
+    for (const mime of ["text/html", "TEXT/HTML; charset=utf-8", "application/xhtml+xml", "multipart/related", "message/rfc822"]) {
+      const d = h.captureDecision(dl({ mime, finalUrl: "https://www.example.com/watch?v=abc", totalBytes: 5 * MB }), cfg());
+      assert.strictEqual(d.capture, false, mime);
+    }
+  });
+  await t.test("skips images, JSON, CSS and JS", () => {
+    for (const mime of ["image/png", "image/svg+xml", "image/jpeg", "application/json", "text/css", "text/javascript"]) {
+      const d = h.captureDecision(dl({ mime, totalBytes: 20 * MB }), cfg());
+      assert.strictEqual(d.capture, false, mime);
+    }
+  });
+  await t.test("skips a known size under 1 MB by default", () => {
+    const d = h.captureDecision(dl({ totalBytes: MB - 1 }), cfg());
+    assert.deepStrictEqual(d, { capture: false, reason: "small" });
+  });
+  await t.test("captures a known size of 1 MB or more", () => {
+    assert.deepStrictEqual(h.captureDecision(dl({ totalBytes: MB }), cfg()), { capture: true, reason: "ok" });
+  });
+  await t.test("minSizeBytes 0 captures any known size", () => {
+    const d = h.captureDecision(dl({ totalBytes: 10, finalUrl: "https://site.example/notes.txt", mime: "text/plain" }), cfg({ minSizeBytes: 0 }));
+    assert.strictEqual(d.capture, true);
+  });
+  await t.test("unknown size is captured only for an allowlisted extension or MIME", () => {
+    const unknown = { totalBytes: -1 };
+    assert.strictEqual(h.captureDecision(dl({ ...unknown, finalUrl: "https://site.example/setup.dmg", mime: "" }), cfg()).capture, true);
+    assert.strictEqual(h.captureDecision(dl({ ...unknown, finalUrl: "https://site.example/get?id=4", mime: "application/pdf" }), cfg()).capture, true);
+    assert.strictEqual(h.captureDecision(dl({ ...unknown, finalUrl: "https://site.example/get?id=4", mime: "audio/mpeg" }), cfg()).capture, true);
+    assert.deepStrictEqual(
+      h.captureDecision(dl({ ...unknown, finalUrl: "https://site.example/get?id=4", mime: "text/plain" }), cfg()),
+      { capture: false, reason: "unknown-size" }
+    );
+    assert.strictEqual(h.captureDecision(dl({ ...unknown, finalUrl: "https://site.example/data.csv", mime: "" }), cfg()).capture, false);
+    // minSizeBytes 0 does not open the door to unknown sizes.
+    assert.strictEqual(h.captureDecision(dl({ ...unknown, finalUrl: "https://site.example/data.csv", mime: "" }), cfg({ minSizeBytes: 0 })).capture, false);
+  });
+  await t.test("skips incognito, byExtensionId and non-in_progress items", () => {
+    assert.strictEqual(h.captureDecision(dl({ incognito: true }), cfg()).capture, false);
+    assert.strictEqual(h.captureDecision(dl({ byExtensionId: "otherext" }), cfg()).capture, false);
+    assert.strictEqual(h.captureDecision(dl({ state: "complete" }), cfg()).capture, false);
+    assert.strictEqual(h.captureDecision(dl({ state: "interrupted" }), cfg()).capture, false);
+  });
+  await t.test("skips blob:, data: and denylisted hosts", () => {
+    assert.strictEqual(h.captureDecision(dl({ url: "blob:https://x/uuid", finalUrl: "blob:https://x/uuid" }), cfg()).capture, false);
+    assert.strictEqual(h.captureDecision(dl({ url: "data:application/zip;base64,AA", finalUrl: "" }), cfg()).capture, false);
+    assert.strictEqual(h.captureDecision(dl({}), cfg({ denylist: ["example.com"] })).capture, false);
+  });
+  await t.test("captures /download?link=report.pdf", () => {
+    const d = h.captureDecision(dl({ finalUrl: "https://example.com/download?link=report.pdf", mime: "application/pdf", totalBytes: 5 * MB }), cfg());
+    assert.deepStrictEqual(d, { capture: true, reason: "ok" });
+  });
+});
+
+test("burstGate", async (t) => {
+  const run = (n, start, urlOf) => {
+    let state = {};
+    const out = [];
+    for (let i = 0; i < n; i += 1) {
+      const r = h.burstGate(state, urlOf(i), start + i);
+      out.push(r);
+      state = r.state;
+    }
+    return { out, state };
+  };
+
+  await t.test("allows the first 25 in a 10 s window", () => {
+    const { out } = run(25, 1_000_000, (i) => `https://s.example/${i}.zip`);
+    assert.ok(out.every((r) => r.allow));
+  });
+  await t.test('skips the 26th and reports reason "burst"', () => {
+    const { out } = run(26, 1_000_000, (i) => `https://s.example/${i}.zip`);
+    assert.deepStrictEqual([out[25].allow, out[25].reason], [false, "burst"]);
+  });
+  await t.test("window resets after 10 s", () => {
+    const { state } = run(30, 1_000_000, (i) => `https://s.example/${i}.zip`);
+    const r = h.burstGate(state, "https://s.example/late.zip", 1_000_000 + 10_001);
+    assert.strictEqual(r.allow, true);
+  });
+  await t.test("same URL within 15 s is a duplicate", () => {
+    const first = h.burstGate({}, "https://s.example/a.zip", 5_000_000);
+    const again = h.burstGate(first.state, "https://s.example/a.zip", 5_000_000 + 14_000);
+    assert.deepStrictEqual([again.allow, again.reason], [false, "duplicate"]);
+    const later = h.burstGate(first.state, "https://s.example/a.zip", 5_000_000 + 15_001);
+    assert.strictEqual(later.allow, true);
+  });
+  await t.test("never returns a state that disables capture", () => {
+    const { out, state } = run(100, 1_000_000, (i) => `https://s.example/${i}.zip`);
+    assert.ok(out.every((r) => !("enabled" in r.state)));
+    assert.deepStrictEqual(Object.keys(state).sort(), ["count", "recent", "windowStart"]);
+  });
+  await t.test("does not mutate the state it was given", () => {
+    const state = { windowStart: 0, count: 0, recent: {} };
+    h.burstGate(state, "https://s.example/a.zip", 1);
+    assert.deepStrictEqual(state, { windowStart: 0, count: 0, recent: {} });
   });
 });

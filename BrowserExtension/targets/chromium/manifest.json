@@ -1,27 +1,23 @@
 {
   "manifest_version": 3,
   "name": "MacGet Download Capture",
-  "version": "1.4",
-  "description": "Sends downloads started in Chrome / Edge / Brave to the Macget download manager.",
+  "version": "1.5",
+  "description": "Hands file downloads you start in Chrome to the MacGet download manager for macOS. Requires the MacGet app.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA1GIsKA4jt8BUkHmicfP0h+17m4kbOi2usUacV4jWOrNRLoM1aUaJfK2u8zfYwar8KUi78v/N1h9K36uLk9TRovoZRmGXwWnYGx1u5IYheA/4A6PdIRnk6QzIMf0u6PSAbVTBCUiZkinqvzGpeYMG2p7nqm4XmsxodQzjLd6U0RLnat7e6s+LOqpPr+8lqFpL0akIOBslwrNqw2+/ZX5JN42UqPfKGz4bUjWUYXEL5mbCM42HnAIP+U9kowup4beOTnyEmdm8eSjLVIelA78V2rplumP2JwSdRRWqmNWCOG+j0LjWSBJfO7RPUnbwcCMJMiJbTJMMwuXDMF/0BmpVSwIDAQAB",
-  "background": { "service_worker": "background.js" },
+  "incognito": "not_allowed",
+  "background": {
+    "service_worker": "background.js"
+  },
   "permissions": [
     "downloads",
-    "cookies",
     "nativeMessaging",
-    "storage",
-    "tabs",
-    "contextMenus",
-    "notifications"
+    "storage"
   ],
-  "host_permissions": ["<all_urls>"],
-  "content_scripts": [
-    {
-      "matches": ["<all_urls>"],
-      "js": ["content.js"],
-      "run_at": "document_idle",
-      "all_frames": false
-    }
+  "optional_permissions": [
+    "cookies"
+  ],
+  "optional_host_permissions": [
+    "<all_urls>"
   ],
   "options_page": "options.html",
   "icons": {

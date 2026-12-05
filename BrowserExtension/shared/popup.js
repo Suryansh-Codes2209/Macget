@@ -1,5 +1,5 @@
-// MacGet popup — connection state, the master toggle, this-tab actions, and
-// what was captured recently.
+// MacGet popup — connection state, the master toggle, and what was captured
+// recently.
 //
 // Settings other than the master toggle live in the options page. This surface
 // answers one question first: is MacGet actually working right now?
@@ -11,13 +11,13 @@ const STATUS_COPY = {
   checking: {
     pill: "Checking",
     title: "Checking connection",
-    desc: "Asking Macget whether it's listening.",
+    desc: "Asking MacGet whether it's listening.",
     retry: false,
   },
   connected: {
     pill: "Active",
-    title: "Connected to Macget",
-    desc: "Downloads you start are handed to the app.",
+    title: "Connected to MacGet",
+    desc: "File downloads you start are handed to the app once it accepts them.",
     retry: false,
   },
   paused: {
@@ -28,8 +28,8 @@ const STATUS_COPY = {
   },
   unreachable: {
     pill: "Not connected",
-    title: "Macget isn't connected",
-    desc: "Downloads stay in your browser. In Macget, open Settings → Browser integration and turn on auto-capture.",
+    title: "MacGet isn't connected",
+    desc: "Your downloads stayed in the browser. Open MacGet, then Settings → Browser integration, and turn capture on.",
     retry: true,
   },
 };
@@ -138,48 +138,6 @@ async function loadRecent() {
   }
 }
 
-// ---- this-tab actions -------------------------------------------------------
-
-let noteTimer = null;
-
-function showNote(text, kind) {
-  const note = $("actionNote");
-  note.textContent = text;
-  note.className = "action-note" + (kind ? " " + kind : "");
-  clearTimeout(noteTimer);
-  if (kind) noteTimer = setTimeout(() => { note.textContent = ""; note.className = "action-note"; }, 4000);
-}
-
-async function activeTab() {
-  const tabs = await api.tabs.query({ active: true, currentWindow: true });
-  return tabs && tabs[0];
-}
-
-/** Run one capture action, keeping the button disabled until it resolves. */
-async function runAction(button, buildMessage, pendingText) {
-  const tab = await activeTab();
-  if (!tab || !isCapturable(tab.url)) {
-    showNote("This page can't be captured — MacGet handles http and https only.", "bad");
-    return;
-  }
-  button.disabled = true;
-  showNote(pendingText);
-  try {
-    const result = await api.runtime.sendMessage(buildMessage(tab));
-    if (result && result.ok) {
-      showNote("Sent to MacGet.", "ok");
-      loadRecent();
-    } else {
-      showNote((result && result.error) || "MacGet didn't take it.", "bad");
-    }
-  } catch (e) {
-    showNote("The extension's background worker isn't responding.", "bad");
-  } finally {
-    button.disabled = false;
-    refreshHealth(false);
-  }
-}
-
 // ---- wiring -----------------------------------------------------------------
 
 async function load() {
@@ -206,22 +164,14 @@ $("retry").addEventListener("click", async () => {
   await refreshHealth(true);
 });
 
-$("sendUrl").addEventListener("click", (e) => {
-  runAction(
-    e.currentTarget,
-    (tab) => ({ type: "macget-capture-url", url: tab.url, tabId: tab.id }),
-    "Sending this URL…"
-  );
-});
-
 $("openOptions").addEventListener("click", () => {
   if (api.runtime.openOptionsPage) api.runtime.openOptionsPage();
   else window.open(api.runtime.getURL("options.html"));
   window.close();
 });
 
-// Stay live while open: the circuit breaker can flip `enabled`, and a capture
-// finishing in the background should land in the list without a reopen.
+// Stay live while open: a capture finishing in the background should land in
+// the list without a reopen, and a toggle elsewhere should show here.
 api.storage.onChanged.addListener((changes, area) => {
   if (changes.enabled) {
     lastEnabled = !!changes.enabled.newValue;

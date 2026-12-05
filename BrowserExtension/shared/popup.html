@@ -47,17 +47,6 @@
       margin-bottom: 9px;
     }
 
-    /* ---- this-tab actions ---- */
-    .actions { display: flex; gap: 7px; }
-    .actions .btn { flex: 1; }
-    .action-note {
-      font-size: 11.5px; margin-top: 9px; line-height: 1.4;
-      color: var(--text-dim); min-height: 0;
-    }
-    .action-note.ok { color: var(--ok); }
-    .action-note.bad { color: var(--bad); }
-    .action-note:empty { display: none; }
-
     /* ---- recent ---- */
     .recent ul { list-style: none; margin: -4px -4px 0; }
     .recent li {
@@ -113,7 +102,7 @@
       <span class="dot"></span>
       <div class="status-body">
         <div class="status-title" id="statusTitle">Checking connection</div>
-        <div class="status-desc" id="statusDesc">Asking Macget whether it's listening.</div>
+        <div class="status-desc" id="statusDesc">Asking MacGet whether it's listening.</div>
         <button class="btn" id="retry" hidden>Check again</button>
       </div>
     </section>
@@ -122,7 +111,7 @@
       <div class="row">
         <div>
           <div class="row-title">Capture downloads</div>
-          <div class="row-desc">Hand browser downloads to Macget.</div>
+          <div class="row-desc">Hand file downloads to MacGet. Pages, images and small files stay in the browser.</div>
         </div>
         <label class="switch">
           <input type="checkbox" id="enabled" />
@@ -131,14 +120,7 @@
       </div>
     </section>
 
-    <section class="card rise">
-      <div class="section-label">This tab</div>
-      <div class="actions">
-        <button class="btn btn-accent" id="sendUrl">Send this URL</button>
-        <!--MEDIA-SECTION-->
-      </div>
-      <div class="action-note" id="actionNote"></div>
-    </section>
+    <!--MEDIA-SECTION-->
 
     <section class="card rise">
       <div class="section-label">Recent</div>

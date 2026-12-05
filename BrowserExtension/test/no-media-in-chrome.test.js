@@ -94,14 +94,75 @@ test("the Chrome manifest does not request webRequest", () => {
   );
 });
 
-test("the Chrome content script is the gesture reporter alone", () => {
-  const manifest = JSON.parse(
-    fs.readFileSync(path.join(BUILD_DIR, "manifest.json"), "utf8")
-  );
-  const scripts = (manifest.content_scripts || []).flatMap((entry) => entry.js || []);
+const readManifest = () =>
+  JSON.parse(fs.readFileSync(path.join(BUILD_DIR, "manifest.json"), "utf8"));
+const readBuilt = (name) => fs.readFileSync(path.join(BUILD_DIR, name), "utf8");
+
+test("the Chrome manifest requests exactly downloads, nativeMessaging, storage", () => {
   assert.deepStrictEqual(
-    scripts,
-    ["content.js"],
-    "the Chrome build must inject no content script other than the gesture reporter"
+    [...(readManifest().permissions || [])].sort(),
+    ["downloads", "nativeMessaging", "storage"]
   );
+});
+
+test("cookies and <all_urls> are optional in Chrome", () => {
+  const m = readManifest();
+  assert.deepStrictEqual(m.optional_permissions, ["cookies"]);
+  assert.deepStrictEqual(m.optional_host_permissions, ["<all_urls>"]);
+  assert.strictEqual(m.host_permissions, undefined, "host access must not be requested at install");
+});
+
+test("the Chrome manifest has no content_scripts, tabs, contextMenus or notifications", () => {
+  const m = readManifest();
+  assert.strictEqual(m.content_scripts, undefined);
+  const all = [...(m.permissions || []), ...(m.optional_permissions || [])];
+  for (const p of ["tabs", "activeTab", "contextMenus", "notifications", "webRequest"]) {
+    assert.ok(!all.includes(p), `${p} must not be requested`);
+  }
+});
+
+test("the Chrome manifest is version 1.5 and incognito not_allowed", () => {
+  const m = readManifest();
+  assert.strictEqual(m.version, "1.5");
+  assert.strictEqual(m.incognito, "not_allowed");
+});
+
+test("the Chrome package has no media wording", () => {
+  const WORDING = /video|movie|stream|youtube|yt-|proxy/i;
+  const hits = [];
+  for (const file of walk(BUILD_DIR)) {
+    const lines = fs.readFileSync(file, "utf8").split("\n");
+    lines.forEach((line, i) => {
+      const cleaned = line.replace(/@media\b/g, "");
+      if (WORDING.test(cleaned)) hits.push(`${path.relative(BUILD_DIR, file)}:${i + 1}: ${line.trim()}`);
+    });
+  }
+  assert.deepStrictEqual(hits, [], `reword these lines:\n  ${hits.join("\n  ")}`);
+});
+
+test("content.js is not in the Chrome package", () => {
+  assert.ok(!fs.existsSync(path.join(BUILD_DIR, "content.js")));
+});
+
+test("the Chrome popup has no send-this-URL action", () => {
+  for (const name of ["popup.html", "popup.js"]) {
+    const text = readBuilt(name);
+    for (const word of ["sendUrl", "runAction", "macget-capture-url", "tabs.query", "actionNote"]) {
+      assert.ok(!text.includes(word), `${name} still contains ${word}`);
+    }
+  }
+});
+
+test("the Chrome options page is downloads-only", () => {
+  const html = readBuilt("options.html");
+  const js = readBuilt("options.js");
+  for (const word of ["jumplink", "gestureWindow", "id=\"notifications\""]) {
+    assert.ok(!html.includes(word) && !js.includes(word), `options still contains ${word}`);
+  }
+  assert.ok(html.includes('id="cookies"'), "options needs the cookies toggle");
+  assert.ok(html.includes("Send cookies so signed-in downloads work"));
+  assert.match(js, /permissions\.request\(/);
+  assert.match(js, /permissions\.remove\(/);
+  assert.match(js, /permissions\.contains\(/);
+  assert.match(js, /minSizeBytes:\s*1024 \* 1024/, "minSizeBytes defaults to 1 MB");
 });

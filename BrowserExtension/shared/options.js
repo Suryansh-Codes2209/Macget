@@ -8,12 +8,13 @@ const HOST_NAME = "com.suryansh.macget";
 const DEFAULTS = {
   enabled: true,
   denylist: [],
-  minSizeBytes: 0,
-  jumplinkFilterEnabled: true,
-  gestureWindowMs: 2000,
-  notificationsEnabled: true,
+  minSizeBytes: 1024 * 1024,
   badgeEnabled: true,
 };
+
+// Cookie access is optional on Chrome (granted from the toggle below) and
+// required on Firefox. Read the manifest rather than sniffing the browser.
+const COOKIE_PERMISSIONS = { permissions: ["cookies"], origins: ["<all_urls>"] };
 
 /**
  * Optional settings sections contributed by a feature module whose markup was
@@ -77,11 +78,7 @@ async function load() {
 
   $("enabled").checked = !!cfg.enabled;
   $("minSize").value = cfg.minSizeBytes > 0 ? Math.round(cfg.minSizeBytes / (1024 * 1024)) : 0;
-  $("notifications").checked = cfg.notificationsEnabled !== false;
   $("badge").checked = cfg.badgeEnabled !== false;
-
-  $("jumplinkFilter").checked = cfg.jumplinkFilterEnabled !== false;
-  $("gestureWindow").value = Number.isFinite(cfg.gestureWindowMs) ? cfg.gestureWindowMs : 2000;
   $("denylist").value = (cfg.denylist || []).join("\n");
 
   for (const section of EXTRA_SECTIONS) {
@@ -93,22 +90,35 @@ async function load() {
   $("factHost").textContent = HOST_NAME;
   $("factId").textContent = api.runtime.id;
 
+  await loadCookieToggle(manifest);
+
   reflectStatus(!!cfg.enabled, null);
   refreshHealthFacts(false);
 }
 
+async function loadCookieToggle(manifest) {
+  const toggle = $("cookies");
+  const optional = (manifest.optional_permissions || []).includes("cookies");
+  if (!optional) {
+    toggle.checked = true;
+    toggle.disabled = true;
+    $("cookiesHint").textContent = "Always on in Firefox.";
+    return;
+  }
+  try {
+    toggle.checked = await api.permissions.contains(COOKIE_PERMISSIONS);
+  } catch (_) {
+    toggle.checked = false;
+  }
+}
+
 async function save() {
   const mb = parseInt($("minSize").value, 10);
-  const gesture = parseInt($("gestureWindow").value, 10);
 
   const payload = {
     enabled: $("enabled").checked,
-    minSizeBytes: Number.isFinite(mb) && mb > 0 ? mb * 1024 * 1024 : 0,
-    notificationsEnabled: $("notifications").checked,
+    minSizeBytes: Number.isFinite(mb) && mb >= 0 ? mb * 1024 * 1024 : DEFAULTS.minSizeBytes,
     badgeEnabled: $("badge").checked,
-
-    jumplinkFilterEnabled: $("jumplinkFilter").checked,
-    gestureWindowMs: Number.isFinite(gesture) && gesture >= 0 ? gesture : 2000,
     denylist: parseHostList($("denylist").value),
   };
   for (const section of EXTRA_SECTIONS) {
@@ -184,7 +194,7 @@ $("clearHistory").addEventListener("click", async () => {
 
 // ---- wiring -----------------------------------------------------------------
 
-// The circuit breaker can flip `enabled` off from the background; keep up.
+// The popup can flip `enabled` while this page is open; keep up.
 api.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && changes.enabled) {
     $("enabled").checked = !!changes.enabled.newValue;
@@ -193,9 +203,24 @@ api.storage.onChanged.addListener((changes, area) => {
   if (changes.health && changes.health.newValue) renderHealthFacts(changes.health.newValue);
 });
 
+// The permission request must be the first thing the change handler does:
+// Chrome only grants it while the click that triggered it is still live.
+$("cookies").addEventListener("change", async (e) => {
+  const toggle = e.currentTarget;
+  try {
+    if (toggle.checked) {
+      toggle.checked = await api.permissions.request(COOKIE_PERMISSIONS);
+    } else {
+      await api.permissions.remove(COOKIE_PERMISSIONS);
+    }
+    flashSaved();
+  } catch (_) {
+    toggle.checked = !toggle.checked;
+  }
+});
+
 const FIELDS = [
-  "enabled", "minSize", "notifications", "badge",
-  "jumplinkFilter", "gestureWindow", "denylist",
+  "enabled", "minSize", "badge", "denylist",
 ].concat(...EXTRA_SECTIONS.map((section) => section.fields || []));
 
 FIELDS.forEach((id) => $(id).addEventListener("change", save));

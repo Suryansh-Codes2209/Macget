@@ -26,6 +26,7 @@ final class EngineReliabilityTests: XCTestCase {
     override func tearDown() {
         PacedRangeURLProtocol.failProbability = 0
         PacedRangeURLProtocol.sliceDelay = 0.004
+        PacedRangeURLProtocol.silentUntil = nil
         super.tearDown()
     }
 
@@ -43,18 +44,20 @@ final class EngineReliabilityTests: XCTestCase {
     }
 
     /// Starts a coordinator and waits (up to `timeout`) for a terminal state.
-    private func drive(_ d: Download, dir: URL, maxAttemptsPerChunk: Int = 5,
-                       timeout: TimeInterval = 60) async throws -> (Download, CoordinatorStateLog) {
+    private func drive(_ d: Download, dir: URL, maxAttemptsPerChunk: Int = 5, stallTimeout: TimeInterval = 30,
+                       timeout: TimeInterval = 60,
+                       until done: @escaping (Download) -> Bool = { $0.status.isTerminal }) async throws -> (Download, CoordinatorStateLog) {
         let log = CoordinatorStateLog()
         let c = DownloadCoordinator(download: d, session: session(),
             hostCapStore: HostCapStore(fileURL: dir.appendingPathComponent("caps.json")),
             maxAttemptsPerChunk: maxAttemptsPerChunk,
+            stallTimeout: stallTimeout,
             onStateChange: { await log.add($0) }, onSnapshot: { _ in })
         await c.start()
         let start = Date()
         while Date().timeIntervalSince(start) < timeout {
             try await Task.sleep(for: .milliseconds(100))
-            if let last = await log.last, last.status.isTerminal { break }
+            if let last = await log.last, done(last) { break }
         }
         let out = await c.currentDownload
         await c.pause()
@@ -88,5 +91,51 @@ final class EngineReliabilityTests: XCTestCase {
         let decision = ChunkSplitter.nextSplit(chunks: [chunk])
         XCTAssertEqual(decision?.shrunken.attempts, 0)
         XCTAssertEqual(decision?.newChunk.attempts, 0)
+    }
+
+    // MARK: 1C — stall watchdog waits and retries instead of failing
+
+    /// A link that stays silent through every stall restart parks the download
+    /// in a waiting state with "Waiting to retry" text — it never fails.
+    func test_exhaustedStallRestartsWaitInsteadOfFailing() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        PacedRangeURLProtocol.totalBytes = 4 * 1024 * 1024
+        PacedRangeURLProtocol.silentUntil = .distantFuture
+        let d = Download(url: URL(string: "https://rel.example.com/stall.bin")!, destinationFolder: dir,
+                         filename: "stall.bin", threadCount: 2)
+        let (out, log) = try await drive(d, dir: dir, stallTimeout: 0.5, timeout: 20,
+                                         until: { $0.status.isTerminal || $0.status == .paused })
+        let states = await log.states.map(\.status)
+        XCTAssertFalse(states.contains(.failed), "stall failed the download: \(states)")
+        XCTAssertEqual(out.status, .paused)
+        XCTAssertTrue(out.error?.contains("Waiting to retry") == true, "no waiting text: \(out.error ?? "nil")")
+    }
+
+    /// Through the engine: a stalled download waits, then retries on its own
+    /// and completes once the link comes back.
+    func test_engineRetriesStalledDownloadAutomatically() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        PacedRangeURLProtocol.totalBytes = 4 * 1024 * 1024
+        PacedRangeURLProtocol.silentUntil = Date().addingTimeInterval(4)
+        let store = DownloadStore(fileURL: dir.appendingPathComponent("queue.json"))
+        let engine = DownloadEngine(store: store, settings: AppSettings(defaultDestination: dir),
+                                    session: session(), stallTimeout: 0.5, stallRetryDelays: [1])
+        let id = await engine.add(url: URL(string: "https://rel.example.com/auto.bin")!, destinationFolder: dir,
+                                  filename: "auto.bin", threadCount: 2)
+        var seen: [DownloadStatus] = []
+        var waitingTextSeen = false
+        for _ in 0..<300 {
+            try await Task.sleep(for: .milliseconds(100))
+            guard let d = await engine.currentDownloads().first(where: { $0.id == id }) else { continue }
+            if seen.last != d.status { seen.append(d.status) }
+            if d.error?.contains("Waiting to retry") == true { waitingTextSeen = true }
+            if d.status.isTerminal { break }
+        }
+        await engine.suspendAllForShutdown()
+        XCTAssertFalse(seen.contains(.failed), "stall failed the download: \(seen)")
+        XCTAssertTrue(waitingTextSeen, "never showed waiting text: \(seen)")
+        XCTAssertEqual(seen.last, .completed, "never retried: \(seen)")
     }
 }

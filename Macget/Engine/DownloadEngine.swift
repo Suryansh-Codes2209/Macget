@@ -62,6 +62,17 @@ actor DownloadEngine {
     private var activityToken: NSObjectProtocol?
 
     private let linkProvider: LinkProvider
+    /// Seconds without bytes before a coordinator restarts its workers.
+    private let stallTimeout: TimeInterval
+    /// Wait before each automatic retry of a download whose link went silent
+    /// through every stall restart. The last value repeats indefinitely.
+    static let defaultStallRetryDelays: [TimeInterval] = [30, 60, 120, 300]
+    private let stallRetryDelays: [TimeInterval]
+    /// Downloads parked by the stall watchdog, each with its pending retry.
+    private var stallRetryTasks: [UUID: Task<Void, Never>] = [:]
+    /// Consecutive stall parks per download; picks the next backoff step.
+    /// Cleared when the download completes or the user resumes it by hand.
+    private var stallRetryCount: [UUID: Int] = [:]
     private let pinnedTransport: any PinnedTransport
 
     private let eventsContinuation: AsyncStream<EngineEvent>.Continuation
@@ -76,8 +87,12 @@ actor DownloadEngine {
         settings: AppSettings,
         session: URLSession? = nil,
         linkProvider: LinkProvider = NetworkLinkMonitor.shared,
-        pinnedTransport: any PinnedTransport = NWPinnedTransport.shared
+        pinnedTransport: any PinnedTransport = NWPinnedTransport.shared,
+        stallTimeout: TimeInterval = 30,
+        stallRetryDelays: [TimeInterval] = DownloadEngine.defaultStallRetryDelays
     ) {
+        self.stallTimeout = stallTimeout
+        self.stallRetryDelays = stallRetryDelays.isEmpty ? Self.defaultStallRetryDelays : stallRetryDelays
         self.linkProvider = linkProvider
         self.pinnedTransport = pinnedTransport
         self.store = store
@@ -324,6 +339,16 @@ actor DownloadEngine {
     }
 
     func pause(_ id: UUID) async {
+        if let task = stallRetryTasks.removeValue(forKey: id) {
+            // Waiting to retry after a stall: pausing means "stop retrying".
+            task.cancel()
+            if var d = downloads[id], d.status == .paused {
+                d.error = nil
+                downloads[id] = d
+                await store.upsert(d)
+                eventsContinuation.yield(.stateChanged(d))
+            }
+        }
         if let coord = coordinators[id] {
             await coord.pause()
             // Coordinator's onStateChange will sync `downloads[id]`.
@@ -345,6 +370,12 @@ actor DownloadEngine {
     }
 
     func resume(_ id: UUID) async {
+        clearStallRetry(id)
+        await requeue(id)
+    }
+
+    /// Paused/failed → queued, then let the scheduler start it.
+    private func requeue(_ id: UUID) async {
         guard let d = downloads[id] else { return }
         guard d.status == .paused || d.status == .failed else {
             // Already running / completed / cancelled
@@ -360,6 +391,7 @@ actor DownloadEngine {
     }
 
     func cancel(_ id: UUID) async {
+        clearStallRetry(id)
         if let coord = coordinators[id] {
             await coord.cancelAndDiscard()
         } else if let job = extractors[id] {
@@ -382,6 +414,7 @@ actor DownloadEngine {
 
     /// Removes a download from the queue. If active, cancels first. Optionally deletes the file on disk.
     func remove(_ id: UUID, deleteFile: Bool = false) async {
+        clearStallRetry(id)
         if coordinators[id] != nil || extractors[id] != nil || torrents[id] != nil {
             await cancel(id)
         }
@@ -422,6 +455,7 @@ actor DownloadEngine {
 
     func resumeAll() async {
         for (id, d) in downloads where d.status == .paused || d.status == .failed {
+            clearStallRetry(id)
             var updated = d
             updated.status = .queued
             updated.error = nil
@@ -462,6 +496,8 @@ actor DownloadEngine {
         for id in torrents.keys {
             await torrents[id]?.suspendForShutdown()
         }
+        for task in stallRetryTasks.values { task.cancel() }
+        stallRetryTasks.removeAll()
         if await Aria2Daemon.shared.isRunning {
             await Aria2Daemon.shared.shutdown()
         }
@@ -858,6 +894,7 @@ actor DownloadEngine {
             session: session,
             rateLimiter: rateLimiter,
             maxAttemptsPerChunk: settings.maxRetriesPerChunk,
+            stallTimeout: stallTimeout,
             autoSortByType: settings.autoSortByType,
             linkProvider: linkProvider,
             pinnedTransport: pinnedTransport,
@@ -871,6 +908,9 @@ actor DownloadEngine {
             },
             onAuthRequired: { [weak self, host = download.url.host ?? ""] in
                 await self?.authHandler?(id, host)
+            },
+            onStalled: { [weak self] in
+                await self?.scheduleStallRetry(id)
             }
         )
         coordinators[id] = coord
@@ -880,12 +920,46 @@ actor DownloadEngine {
         }
     }
 
+    // MARK: - Stall retry
+
+    /// The coordinator parked this download after its link went silent through
+    /// every stall restart. Retry it after the next backoff step (30 s, 1 min,
+    /// 2 min, then every 5 min) rather than leaving it failed.
+    private func scheduleStallRetry(_ id: UUID) {
+        guard !isShuttingDown else { return }
+        let n = stallRetryCount[id, default: 0]
+        stallRetryCount[id] = n + 1
+        let delay = stallRetryDelays[min(n, stallRetryDelays.count - 1)]
+        log.info("Download \(id, privacy: .public) stalled — retrying in \(Int(delay)) s.")
+        stallRetryTasks[id]?.cancel()
+        stallRetryTasks[id] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            await self?.retryAfterStall(id)
+        }
+    }
+
+    private func retryAfterStall(_ id: UUID) async {
+        stallRetryTasks[id] = nil
+        guard !isShuttingDown, let d = downloads[id], d.status == .paused,
+              d.error == DownloadCoordinator.waitingToRetryMessage else { return }
+        // Another hold (network down, quiet hours) owns the resume instead.
+        guard !networkPausedIDs.contains(id), !scheduledPausedIDs.contains(id), scheduleWindowOpen else { return }
+        await requeue(id)
+    }
+
+    private func clearStallRetry(_ id: UUID) {
+        stallRetryTasks.removeValue(forKey: id)?.cancel()
+        stallRetryCount[id] = nil
+    }
+
     private func handleStateChange(_ updated: Download) async {
         Log.engine.info("DIAG handleStateChange: id=\(updated.id, privacy: .public) status=\(String(describing: updated.status), privacy: .public) kind=\(String(describing: updated.kind), privacy: .public) bytes=\(updated.bytesDownloaded) err=\(updated.error ?? "nil", privacy: .public)")
         let wasCompleted = downloads[updated.id]?.status == .completed
         downloads[updated.id] = updated
         await store.upsert(updated)
         eventsContinuation.yield(.stateChanged(updated))
+        if updated.status == .completed { stallRetryCount[updated.id] = nil }
         if updated.status == .completed, !wasCompleted, settings.completionNotificationsEnabled {
             let name = updated.filename
             Task { @MainActor in CompletionNotifier.downloadCompleted(filename: name) }

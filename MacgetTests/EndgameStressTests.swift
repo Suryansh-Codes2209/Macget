@@ -11,6 +11,10 @@ final class PacedRangeURLProtocol: URLProtocol {
     nonisolated(unsafe) static var failCode: URLError.Code = .cannotFindHost
     nonisolated(unsafe) static var epoch = Date()
     nonisolated(unsafe) static var blips: [(Double, Double)] = []
+    /// While set and in the future, the server keeps connections open but sends
+    /// nothing — a live-but-silent link, which only the stall watchdog catches.
+    nonisolated(unsafe) static var silentUntil: Date?
+    static var isSilent: Bool { silentUntil.map { Date() < $0 } ?? false }
     static var inBlip: Bool { let t = Date().timeIntervalSince(epoch); return blips.contains { t >= $0.0 && t < $0.1 } }
     static let queue = DispatchQueue(label: "paced", attributes: .concurrent)
 
@@ -63,6 +67,8 @@ final class PacedRangeURLProtocol: URLProtocol {
         Self.queue.async { [self] in
             var off = lower
             while off <= upper {
+                if isStopped { return }
+                while Self.isSilent, !isStopped { Thread.sleep(forTimeInterval: 0.05) }
                 if isStopped { return }
                 if Self.inBlip { client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost)); return }
                 if let failAfter, off - lower >= failAfter {

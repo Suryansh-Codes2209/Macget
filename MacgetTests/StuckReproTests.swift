@@ -38,6 +38,28 @@ final class StuckReproTests: XCTestCase {
         return dir
     }
 
+    /// H2: two upserts inside the 500 ms debounce — the first is lost.
+    func test_H2_storeKeepsBothUpsertsInsideDebounceWindow() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = DownloadStore(fileURL: dir.appendingPathComponent("queue.json"))
+        var a = Download(url: URL(string: "https://example.com/a")!, destinationFolder: dir, filename: "a", status: .downloading)
+        var b = Download(url: URL(string: "https://example.com/b")!, destinationFolder: dir, filename: "b", status: .downloading)
+        await store.upsert(a); await store.upsert(b)
+        await store.flushIfNeeded()
+        let seeded = await store.load()
+        print("H2 seeded count = \(seeded.count)")
+        // shutdown: both coordinators report .paused back-to-back
+        a.status = .paused; b.status = .paused
+        await store.upsert(a)
+        await store.upsert(b)
+        await store.flushIfNeeded()
+        let loaded = await store.load()
+        print("H2 statuses = \(loaded.map { "\($0.filename)=\($0.status.rawValue)" })")
+        XCTAssertEqual(loaded.count, 2)
+        XCTAssertTrue(loaded.allSatisfy { $0.status == .paused }, "a state change was lost: \(loaded.map(\.status))")
+    }
+
     /// H4: HEAD rejected + server ignores Range -> the probe buffers the whole body.
     func test_H4_probeDoesNotWaitForWholeBodyWhenRangeIgnored() async throws {
         EndlessBodyURLProtocol.tally.reset()

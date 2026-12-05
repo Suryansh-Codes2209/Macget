@@ -9,6 +9,11 @@ actor DownloadStore {
     private let log = Logger(subsystem: "com.macget", category: "DownloadStore")
     private var debounceTask: Task<Void, Never>?
     private var pendingWrite: [Download]?
+    /// The canonical queue, loaded from disk once and then kept in memory.
+    /// Mutations go here; only the *write* is debounced. Re-reading the file on
+    /// every upsert ignored a pending (not yet flushed) write, so two upserts
+    /// inside the 500 ms window lost the first one.
+    private var cache: [Download]?
 
     init(fileURL: URL? = nil) {
         if let fileURL {
@@ -30,6 +35,13 @@ actor DownloadStore {
     private var backupURL: URL { fileURL.appendingPathExtension("bak") }
 
     func load() -> [Download] {
+        if let cache { return cache }
+        let loaded = loadFromDisk()
+        cache = loaded
+        return loaded
+    }
+
+    private func loadFromDisk() -> [Download] {
         if let primary = decodeQueue(at: fileURL) { return primary }
         // The atomic write prevents torn files, so a primary that exists but won't
         // decode means bad *content* (a botched upgrade/edit). Fall back to the
@@ -58,6 +70,7 @@ actor DownloadStore {
     /// Replaces the persisted queue. Writes are debounced 500ms to coalesce
     /// rapid updates from progress reporting.
     func saveAll(_ downloads: [Download]) {
+        cache = downloads
         pendingWrite = downloads
         debounceTask?.cancel()
         debounceTask = Task { [weak self] in
@@ -66,8 +79,7 @@ actor DownloadStore {
         }
     }
 
-    /// Upsert one download into the persisted queue. Reads-modifies-writes the
-    /// whole file. For our queue size this is fine.
+    /// Upsert one download into the in-memory queue; the file write is debounced.
     func upsert(_ download: Download) {
         var current = load()
         if let i = current.firstIndex(where: { $0.id == download.id }) {
@@ -88,6 +100,7 @@ actor DownloadStore {
     /// for manual reordering so the new order survives even if a debounced
     /// progress write would otherwise read a stale on-disk order in between.
     func replaceAllImmediately(_ downloads: [Download]) async {
+        cache = downloads
         pendingWrite = downloads
         debounceTask?.cancel()
         debounceTask = nil

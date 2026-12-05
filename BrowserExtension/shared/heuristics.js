@@ -1,8 +1,8 @@
 // MacGet extension — pure logic, no browser APIs.
 //
 // Everything here is a plain function over plain data. That is the point: this
-// is the part of the extension where the subtle bugs live (host-suffix matching,
-// jumplink classification, buffer bounds), and keeping it free of `chrome`/
+// is the part of the extension where the subtle bugs live (the capture policy,
+// host-suffix matching, the burst limit), and keeping it free of `chrome`/
 // `browser` access is what makes it testable under `node --test`.
 //
 // Loaded three ways, which is why it defines globals rather than using ES modules:
@@ -12,22 +12,41 @@
 
 "use strict";
 
-// ---- jumplink corpora -------------------------------------------------------
-const SHORTENER_HOSTS = [
-  "bit.ly", "t.co", "tinyurl.com", "cutt.ly", "ow.ly", "is.gd", "buff.ly",
-  "rb.gy", "shorturl.at", "rebrand.ly", "linktr.ee", "adf.ly", "shrtfly.com",
-  "ouo.io", "exe.io", "gplinks.in", "za.gl", "clk.sh",
+// ---- capture policy corpora -------------------------------------------------
+
+/** Content types that are never a file download: pages, images, page assets. */
+const SKIP_MIME = [
+  "text/html", "application/xhtml+xml", "multipart/related", "message/rfc822",
+  "text/css", "text/javascript", "application/json",
 ];
 
-// Common ad/redirect networks movie-proxy sites bounce downloads through.
-const PROXY_AD_HOSTS = [
-  "doubleclick.net", "popads.net", "popcash.net", "propellerads.com",
-  "adsterra.com", "hilltopads.net", "clickadu.com", "juicyads.com",
-  "exoclick.com", "trafficjunky.net", "mgid.com", "revcontent.com",
+/** File types worth handing over even when the browser does not know the size yet. */
+const FILE_EXTENSIONS = [
+  "zip", "7z", "rar", "tar", "gz", "bz2", "xz", "zst",
+  "dmg", "pkg", "iso", "img", "exe", "msi", "apk", "deb", "rpm", "bin", "appimage",
+  "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+  "mp4", "mkv", "mov", "avi", "mp3", "flac", "wav", "epub",
 ];
 
-const REDIRECT_RE =
-  /([?&](url|u|go|to|dest|destination|redirect|out|target|link)=)|\/(redirect|out|away|goto|jump|click|linkout)(\/|\?|$)/i;
+/**
+ * MIME subtypes (the part after the slash) that name an allowlisted file type
+ * under a different spelling. Keyed by subtype only, so the table never spells
+ * out a top-level type.
+ */
+const MIME_SUBTYPE_EXT = {
+  "x-7z-compressed": "7z", "vnd.rar": "rar", "x-rar-compressed": "rar", "x-tar": "tar",
+  "gzip": "gz", "x-gzip": "gz", "x-bzip2": "bz2", "x-xz": "xz", "zstd": "zst",
+  "x-apple-diskimage": "dmg", "x-iso9660-image": "iso", "x-msdownload": "exe",
+  "x-msi": "msi", "vnd.android.package-archive": "apk", "vnd.debian.binary-package": "deb",
+  "x-debian-package": "deb", "x-rpm": "rpm", "msword": "doc",
+  "vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+  "vnd.ms-excel": "xls", "vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+  "vnd.ms-powerpoint": "ppt", "vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+  "quicktime": "mov", "x-matroska": "mkv", "mpeg": "mp3", "x-flac": "flac", "x-wav": "wav",
+  "epub+zip": "epub",
+};
+
+const DEFAULT_MIN_SIZE_BYTES = 1024 * 1024;
 
 // ---- URL predicates ---------------------------------------------------------
 
@@ -60,15 +79,6 @@ function isCapturable(url) {
   return /^https?:\/\//i.test(url || "");
 }
 
-/** High-confidence drive-by shapes: shortener host, ad network, redirect URL. */
-function looksLikeJumplink(url) {
-  const host = hostnameOf(url);
-  if (!host) return false;
-  if (matchesHost(host, SHORTENER_HOSTS)) return true;
-  if (matchesHost(host, PROXY_AD_HOSTS)) return true;
-  return REDIRECT_RE.test(url);
-}
-
 /** True when the user has explicitly denylisted this host. */
 function isDenied(host, denylist) {
   return matchesHost(host, denylist || []);
@@ -88,6 +98,67 @@ function filenameFromUrl(url) {
   } catch (_) {
     return undefined;
   }
+}
+
+// ---- capture policy ---------------------------------------------------------
+
+/** Lowercased MIME with parameters stripped: "Text/HTML; charset=x" -> "text/html". */
+function normalizeMime(mime) {
+  return String(mime || "").split(";")[0].trim().toLowerCase();
+}
+
+/** Lowercased extension of the URL's last path segment, or "". */
+function urlExtension(url) {
+  try {
+    const last = new URL(url).pathname.split("/").filter(Boolean).pop() || "";
+    const dot = last.lastIndexOf(".");
+    return dot > 0 ? decodeURIComponent(last.slice(dot + 1)).toLowerCase() : "";
+  } catch (_) {
+    return "";
+  }
+}
+
+/** True when the MIME names a file type on the allowlist. */
+function mimeIsFileType(mime) {
+  const subtype = mime.split("/")[1] || "";
+  if (!subtype) return false;
+  if (FILE_EXTENSIONS.includes(subtype)) return true;
+  if (FILE_EXTENSIONS.includes(subtype.replace(/^x-/, ""))) return true;
+  return Object.prototype.hasOwnProperty.call(MIME_SUBTYPE_EXT, subtype);
+}
+
+/**
+ * Should this browser download be handed to MacGet? The whole capture policy in
+ * one place: anything that is not clearly a real file download stays in the
+ * browser. `item` is a downloads.DownloadItem; `cfg` carries `minSizeBytes`
+ * (default 1 MB, 0 = any known size) and `denylist`.
+ */
+function captureDecision(item, cfg) {
+  const no = (reason) => ({ capture: false, reason });
+  if (!item) return no("invalid");
+  if (item.state !== "in_progress") return no("not-in-progress");
+  if (item.incognito) return no("incognito");
+  if (item.byExtensionId) return no("other-extension");
+
+  const url = item.finalUrl || item.url;
+  if (!isCapturable(url)) return no("scheme");
+  const config = cfg || {};
+  if (isDenied(hostnameOf(url), config.denylist)) return no("denied");
+
+  const mime = normalizeMime(item.mime);
+  if (SKIP_MIME.includes(mime) || mime.startsWith("image/")) return no("not-a-file");
+
+  const size = item.totalBytes > 0 ? item.totalBytes : (item.fileSize > 0 ? item.fileSize : 0);
+  if (size > 0) {
+    const min = Number.isFinite(config.minSizeBytes) && config.minSizeBytes >= 0
+      ? config.minSizeBytes
+      : DEFAULT_MIN_SIZE_BYTES;
+    return size >= min ? { capture: true, reason: "ok" } : no("small");
+  }
+  if (FILE_EXTENSIONS.includes(urlExtension(url)) || mimeIsFileType(mime)) {
+    return { capture: true, reason: "ok" };
+  }
+  return no("unknown-size");
 }
 
 // ---- history ----------------------------------------------------------------
@@ -134,14 +205,14 @@ function relativeTime(then, now) {
 // Node test harness only; browsers ignore this and use the globals above.
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
-    SHORTENER_HOSTS,
-    PROXY_AD_HOSTS,
-    REDIRECT_RE,
+    SKIP_MIME,
+    FILE_EXTENSIONS,
+    DEFAULT_MIN_SIZE_BYTES,
     hostnameOf,
     matchesHost,
     isCapturable,
-    looksLikeJumplink,
     isDenied,
+    captureDecision,
     filenameFromUrl,
     pushHistory,
     formatBytes,

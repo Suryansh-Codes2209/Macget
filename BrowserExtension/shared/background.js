@@ -22,7 +22,7 @@
 // Chrome, Edge, Brave, and Firefox. Pure predicates live in heuristics.js —
 // Chrome pulls it in with importScripts, Firefox lists it in background.scripts.
 
-if (typeof importScripts === "function" && typeof looksLikeJumplink === "undefined") {
+if (typeof importScripts === "function" && typeof captureDecision === "undefined") {
   importScripts("heuristics.js");
 }
 
@@ -321,10 +321,6 @@ async function shouldDropAsJumplink(item, cfg) {
 
   // High-confidence: shortener / ad-redirect host or redirect-shaped URL. This
   // branch needs no gesture history, so it stays authoritative at all times.
-  if (looksLikeJumplink(url)) {
-    console.debug("MacGet: dropped jumplink (denylist/redirect):", url);
-    return true;
-  }
 
   const tabId = item.tabId;
   if (tabId == null || tabId < 0) return false;

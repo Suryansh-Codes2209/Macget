@@ -187,8 +187,8 @@ final class Aria2TuningTests: XCTestCase {
 
     func test_shortensTrackerTimeouts() {
         let a = args()
-        XCTAssertTrue(a.contains("--bt-tracker-connect-timeout=30"))
-        XCTAssertTrue(a.contains("--bt-tracker-timeout=30"))
+        XCTAssertTrue(a.contains("--bt-tracker-connect-timeout=10"))
+        XCTAssertTrue(a.contains("--bt-tracker-timeout=15"))
     }
 
     /// Re-hashing every existing piece on every resume costs gigabytes of reads

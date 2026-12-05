@@ -42,6 +42,12 @@ enum DemoMode {
         try? await Task.sleep(for: .seconds(delay > 0 ? delay : 3))
         guard let window = NSApp.windows.first(where: { $0.isVisible && $0.contentView != nil && $0.styleMask.contains(.titled) }),
               let frameView = window.contentView?.superview else { return }
+        // -MacgetSnapshotSize 860x560 checks the narrow layouts.
+        if let size = UserDefaults.standard.string(forKey: "MacgetSnapshotSize")?.split(separator: "x"),
+           size.count == 2, let w = Double(size[0]), let h = Double(size[1]) {
+            window.setContentSize(NSSize(width: w, height: h))
+            try? await Task.sleep(for: .seconds(1))
+        }
         let bounds = frameView.bounds
         guard let rep = frameView.bitmapImageRepForCachingDisplay(in: bounds) else { return }
         frameView.cacheDisplay(in: bounds, to: rep)

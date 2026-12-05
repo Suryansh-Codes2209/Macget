@@ -94,14 +94,20 @@ final class InspectorModel {
     var hasTarget: Bool { targetID != nil }
 
     /// The selected download's row, for the header and stats.
+    ///
+    /// Reads `allRows`: the legacy search and filters narrow `rows`, and a
+    /// search in the Library must never blank the hero's detail.
     var targetRow: DownloadRowItem? {
         guard let targetID else { return nil }
-        return list.rows.first { $0.id == targetID }
+        return list.allRows.first { $0.id == targetID }
     }
+
+    /// The download currently inspected, if any.
+    var currentTarget: UUID? { targetID }
 
     /// Active downloads, newest speed first — the panel's no-selection list.
     var activeRows: [DownloadRowItem] {
-        list.rows
+        list.allRows
             .filter { $0.status == .downloading }
             .sorted { $0.speedBytesPerSec > $1.speedBytesPerSec }
     }

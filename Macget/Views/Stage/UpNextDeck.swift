@@ -137,6 +137,7 @@ struct UpNextDeck: View {
             dropTarget = targeted ? row.id : (dropTarget == row.id ? nil : dropTarget)
         }
         .contextMenu { DownloadMenuItems(rows: [row], actions: actions) }
+        .detailPopover(for: row, chooseFiles: actions.chooseFiles)
         .accessibilityElement(children: .combine)
     }
 

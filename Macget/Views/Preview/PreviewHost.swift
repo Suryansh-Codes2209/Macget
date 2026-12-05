@@ -27,6 +27,22 @@ enum PreviewHost {
     }
 }
 
+extension PreviewHost {
+    static func library(lenses: Set<LibraryLens>) -> some View {
+        let items = PreviewFixtures.all()
+        let layout = StageShelfLayout.make(items: items, lenses: lenses, search: "", pinnedHeroID: nil,
+                                           showAllActive: false, now: Date(), calendar: .current)
+        return LibraryView(layout: layout, actions: .preview, lenses: .constant(lenses), search: .constant(""),
+                           selection: .constant([]))
+            .padding(24)
+            .frame(width: 1180)
+    }
+}
+
+#Preview("Library") { PreviewHost.library(lenses: []).themedRoot() }
+#Preview("Library, Video + Archives") { PreviewHost.library(lenses: [.video, .archives]).themedRoot() }
+#Preview("Library, nothing matches") { PreviewHost.library(lenses: [.other]).themedRoot() }
+
 #Preview("Stage, one active") { PreviewHost.stage(active: 1).themedRoot() }
 #Preview("Stage, three active") { PreviewHost.stage(active: 3).themedRoot() }
 #Preview("Stage, seven active") { PreviewHost.stage(active: 7).themedRoot() }

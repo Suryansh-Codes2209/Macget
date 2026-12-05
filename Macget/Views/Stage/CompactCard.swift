@@ -56,6 +56,7 @@ struct CompactCard: View {
         .onHover { h in withAnimation(motion.animation(.hoverLift)) { hovering = h } }
         .onTapGesture { actions.promote(row) }
         .contextMenu { DownloadMenuItems(rows: [row], actions: actions) }
+        .detailPopover(for: row, chooseFiles: actions.chooseFiles)
         .focusable()
         .onKeyPress(.space) { actions.promote(row); return .handled }
         .accessibilityElement(children: .ignore)

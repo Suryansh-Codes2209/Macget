@@ -48,7 +48,7 @@ enum CoordinatorError: Error, LocalizedError {
         case .finalizeFailed(let s):
             return "Could not move file to destination: \(s)"
         case .stalled:
-            return "Download stalled — no data received."
+            return "Waiting to retry — no data received."
         case .truncatedStream(let e, let r):
             return "Connection closed after \(r) of \(e) bytes. This server does not support resuming, so the download must restart."
         }
@@ -100,9 +100,14 @@ actor DownloadCoordinator {
     private var stallLastProgressAt = Date()
     private var stallRestarts = 0
     /// Seconds of zero byte movement (while downloading) before a restart.
-    private static let stallTimeoutSeconds: TimeInterval = 30
-    /// Consecutive stall-restarts before giving up and failing the download.
+    /// Injectable so tests don't wait 30 s per restart.
+    private let stallTimeoutSeconds: TimeInterval
+    /// Consecutive stall-restarts before giving up on this run. The download
+    /// then waits (paused, "Waiting to retry…") and the engine retries it on a
+    /// backoff timer — a silent link is a network problem, not a failure.
     private static let maxStallRestarts = 3
+    /// Shown on a row parked by the stall watchdog until the engine retries it.
+    static let waitingToRetryMessage = "Waiting to retry — no data received."
 
     /// Endgame splits performed so far. Surfaced on `DownloadInspection` — it's
     /// the only way to tell that `fillIdleSlots` ever took the split branch, and
@@ -165,6 +170,9 @@ actor DownloadCoordinator {
     /// Called when the download fails because the server demands credentials we
     /// don't have (or stored ones were rejected), so the engine can prompt.
     let onAuthRequired: (@Sendable () async -> Void)?
+    /// Called when the stall watchdog parks the download, just before the
+    /// `.paused` state is reported, so the engine can schedule the retry.
+    let onStalled: (@Sendable () async -> Void)?
 
     init(
         download: Download,
@@ -172,6 +180,7 @@ actor DownloadCoordinator {
         hostCapStore: HostCapStore = HostCapStore.shared,
         rateLimiter: RateLimiter? = nil,
         maxAttemptsPerChunk: Int = 5,
+        stallTimeout: TimeInterval = 30,
         autoSortByType: Bool = false,
         linkProvider: LinkProvider? = nil,
         pinnedTransport: (any PinnedTransport)? = nil,
@@ -180,7 +189,8 @@ actor DownloadCoordinator {
         systemProxyCheck: @escaping @Sendable (URL) -> Bool = { BondingEligibility.systemProxyActive(for: $0) },
         onStateChange: @escaping @Sendable (Download) async -> Void,
         onSnapshot: @escaping @Sendable (DownloadSnapshot) async -> Void,
-        onAuthRequired: (@Sendable () async -> Void)? = nil
+        onAuthRequired: (@Sendable () async -> Void)? = nil,
+        onStalled: (@Sendable () async -> Void)? = nil
     ) {
         self.download = download
         self.session = session
@@ -188,6 +198,7 @@ actor DownloadCoordinator {
         self.rateLimiter = rateLimiter
         self.maxAttemptsPerChunk = max(1, min(10, maxAttemptsPerChunk))
         self.maxChunkAttempts = max(1, min(10, maxAttemptsPerChunk)) * 5
+        self.stallTimeoutSeconds = stallTimeout
         self.autoSortByType = autoSortByType
         self.linkProvider = linkProvider
         self.pinnedTransport = pinnedTransport
@@ -197,6 +208,23 @@ actor DownloadCoordinator {
         self.onStateChange = onStateChange
         self.onSnapshot = onSnapshot
         self.onAuthRequired = onAuthRequired
+        self.onStalled = onStalled
+    }
+
+    /// Set by `runDownload` when the finished file is already at its destination
+    /// (a completed download whose final state write was lost).
+    private var adoptedFinishedFile = false
+
+    /// Bytes still needed when they don't fit in 95% of free space, else nil.
+    static func preflightDiskShortfall(total: Int64, alreadyWritten: Int64, available: Int64) -> Int64? {
+        let needed = max(0, total - max(0, alreadyWritten))
+        return needed > Int64(Double(available) * 0.95) ? needed : nil
+    }
+
+    static func fileSize(at url: URL) -> Int64? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? NSNumber else { return nil }
+        return size.int64Value
     }
 
     /// When on, `complete()` files the result into a type-based subfolder.
@@ -337,10 +365,12 @@ actor DownloadCoordinator {
         }
 
         // 2. Disk space pre-check.
-        if let available = DiskSpaceChecker.availableBytes(at: download.destinationFolder) {
-            if total > Int64(Double(available) * 0.95) {
-                throw CoordinatorError.insufficientDiskSpace(required: total, available: available)
-            }
+        //    A resume needs room only for what's left — but recorded progress
+        //    counts only if its partial is really there (see step 4b).
+        let alreadyWritten = Self.fileSize(at: download.partialFileURL) == total ? download.bytesDownloaded : 0
+        if let available = DiskSpaceChecker.availableBytes(at: download.destinationFolder),
+           let required = Self.preflightDiskShortfall(total: total, alreadyWritten: alreadyWritten, available: available) {
+            throw CoordinatorError.insufficientDiskSpace(required: required, available: available)
         }
 
         // 2b. Size known, but the server refuses Range. Chunking is impossible:
@@ -363,6 +393,10 @@ actor DownloadCoordinator {
         }
 
 
+        // A new run (first start or a Resume) gets a fresh attempt budget; the
+        // persisted counts are history from connections that no longer exist.
+        for i in download.chunks.indices { download.chunks[i].attempts = 0 }
+
         // 4. Plan chunks (only if not already planned by a previous run).
         //    Slice range-capable downloads into smaller pieces than workers so
         //    finished workers steal the next outstanding piece (work-stealing);
@@ -371,6 +405,25 @@ actor DownloadCoordinator {
             let plannedThreads = download.supportsRange ? effectiveThreadCount() : 1
             let pieceCap = download.supportsRange ? ChunkPlanner.defaultTargetPieceBytes : nil
             download.chunks = ChunkPlanner.plan(totalBytes: total, requestedThreads: plannedThreads, maxPieceBytes: pieceCap)
+        }
+
+        // 4b. Recorded progress is only real if the partial holding it is still
+        //     there. A missing (or wrong-sized) partial would be recreated as a
+        //     sparse file of zeros that the chunk records claim is downloaded.
+        if download.bytesDownloaded > 0, Self.fileSize(at: download.partialFileURL) != total {
+            if Self.fileSize(at: download.partialFileURL) == nil,
+               download.chunks.allSatisfy(\.isComplete),
+               Self.fileSize(at: download.destinationURL) == total {
+                // Finished and moved into place, but the state write was lost
+                // (crash/force-quit between the move and the save). Adopt it
+                // rather than "completing" a zero-filled "(2)" copy.
+                Log.engine.info("\(self.download.filename) is already at its destination — marking completed.")
+                adoptedFinishedFile = true
+                return
+            }
+            Log.engine.warning("Partial for \(self.download.filename) is missing or the wrong size — re-downloading its recorded progress.")
+            try? FileManager.default.removeItem(at: download.partialFileURL)
+            for i in download.chunks.indices { download.chunks[i].bytesWritten = 0 }
         }
 
         // 5. Open writer over preallocated sparse file.
@@ -421,6 +474,41 @@ actor DownloadCoordinator {
     /// Not resumable either way — a re-run restarts from byte 0 — so the partial
     /// is discarded up front. `start()` calls `complete()` after this returns.
     private func runSingleStream(knownTotal: Int64?) async throws {
+        try FileManager.default.createDirectory(
+            at: download.destinationFolder, withIntermediateDirectories: true
+        )
+        var attempt = 0
+        while true {
+            try Task.checkCancellation()
+            attempt += 1
+            do {
+                try await runSingleStreamOnce(knownTotal: knownTotal, announce: attempt == 1)
+                return
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // No Range means no resume — each retry restarts from byte 0 —
+                // but one dropped connection still shouldn't fail the download.
+                guard Self.isRetryableSingleStreamError(error), attempt < Self.maxSingleStreamAttempts else { throw error }
+                Log.engine.warning("\(self.download.filename): single-stream attempt \(attempt) failed (\(error.localizedDescription)); restarting from 0.")
+                await writer?.close()
+                writer = nil
+                let delay = Self.retryDelaySeconds(attempt: attempt, retryAfter: nil, random01: Double.random(in: 0..<1))
+                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            }
+        }
+    }
+
+    /// Attempts (first try included) for a download that can't use Range.
+    static let maxSingleStreamAttempts = 5
+
+    static func isRetryableSingleStreamError(_ error: Error) -> Bool {
+        if case CoordinatorError.truncatedStream = error { return true }
+        if error is ChunkError { return !isPermanentChunkError(error) }
+        return isRetryable(error)
+    }
+
+    private func runSingleStreamOnce(knownTotal: Int64?, announce: Bool) async throws {
         // Start clean: a leftover partial can't be range-resumed here.
         try? FileManager.default.removeItem(at: download.partialFileURL)
 
@@ -431,16 +519,15 @@ actor DownloadCoordinator {
         download.chunks = [chunk]
         download.supportsRange = false
 
-        try FileManager.default.createDirectory(
-            at: download.destinationFolder, withIntermediateDirectories: true
-        )
         let writer = try FileWriter(url: download.partialFileURL, totalBytes: knownTotal ?? 0)
         self.writer = writer
 
-        download.status = .downloading
-        download.error = nil
-        await onStateChange(download)
-        startPublishLoop()
+        if announce {
+            download.status = .downloading
+            download.error = nil
+            await onStateChange(download)
+            startPublishLoop()
+        }
 
         let worker = ChunkWorker(
             chunk: chunk,
@@ -467,8 +554,8 @@ actor DownloadCoordinator {
         }
 
         // Size was known up front, so a short read is detectable: the connection
-        // dropped mid-body. Fail instead of finalizing a truncated file — with no
-        // Range support there's nothing to resume, only a full restart.
+        // dropped mid-body. Don't finalize a truncated file — the caller retries
+        // from scratch, and fails only once its attempts run out.
         guard download.bytesDownloaded >= knownTotal else {
             throw CoordinatorError.truncatedStream(
                 expected: knownTotal, received: download.bytesDownloaded
@@ -733,6 +820,10 @@ actor DownloadCoordinator {
     private func reportBytes(chunkID: UUID, bytes: Int) async {
         guard let i = download.chunks.firstIndex(where: { $0.id == chunkID }) else { return }
         download.chunks[i].bytesWritten += Int64(bytes)
+        // A piece that's moving bytes is healthy, whatever its history. The
+        // attempt cap is for pieces that fail *without* progressing; counting
+        // every mid-body drop of a multi-GB piece made it fire near the end.
+        if bytes > 0 { download.chunks[i].attempts = 0 }
         // Read the route before suspending: the worker may finish (and drop its
         // route) while the speed meter is awaited.
         let route = inFlightRoute[chunkID]
@@ -855,7 +946,7 @@ actor DownloadCoordinator {
             stallRestarts = 0
             return
         }
-        guard now.timeIntervalSince(stallLastProgressAt) >= Self.stallTimeoutSeconds else { return }
+        guard now.timeIntervalSince(stallLastProgressAt) >= self.stallTimeoutSeconds else { return }
         // Nothing in flight → orchestration is between waves; let it respawn. Just
         // re-arm the timer so we don't immediately fire again.
         guard !inFlight.isEmpty else { stallLastProgressAt = now; return }
@@ -870,7 +961,7 @@ actor DownloadCoordinator {
         }
         stallRestarts += 1
         stallLastProgressAt = now
-        Log.engine.warning("\(self.download.filename) stalled \(Int(Self.stallTimeoutSeconds))s — restarting \(self.inFlight.count) worker(s) [\(self.stallRestarts)/\(Self.maxStallRestarts)].")
+        Log.engine.warning("\(self.download.filename) stalled \(Int(self.stallTimeoutSeconds))s — restarting \(self.inFlight.count) worker(s) [\(self.stallRestarts)/\(Self.maxStallRestarts)].")
         for task in inFlight.values { task.cancel() }
     }
 
@@ -917,6 +1008,24 @@ actor DownloadCoordinator {
         publishTask = nil
         await writer?.close()
         writer = nil
+
+        if adoptedFinishedFile {
+            if let expected = download.expectedChecksum, let alg = download.checksumAlgorithm {
+                do {
+                    try ChecksumVerifier.verify(fileAt: download.destinationURL, expectedHex: expected, algorithm: alg)
+                } catch {
+                    await fail(with: error)
+                    return
+                }
+            }
+            download.status = .completed
+            download.completedAt = download.completedAt ?? Date()
+            download.error = nil
+            collapseChunksForCompletion()
+            await publishSnapshot()
+            await onStateChange(download)
+            return
+        }
 
         // Integrity gate: verify the finished partial against an expected digest
         // before it's promoted to the final name. A mismatch fails the download
@@ -1016,7 +1125,27 @@ actor DownloadCoordinator {
         if Self.isAuthRequired(error) {
             await onAuthRequired?()
         }
+        if case CoordinatorError.stalled = error {
+            await parkAfterStall()
+            return
+        }
         await fail(with: error)
+    }
+
+    /// The link stayed silent through every stall restart. Keep the partial and
+    /// park the download as paused with "Waiting to retry…" — the engine (via
+    /// `onStalled`) brings it back on a backoff timer.
+    private func parkAfterStall() async {
+        log.warning("Download \(self.download.id) stalled; waiting to retry.")
+        publishTask?.cancel()
+        publishTask = nil
+        await writer?.close()
+        writer = nil
+        download.status = .paused
+        download.error = Self.waitingToRetryMessage
+        await publishSnapshot()
+        await onStalled?()
+        await onStateChange(download)
     }
 
     /// True for a 401/407 surfaced from the probe or a chunk worker.
@@ -1046,6 +1175,9 @@ actor DownloadCoordinator {
         inFlightRoute.removeAll()
         await writer?.close(); writer = nil
         pendingFatalError = nil
+        stallLastBytes = -1
+        stallLastProgressAt = Date()
+        stallRestarts = 0
 
         try? FileManager.default.removeItem(at: download.partialFileURL)
         download.chunks = []
@@ -1061,7 +1193,10 @@ actor DownloadCoordinator {
         } catch is CancellationError {
             // Paused/cancelled during the restart — caller already set status.
         } catch {
-            await fail(with: error)
+            // Same triage as a first run: a pause surfacing as
+            // `URLError.cancelled` is not a failure, and a stall waits to retry.
+            // `didRestartForValidatorChange` is already set, so this can't loop.
+            await handleRunError(error)
         }
     }
 
@@ -1077,25 +1212,31 @@ actor DownloadCoordinator {
         await onStateChange(download)
     }
 
+    /// A deny-list, not an allow-list: only errors that a retry can never fix are
+    /// permanent. Everything else — DNS hiccups (`cannotFindHost`), a TLS
+    /// handshake cut short (`secureConnectionFailed`), a cellular `dataNotAllowed`
+    /// blip, a mangled body — retries. The old allow-list turned every unlisted
+    /// transient code into a whole-download failure that Resume then completed.
     static func isRetryable(_ error: Error) -> Bool {
         let nsErr = error as NSError
         if nsErr.domain == NSURLErrorDomain {
             switch nsErr.code {
-            case NSURLErrorTimedOut,
-                 NSURLErrorCannotConnectToHost,
-                 NSURLErrorNetworkConnectionLost,
-                 NSURLErrorNotConnectedToInternet,
-                 NSURLErrorDNSLookupFailed,
-                 NSURLErrorResourceUnavailable,
-                 NSURLErrorRequestBodyStreamExhausted,
-                 NSURLErrorZeroByteResource,
-                 // Server killed an in-flight response (e.g. Cloudflare Worker
-                 // execution-time limit). Worth one more attempt.
-                 NSURLErrorCannotParseResponse,
-                 NSURLErrorBadServerResponse:
-                return true
-            default:
+            case NSURLErrorBadURL,
+                 NSURLErrorUnsupportedURL,
+                 NSURLErrorUserAuthenticationRequired,
+                 NSURLErrorUserCancelledAuthentication,
+                 NSURLErrorServerCertificateHasBadDate,
+                 NSURLErrorServerCertificateUntrusted,
+                 NSURLErrorServerCertificateHasUnknownRoot,
+                 NSURLErrorServerCertificateNotYetValid,
+                 NSURLErrorClientCertificateRejected,
+                 NSURLErrorClientCertificateRequired,
+                 NSURLErrorFileDoesNotExist,
+                 NSURLErrorNoPermissionsToReadFile,
+                 NSURLErrorCancelled:
                 return false
+            default:
+                return true
             }
         }
         return true
@@ -1128,12 +1269,7 @@ actor DownloadCoordinator {
         }
         let nsErr = error as NSError
         if nsErr.domain == NSURLErrorDomain {
-            switch nsErr.code {
-            case NSURLErrorBadURL, NSURLErrorUnsupportedURL:
-                return true
-            default:
-                return !isRetryable(error)
-            }
+            return !isRetryable(error)
         }
         return false
     }

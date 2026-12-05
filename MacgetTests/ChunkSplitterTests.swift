@@ -93,7 +93,7 @@ final class ChunkSplitterTests: XCTestCase {
         let decision = ChunkSplitter.nextSplit(chunks: [chunk])!
 
         XCTAssertEqual(decision.shrunken.bytesWritten, 5_000_000)
-        XCTAssertEqual(decision.shrunken.attempts, 2)
+        XCTAssertEqual(decision.shrunken.attempts, 0, "split halves start with a fresh attempt budget")
         XCTAssertEqual(decision.shrunken.lastError, "transient")
         XCTAssertEqual(decision.newChunk.bytesWritten, 0)
         XCTAssertEqual(decision.newChunk.attempts, 0)

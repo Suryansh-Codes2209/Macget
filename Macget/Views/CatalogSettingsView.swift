@@ -7,6 +7,7 @@ import SwiftUI
 /// with their own file (`catalogs.json`) and don't need to ride along in every
 /// settings write.
 struct CatalogSettingsView: View {
+    @Environment(\.theme) private var theme
     @State private var catalogs: [CatalogSource] = CatalogStore.load()
     @State private var newName = ""
     @State private var newURL = ""
@@ -29,7 +30,7 @@ struct CatalogSettingsView: View {
                                 // blows up type inference here.
                                 Text(catalog.note ?? catalog.feedURL.absoluteString)
                                     .font(.caption)
-                                    .foregroundStyle(catalog.note == nil ? Color.secondary : Theme.Palette.paused)
+                                    .foregroundStyle(catalog.note == nil ? Color.secondary : theme.pause)
                                     .lineLimit(2)
                                     .truncationMode(.middle)
                             }
@@ -67,7 +68,7 @@ struct CatalogSettingsView: View {
                 if let addError {
                     Text(addError)
                         .font(.caption)
-                        .foregroundStyle(Theme.Palette.error)
+                        .foregroundStyle(theme.err)
                 } else {
                     Text("Any OPDS feed works — including your own Calibre server's.")
                         .font(.caption)

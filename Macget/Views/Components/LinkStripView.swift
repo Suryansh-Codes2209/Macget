@@ -80,6 +80,7 @@ enum ConnectionsSummary {
 /// The toolbar's always-visible row of connected networks: a combining glyph,
 /// then a dot, name and live speed per link, then the total when several move.
 struct LinkStripView: View {
+    @Environment(\.theme) private var theme
     let chips: [ConnectionChip]
     let totalSpeed: Double
     let combining: Bool
@@ -90,7 +91,7 @@ struct LinkStripView: View {
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: "point.3.connected.trianglepath.dotted")
-                .foregroundStyle(combining ? AnyShapeStyle(Theme.Palette.amber) : AnyShapeStyle(.secondary))
+                .foregroundStyle(combining ? AnyShapeStyle(theme.ink) : AnyShapeStyle(.secondary))
                 .fontWeight(.medium)
 
             ForEach(visible) { chip in
@@ -120,13 +121,14 @@ struct LinkStripView: View {
     }
 
     private struct ChipLabel: View {
+    @Environment(\.theme) private var theme
         let chip: ConnectionChip
         let dimmed: Bool
 
         var body: some View {
             HStack(spacing: 5) {
                 Circle()
-                    .fill(LinkPalette.color(for: chip.kind))
+                    .fill(LinkPalette.color(for: chip.kind, theme: theme))
                     .frame(width: 7, height: 7)
                 Text(chip.displayName)
                     .truncationMode(.tail)

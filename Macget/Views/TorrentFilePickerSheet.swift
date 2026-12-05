@@ -88,11 +88,13 @@ struct TorrentFilePickerSheet: View {
                     .foregroundStyle(.secondary)
             }
             Button("Cancel") { isPresented = false }
+                .buttonStyle(.moon(.ghost))
                 .keyboardShortcut(.cancelAction)
             Button("Apply") {
                 onApply(selected)
                 isPresented = false
             }
+            .buttonStyle(.moon(.primary))
             .keyboardShortcut(.defaultAction)
             // Selecting nothing would download nothing; make that a dead end
             // rather than a silently empty torrent.

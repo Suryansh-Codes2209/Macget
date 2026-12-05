@@ -3,6 +3,7 @@ import SwiftUI
 /// Settings tab for BitTorrent: the master switch, seeding limits, and the
 /// listening port.
 struct TorrentSettingsView: View {
+    @Environment(\.theme) private var theme
     @Bindable var vm: SettingsViewModel
     @Bindable var setup: TorrentSetupModel
 
@@ -20,7 +21,7 @@ struct TorrentSettingsView: View {
 
                 HStack(spacing: 6) {
                     Image(systemName: aria2Installed ? "checkmark.circle.fill" : "exclamationmark.circle")
-                        .foregroundStyle(aria2Installed ? Theme.Palette.success : Theme.Palette.paused)
+                        .foregroundStyle(aria2Installed ? theme.ok : theme.pause)
                     Text(aria2Installed
                          ? "aria2 engine installed"
                          : "aria2 engine not installed — needed for torrents")
@@ -102,7 +103,7 @@ struct TorrentSettingsView: View {
                         systemImage: "exclamationmark.triangle.fill"
                     )
                     .font(.caption)
-                    .foregroundStyle(Theme.Palette.paused)
+                    .foregroundStyle(theme.pause)
                 }
             }
             .disabled(!vm.settings.torrentsEnabled)

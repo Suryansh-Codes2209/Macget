@@ -33,6 +33,36 @@ final class MacgetUITests: XCTestCase {
         // https://developer.apple.com/documentation/xcuiautomation
     }
 
+    /// Launches with sample data so the real queue is never loaded.
+    @MainActor
+    private func launchDemo() -> XCUIApplication {
+        let app = XCUIApplication()
+        app.launchArguments += ["-MacgetDemoData", "YES", "-ApplePersistenceIgnoreState", "YES"]
+        app.launch()
+        return app
+    }
+
+    @MainActor
+    func testMainWindow_hasCommandBar_andNoSidebar() throws {
+        let app = launchDemo()
+        let window = app.windows.firstMatch
+        XCTAssertTrue(window.waitForExistence(timeout: 10))
+        XCTAssertTrue(window.descendants(matching: .any)["commandBar"].waitForExistence(timeout: 5))
+        XCTAssertTrue(window.descendants(matching: .any)["stage"].exists)
+        XCTAssertTrue(window.descendants(matching: .any)["library"].exists)
+        XCTAssertEqual(window.outlines.count, 0, "the three-pane window's sidebar is back")
+        XCTAssertFalse(window.staticTexts["Filter"].exists)
+    }
+
+    @MainActor
+    func testWindow_opensAtLeastAtMinimumSize() throws {
+        let app = launchDemo()
+        let window = app.windows.firstMatch
+        XCTAssertTrue(window.waitForExistence(timeout: 10))
+        XCTAssertGreaterThanOrEqual(window.frame.width, 860)
+        XCTAssertGreaterThanOrEqual(window.frame.height, 560)
+    }
+
     @MainActor
     func testLaunchPerformance() throws {
         // This measures how long it takes to launch your application.

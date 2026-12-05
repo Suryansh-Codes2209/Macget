@@ -80,6 +80,11 @@ struct DownloadRowItem: Identifiable, Equatable {
     let uploadedBytes: Int64?
     let seeders: Int?
     let peers: Int?
+    /// Whether the torrent's listen port is reachable from outside (NAT-PMP).
+    /// Torrents only; nil until the daemon reports it.
+    var torrentPortStatus: TorrentPortStatus? = nil
+    /// When the download finished; nil until it completes.
+    var completedAt: Date? = nil
     /// True once a torrent has finished downloading and is only uploading.
     let isSeeding: Bool
     /// Files inside a multi-file torrent, once aria2 has resolved metadata.
@@ -130,6 +135,10 @@ struct DownloadRowItem: Identifiable, Equatable {
 @Observable
 final class DownloadListViewModel {
     private(set) var rows: [DownloadRowItem] = []
+    /// Every download in insertion order, untouched by `selectedFilter`,
+    /// `selectedKind` and `searchText`. The Stage & Shelf window lays these out
+    /// itself (see `StageShelfLayout`), so a filter can never hide a running one.
+    private(set) var allRows: [DownloadRowItem] = []
     var selectedFilter: StatusFilter = .all
     var selectedKind: KindFilter = .all
     var searchText: String = ""
@@ -228,11 +237,14 @@ final class DownloadListViewModel {
                 uploadedBytes: snap?.uploadedBytes ?? d.uploadedBytes,
                 seeders: snap?.seeders,
                 peers: snap?.peers,
+                torrentPortStatus: snap?.torrentPortStatus,
+                completedAt: d.completedAt,
                 isSeeding: snap?.isSeeding ?? false,
                 torrentFiles: d.torrentFiles,
                 links: snap?.links ?? []
             )
         }
+        allRows = items
         rows = filtered(items)
         totalSpeed = items.filter { $0.status == .downloading }
                           .reduce(0) { $0 + $1.speedBytesPerSec }
@@ -255,6 +267,17 @@ final class DownloadListViewModel {
             $0.filename.lowercased().contains(q) || $0.url.absoluteString.lowercased().contains(q)
         }
     }
+
+    #if DEBUG
+    /// Fills the list with sample rows for `-MacgetDemoData YES`, without the
+    /// engine. Nothing is persisted.
+    func loadDemo(_ items: [DownloadRowItem]) {
+        allRows = items
+        rows = filtered(items)
+        totalSpeed = items.filter { $0.status == .downloading && !$0.isSeeding }.reduce(0) { $0 + $1.speedBytesPerSec }
+        linkTotals = LinkStat.aggregate(items.filter { $0.status == .downloading }.map(\.links))
+    }
+    #endif
 
     func filterRefreshed() {
         rebuildRows()

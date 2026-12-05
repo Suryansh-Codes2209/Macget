@@ -3,6 +3,7 @@ import SwiftUI
 /// Quality picker shown when a video is sent from the browser extension. Probes
 /// the page for available resolutions, then lets the user choose one to download.
 struct MediaPickSheet: View {
+    @Environment(\.theme) private var theme
     @Bindable var model: MediaPickModel
     @State private var selection: String?
     /// Playlist state: which entries are checked, and the single quality to apply.
@@ -79,7 +80,7 @@ struct MediaPickSheet: View {
 
         case .failed(let message):
             HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.Palette.paused)
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(theme.pause)
                 Text(message).font(.callout).foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -133,7 +134,7 @@ struct MediaPickSheet: View {
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: checkedEntries.contains(entry.id) ? "checkmark.square.fill" : "square")
-                    .foregroundStyle(checkedEntries.contains(entry.id) ? Color.accentColor : .secondary)
+                    .foregroundStyle(checkedEntries.contains(entry.id) ? theme.ink : .secondary)
                 Text("\(idx + 1).")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
@@ -154,7 +155,7 @@ struct MediaPickSheet: View {
         } label: {
             HStack {
                 Image(systemName: selection == option.id ? "largecircle.fill.circle" : "circle")
-                    .foregroundStyle(selection == option.id ? Color.accentColor : .secondary)
+                    .foregroundStyle(selection == option.id ? theme.ink : .secondary)
                 Text(option.label)
                 Spacer()
             }
@@ -168,12 +169,14 @@ struct MediaPickSheet: View {
         HStack {
             Spacer()
             Button("Cancel") { model.cancel() }
+                .buttonStyle(.moon(.ghost))
                 .keyboardShortcut(.cancelAction)
             if case .playlist(let entries) = model.session?.state {
                 Button("Download \(checkedEntries.count)") {
                     let chosen = entries.filter { checkedEntries.contains($0.id) }
                     model.pickPlaylist(chosen, quality: playlistQuality)
                 }
+                .buttonStyle(.moon(.primary))
                 .keyboardShortcut(.defaultAction)
                 .disabled(checkedEntries.isEmpty)
             } else {
@@ -184,6 +187,7 @@ struct MediaPickSheet: View {
                         model.pick(option)
                     }
                 }
+                .buttonStyle(.moon(.primary))
                 .keyboardShortcut(.defaultAction)
                 .disabled(!isReady)
             }

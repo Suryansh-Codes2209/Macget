@@ -71,6 +71,10 @@ final class InspectorModel {
 
     private let engine: DownloadEngine
     private let list: DownloadListViewModel
+    #if DEBUG
+    /// Sample pieces for `-MacgetDemoData YES`.
+    var demoInspection: ((UUID) -> DownloadInspection?)?
+    #endif
     private var targetID: UUID?
     private var pollTask: Task<Void, Never>?
 
@@ -94,14 +98,20 @@ final class InspectorModel {
     var hasTarget: Bool { targetID != nil }
 
     /// The selected download's row, for the header and stats.
+    ///
+    /// Reads `allRows`: the legacy search and filters narrow `rows`, and a
+    /// search in the Library must never blank the hero's detail.
     var targetRow: DownloadRowItem? {
         guard let targetID else { return nil }
-        return list.rows.first { $0.id == targetID }
+        return list.allRows.first { $0.id == targetID }
     }
+
+    /// The download currently inspected, if any.
+    var currentTarget: UUID? { targetID }
 
     /// Active downloads, newest speed first — the panel's no-selection list.
     var activeRows: [DownloadRowItem] {
-        list.rows
+        list.allRows
             .filter { $0.status == .downloading }
             .sorted { $0.speedBytesPerSec > $1.speedBytesPerSec }
     }
@@ -135,7 +145,12 @@ final class InspectorModel {
         if let links = targetRow?.links, !links.isEmpty {
             linkSeries = Self.appendLinkSamples(links, to: linkSeries)
         }
+        #if DEBUG
+        let snapshot: DownloadInspection?
+        if let demo = demoInspection?(targetID) { snapshot = demo } else { snapshot = await engine.inspection(for: targetID) }
+        #else
         let snapshot = await engine.inspection(for: targetID)
+        #endif
         workerSeries.append(Double(snapshot?.activeWorkers ?? 0))
         inspection = snapshot
     }

@@ -5,6 +5,7 @@ import SwiftUI
 /// Layout is a three-part split: catalog picker + shelves on the left, a cover
 /// grid in the middle, and the selected book's detail on the right.
 struct BookBrowserView: View {
+    @Environment(\.theme) private var theme
     @Bindable var model: BookBrowserModel
     @Binding var isPresented: Bool
 
@@ -209,7 +210,7 @@ struct BookBrowserView: View {
     private var footer: some View {
         HStack(spacing: 10) {
             if let status = model.statusMessage {
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.Palette.success)
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(theme.ok)
                 Text(status).font(.callout).lineLimit(1)
             } else if !model.entries.isEmpty {
                 Text("\(model.entries.count) book\(model.entries.count == 1 ? "" : "s")")
@@ -221,6 +222,7 @@ struct BookBrowserView: View {
                 .font(.caption)
                 .foregroundStyle(.tertiary)
             Button("Done") { isPresented = false }
+                .buttonStyle(.moon(.primary))
                 .keyboardShortcut(.defaultAction)
         }
         .padding(.horizontal, 16)
@@ -231,6 +233,7 @@ struct BookBrowserView: View {
 // MARK: - Grid cell
 
 private struct BookGridCell: View {
+    @Environment(\.theme) private var theme
     let entry: CatalogEntry
     let isSelected: Bool
 
@@ -250,7 +253,7 @@ private struct BookGridCell: View {
         .padding(6)
         .background(
             RoundedRectangle(cornerRadius: 8)
-                .fill(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
+                .fill(isSelected ? theme.ink.opacity(0.18) : Color.clear)
         )
         .contentShape(Rectangle())
     }
@@ -358,7 +361,7 @@ private struct BookDetailPane: View {
                         }
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.moon(.secondary))
                 }
                 archiveTorrentButton
             }
@@ -381,7 +384,7 @@ private struct BookDetailPane: View {
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(.moon(.secondary))
             .help("Download every file in this archive.org item over BitTorrent")
         }
     }

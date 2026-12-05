@@ -14,6 +14,7 @@ import SwiftUI
 /// borders is a lot of view identity for something that redraws several times a
 /// second, and the layout is a plain grid the canvas can compute directly.
 struct SegmentMapView: View {
+    @Environment(\.theme) private var theme
     let segments: [SegmentInfo]
     /// True while a coordinator is running — gates the pulse animation.
     let isLive: Bool
@@ -116,7 +117,7 @@ struct SegmentMapView: View {
         let shape = Path(roundedRect: rect, cornerRadius: radius)
 
         // Pending ground, always drawn — the partial fill sits on top of it.
-        context.fill(shape, with: .color(Theme.Palette.stroke.opacity(0.7)))
+        context.fill(shape, with: .color(theme.stroke))
 
         let fraction = segment.fractionComplete
         if fraction > 0 {
@@ -125,7 +126,7 @@ struct SegmentMapView: View {
             context.drawLayer { layer in
                 layer.clip(to: shape)
                 layer.fill(Path(filled), with: .linearGradient(
-                    Gradient(colors: [Theme.Palette.amber, Theme.Palette.honey]),
+                    Gradient(colors: [theme.ink, theme.ink]),
                     startPoint: origin,
                     endPoint: CGPoint(x: origin.x + cell, y: origin.y + cell)
                 ))
@@ -134,12 +135,12 @@ struct SegmentMapView: View {
 
         if segment.isActive {
             context.stroke(shape,
-                           with: .color(Theme.Palette.honey.opacity(pulse)),
+                           with: .color(theme.haze.opacity(pulse)),
                            lineWidth: 1.5)
         } else if segment.attempts > 1 && !segment.isComplete {
             // A piece that has been retried is worth seeing before it turns into
             // a failed download.
-            context.stroke(shape, with: .color(Theme.Palette.error.opacity(0.7)), lineWidth: 1)
+            context.stroke(shape, with: .color(theme.err.opacity(0.8)), lineWidth: 1)
         }
     }
 
@@ -147,11 +148,11 @@ struct SegmentMapView: View {
 
     private var legend: some View {
         HStack(spacing: 10) {
-            legendItem(color: Theme.Palette.amber, "\(completed) done")
+            legendItem(color: theme.ink, "\(completed) done")
             if inFlight > 0 {
-                legendItem(color: Theme.Palette.honey, "\(inFlight) in flight")
+                legendItem(color: theme.haze, "\(inFlight) in flight")
             }
-            legendItem(color: Theme.Palette.stroke, "\(pending) pending")
+            legendItem(color: theme.stroke, "\(pending) pending")
             Spacer(minLength: 0)
         }
         .font(.caption2)

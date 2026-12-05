@@ -102,6 +102,7 @@ actor Aria2Daemon {
         let port = try Self.freePort()
         let secret = Self.makeSecret()
 
+        try? FileManager.default.createDirectory(at: Self.supportDirectory, withIntermediateDirectories: true)
         let process = Process()
         process.executableURL = executable
         process.arguments = Self.arguments(
@@ -236,7 +237,8 @@ actor Aria2Daemon {
         secret: String,
         options: TorrentEngineOptions,
         ipv6DHTAddress: String? = nil,
-        parentPID: Int32 = ProcessInfo.processInfo.processIdentifier
+        parentPID: Int32 = ProcessInfo.processInfo.processIdentifier,
+        supportDirectory: URL = Aria2Daemon.supportDirectory
     ) -> [String] {
         var args = [
             "--enable-rpc=true",
@@ -277,9 +279,16 @@ actor Aria2Daemon {
             // APFS supports fallocate, so the file is reserved without writing
             // zeroes across it first.
             "--file-allocation=falloc",
-            // A tracker that hasn't answered in 30s isn't going to.
-            "--bt-tracker-connect-timeout=30",
-            "--bt-tracker-timeout=30",
+            // A tracker that hasn't connected in 10 s (answered in 15 s) isn't
+            // going to; with ~20 trackers per torrent, waiting longer only
+            // delays the ones that work.
+            "--bt-tracker-connect-timeout=10",
+            "--bt-tracker-timeout=15",
+            // Web seeds (BEP-19) are plain HTTP; let aria2 split them across
+            // connections the way MacGet's own HTTP engine does.
+            "--max-connection-per-server=16",
+            "--split=16",
+            "--min-split-size=1M",
             // Keeps metadata beside the data so a resumed magnet doesn't have to
             // re-fetch it over BEP-9.
             "--bt-save-metadata=true",
@@ -300,9 +309,16 @@ actor Aria2Daemon {
             // One port covers IPv4 DHT, IPv6 DHT and UDP trackers. There is no
             // `--dht-listen-port6`; aria2 rejects it and never starts.
             args.append("--dht-listen-port=\(Self.portRange(from: options.listenPort))")
+            // Without a saved routing table or an entry point, DHT starts cold
+            // and finds its first nodes only through peers. Bootstrap from a
+            // well-known router and keep the table across launches.
+            args.append("--dht-entry-point=router.bittorrent.com:6881")
+            args.append("--dht-file-path=\(supportDirectory.appendingPathComponent("dht.dat").path)")
             if let ipv6DHTAddress {
                 args.append("--enable-dht6=true")
                 args.append("--dht-listen-addr6=\(ipv6DHTAddress)")
+                args.append("--dht-entry-point6=router.bittorrent.com:6881")
+                args.append("--dht-file-path6=\(supportDirectory.appendingPathComponent("dht6.dat").path)")
             }
         }
         // Opt-in, not always-on. aria2 hashes every piece as it arrives, so
@@ -328,6 +344,14 @@ actor Aria2Daemon {
             args.append("--\(key)=\(value)")
         }
         return args
+    }
+
+    /// `~/Library/Application Support/Macget` — where the DHT routing tables live.
+    static var supportDirectory: URL {
+        let fm = FileManager.default
+        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+        return base.appendingPathComponent("Macget", isDirectory: true)
     }
 
     /// Ten consecutive ports starting at the user's preference, clamped to the

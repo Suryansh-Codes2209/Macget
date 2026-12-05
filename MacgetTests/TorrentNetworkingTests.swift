@@ -27,4 +27,50 @@ final class TorrentNetworkingTests: XCTestCase {
         let decoded = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
         XCTAssertFalse(decoded.bondTorrents)
     }
+
+    // MARK: DHT bootstrap and transfer flags
+
+    private func args(_ options: TorrentEngineOptions = TorrentEngineOptions(), ipv6: String? = nil) -> [String] {
+        Aria2Daemon.arguments(port: 1, secret: "s", options: options, ipv6DHTAddress: ipv6)
+    }
+
+    private var supportDir: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Macget", isDirectory: true)
+    }
+
+    func test_dhtBootstrapsFromAKnownRouter() {
+        XCTAssertTrue(args(TorrentEngineOptions(dhtEnabled: true)).contains("--dht-entry-point=router.bittorrent.com:6881"))
+        XCTAssertFalse(args(TorrentEngineOptions(dhtEnabled: false)).contains { $0.hasPrefix("--dht-entry-point") })
+    }
+
+    func test_ipv6DHTEntryPointOnlyWithIPv6DHT() {
+        XCTAssertTrue(args(TorrentEngineOptions(dhtEnabled: true), ipv6: "2001:db8::1")
+            .contains("--dht-entry-point6=router.bittorrent.com:6881"))
+        XCTAssertFalse(args(TorrentEngineOptions(dhtEnabled: true), ipv6: nil)
+            .contains { $0.hasPrefix("--dht-entry-point6") })
+    }
+
+    /// The routing table survives restarts, so DHT doesn't cold-start each launch.
+    func test_dhtRoutingTablePersistsUnderApplicationSupport() {
+        let a = args(TorrentEngineOptions(dhtEnabled: true), ipv6: "2001:db8::1")
+        XCTAssertTrue(a.contains("--dht-file-path=\(supportDir.appendingPathComponent("dht.dat").path)"))
+        XCTAssertTrue(a.contains("--dht-file-path6=\(supportDir.appendingPathComponent("dht6.dat").path)"))
+        XCTAssertFalse(args(TorrentEngineOptions(dhtEnabled: true), ipv6: nil).contains { $0.hasPrefix("--dht-file-path6") })
+    }
+
+    func test_webSeedAndTrackerTuning() {
+        let a = args()
+        for flag in ["--max-connection-per-server=16", "--split=16", "--min-split-size=1M",
+                     "--bt-tracker-connect-timeout=10", "--bt-tracker-timeout=15"] {
+            XCTAssertTrue(a.contains(flag), "missing \(flag)")
+        }
+        XCTAssertFalse(a.contains("--bt-tracker-timeout=30"))
+    }
+
+    /// MacGet identifies as itself; no impersonating another client.
+    func test_noPeerIDOrAgentImpersonation() {
+        let a = args()
+        XCTAssertFalse(a.contains { $0.hasPrefix("--peer-id-prefix") || $0.hasPrefix("--peer-agent") || $0.hasPrefix("--user-agent") })
+    }
 }

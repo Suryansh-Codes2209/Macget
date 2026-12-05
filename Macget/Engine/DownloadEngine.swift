@@ -648,12 +648,16 @@ actor DownloadEngine {
                 guard let coord = coordinators[id] else { continue }
                 networkPausedIDs.insert(id)
                 await coord.pause()
-                if var d = downloads[id] {
-                    d.error = "Waiting for network…"
-                    downloads[id] = d
-                    await store.upsert(d)
-                    eventsContinuation.yield(.stateChanged(d))
+                // The download may have finished while we awaited the pause; a
+                // completed row must not be labelled (or held) as waiting.
+                guard var d = downloads[id], d.status == .paused else {
+                    networkPausedIDs.remove(id)
+                    continue
                 }
+                d.error = "Waiting for network…"
+                downloads[id] = d
+                await store.upsert(d)
+                eventsContinuation.yield(.stateChanged(d))
             }
         } else {
             let toResume = networkPausedIDs
@@ -716,12 +720,15 @@ actor DownloadEngine {
                 } else if let job = torrents[id] {
                     await job.pause()
                 }
-                if var d = downloads[id] {
-                    d.error = "Outside scheduled hours"
-                    downloads[id] = d
-                    await store.upsert(d)
-                    eventsContinuation.yield(.stateChanged(d))
+                // Same race as the network hold: it may have completed meanwhile.
+                guard var d = downloads[id], d.status == .paused else {
+                    scheduledPausedIDs.remove(id)
+                    continue
                 }
+                d.error = "Outside scheduled hours"
+                downloads[id] = d
+                await store.upsert(d)
+                eventsContinuation.yield(.stateChanged(d))
             }
         }
     }
@@ -975,7 +982,12 @@ actor DownloadEngine {
         downloads[updated.id] = updated
         await store.upsert(updated)
         eventsContinuation.yield(.stateChanged(updated))
-        if updated.status == .completed { stallRetryCount[updated.id] = nil }
+        if updated.status == .completed {
+            stallRetryCount[updated.id] = nil
+            // A finished download is under no hold; don't resume it later.
+            networkPausedIDs.remove(updated.id)
+            scheduledPausedIDs.remove(updated.id)
+        }
         if updated.status == .completed, !wasCompleted, settings.completionNotificationsEnabled {
             let name = updated.filename
             Task { @MainActor in CompletionNotifier.downloadCompleted(filename: name) }

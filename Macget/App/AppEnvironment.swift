@@ -43,12 +43,12 @@ final class AppEnvironment {
             self?.runAcceptedCapture(action)
         }
         // Route the engine's credential requests to the prompt sheet.
+        // Built outside the Task so the Task itself never captures `self`.
         let engineRef = engine
-        Task {
-            await engineRef.setAuthHandler { [weak self] id, host in
-                await self?.presentAuthPrompt(downloadID: id, host: host)
-            }
+        let authHandler: @Sendable (UUID, String) async -> Void = { [weak self] id, host in
+            await self?.presentAuthPrompt(downloadID: id, host: host)
         }
+        Task { await engineRef.setAuthHandler(authHandler) }
         applyExtensionBridgeState(for: initialSettings)
     }
 

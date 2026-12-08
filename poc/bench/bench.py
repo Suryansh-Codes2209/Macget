@@ -25,14 +25,13 @@ RUST_BIN = os.path.join(REPO, "poc", "rust-engine", "target", "release")
 GiB = 1 << 30
 MiB = 1 << 20
 
-# Internet files: the first list is the brief's ~1 GB target; FALLBACK is used
-# when a pre-flight speed check says the full set would blow the time budget.
+# Internet files (override with --internet-urls). 100 MB rather than the
+# original ~1 GB: from India the 1 GB sets ran at ~0.8 MB/s, i.e. hours.
+# Hetzner gives an empty reply to HEAD, so engines that probe must fall back
+# to `GET Range: bytes=0-0`.
 INTERNET_URLS = [
-    "https://proof.ovh.net/files/1Gb.dat",
-    "https://ash-speed.hetzner.com/1GB.bin",
-]
-INTERNET_FALLBACK_URLS = [
-    "https://proof.ovh.net/files/1Mb.dat",
+    "https://sin-speed.hetzner.com/100MB.bin",
+    "https://proof.ovh.net/files/100Mb.dat",
 ]
 
 
@@ -189,15 +188,6 @@ def active_interfaces():
     return [n for n, v in ifaces.items() if v["active"] and v["ipv4"]]
 
 
-def measure_link_speed(url, seconds=10):
-    p = subprocess.run(["/usr/bin/curl", "-s", "-o", "/dev/null", "-m", str(seconds), "-w", "%{speed_download}", url],
-                       capture_output=True, text=True)
-    try:
-        return float(p.stdout.strip() or 0)
-    except ValueError:
-        return 0.0
-
-
 def head_size(url):
     p = subprocess.run(["/usr/bin/curl", "-sS", "-m", "20", "-r", "0-0", "-D", "-", "-o", "/dev/null", url],
                        capture_output=True, text=True)
@@ -240,8 +230,9 @@ def main():
     ap.add_argument("--scenarios", default="a,b,c,d,e")
     ap.add_argument("--engines", default="swift,rust,curl,aria2")
     ap.add_argument("--scale", type=float, default=1.0, help="shrink loopback sizes (smoke tests)")
-    ap.add_argument("--internet-budget-min", type=float, default=45,
-                    help="max minutes for scenario d before falling back to smaller files")
+    ap.add_argument("--internet-urls", default=",".join(INTERNET_URLS),
+                    help="comma-separated HTTPS URLs for scenario d (d1, d2, ...); first is also used for e")
+    ap.add_argument("--internet-runs", type=int, default=1, help="runs per engine for scenarios d and e")
     ap.add_argument("--work", required=True)
     ap.add_argument("--derived", required=True)
     ap.add_argument("--results", default=os.path.join(HERE, "results"))
@@ -251,7 +242,8 @@ def main():
     engines = args.engines.split(",")
     dl = os.path.join(args.work, "dl")
     os.makedirs(dl, exist_ok=True)
-    runs, notes, skipped = [], [], {}
+    internet_urls = [u for u in args.internet_urls.split(",") if u]
+    runs, notes, skipped, titles = [], [], {}, {}
 
     def record(scn, engine, run_idx, r, expected_sha, verify):
         r.update({"scenario": scn, "run": run_idx})
@@ -261,6 +253,8 @@ def main():
         runs.append(r)
         status = r.get("error") or f"{r['bytes'] / r['wall_ms'] * 1000 / 1e6:.1f} MB/s sha_ok={r['sha_ok']}"
         log(f"  [{scn}] run {run_idx} {engine:6s} {status}")
+        # Incremental: a stopped run keeps everything it finished.
+        write_report(args, runs, notes, skipped, engines, titles)
 
     # Loopback a/b/c: a fresh server per download so connection numbering
     # (the slow connection) restarts every time. Engines interleave per run.
@@ -279,25 +273,15 @@ def main():
 
     # d: real internet over HTTPS.
     if "d" in scenarios:
-        urls = INTERNET_URLS
-        speed = measure_link_speed(INTERNET_FALLBACK_URLS[0].replace("1Mb.dat", "10Mb.dat"))
-        sizes = [head_size(u) or GiB for u in urls]
-        # Optimistic estimate: every engine at the measured single-stream speed x4.
-        est_min = sum(sizes) * len(engines) * args.runs / max(speed * 4, 1) / 60
-        notes.append(f"Internet pre-flight: single-stream {speed / 1e3:.1f} kB/s; full ~1 GB set estimated "
-                     f"at {est_min:.0f} min (budget {args.internet_budget_min:.0f} min).")
-        if est_min > args.internet_budget_min:
-            urls = INTERNET_FALLBACK_URLS
-            sizes = [head_size(u) or MiB for u in urls]
-            est_min = sum(sizes) * len(engines) * args.runs / max(speed, 1) / 60
-            notes.append(f"Fell back to {', '.join(urls)} (estimated {est_min:.0f} min).")
-        for n, url in enumerate(urls, 1):
+        for n, url in enumerate(internet_urls, 1):
             scn = f"d{n}"
+            size = head_size(url)
+            titles[scn] = f"Internet (HTTPS): {url}" + (f" ({size / 1e6:,.0f} MB)" if size else "")
             log(f"Scenario {scn}: {url}")
             reference = None
-            for i in range(1, args.runs + 1):
+            for i in range(1, args.internet_runs + 1):
                 for eng in engines:
-                    r = run_engine(eng, url, os.path.join(dl, f"{eng}.bin"), 16, None, 3 * 3600, args.derived)
+                    r = run_engine(eng, url, os.path.join(dl, f"{eng}.bin"), 16, None, 1800, args.derived)
                     # No published digest: the first completed download (any engine)
                     # becomes the reference and every other run must match it.
                     if reference is None and "error" not in r:
@@ -312,17 +296,18 @@ def main():
             skipped["e"] = f"skipped: {len(up)} interface{'s' if len(up) != 1 else ''} up ({', '.join(up) or 'none'})"
             log(f"Scenario e: {skipped['e']}")
         else:
-            url = INTERNET_URLS[0]
+            url = internet_urls[0]
+            titles["e"] = f"Bonding across {', '.join(up)}: {url}"
             reference = None
-            for i in range(1, args.runs + 1):
+            for i in range(1, args.internet_runs + 1):
                 for eng in [e for e in engines if e in ("swift", "rust")]:
-                    r = run_engine(eng, url, os.path.join(dl, f"{eng}.bin"), 16, up, 3 * 3600, args.derived)
+                    r = run_engine(eng, url, os.path.join(dl, f"{eng}.bin"), 16, up, 1800, args.derived)
                     if reference is None and "error" not in r:
                         reference = r.get("sha256")
                     record("e", eng, i, r, reference, "cross-engine")
                     settle()
 
-    write_report(args, runs, notes, skipped, engines)
+    write_report(args, runs, notes, skipped, engines, titles)
 
 
 # ---------------------------------------------------------------- report
@@ -349,7 +334,7 @@ def tool_versions():
     }
 
 
-def write_report(args, runs, notes, skipped, engines):
+def write_report(args, runs, notes, skipped, engines, titles):
     os.makedirs(args.results, exist_ok=True)
     stamp = dt.date.today().isoformat()
     md_path = os.path.join(args.results, f"{stamp}.md")
@@ -375,7 +360,7 @@ def write_report(args, runs, notes, skipped, engines):
             order.append(r["scenario"])
     for scn in order:
         rs = [r for r in runs if r["scenario"] == scn]
-        title = names.get(scn) or ("Bonding" if scn == "e" else f"Internet (HTTPS): {scn}")
+        title = names.get(scn) or titles.get(scn) or scn
         lines += [f"## {scn}. {title}", "",
                   "| Engine | OK runs | SHA-256 | MB/s | Wall (s) | CPU user+sys (ms) | Peak RSS (MB) | Splits |",
                   "|---|---|---|---|---|---|---|---|"]

@@ -1,0 +1,294 @@
+//! Range-capable HTTP/1.1 benchmark server serving deterministic generated
+//! files, with knobs for per-connection rate limits, added latency and one
+//! deliberately slow connection.
+//!
+//! Any size is served at `/gen/<bytes>.bin`. Content is a fixed pseudo-random
+//! pattern repeating with a *prime* period, so a piece written at the wrong
+//! offset changes the SHA-256 (chunk sizes are never multiples of the period).
+
+use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use bytes::Bytes;
+use http_body_util::{combinators::BoxBody, BodyExt, Empty};
+use hyper::body::{Body, Frame, Incoming, SizeHint};
+use hyper::header::{self, HeaderValue};
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use sha2::{Digest, Sha256};
+use tokio::net::TcpListener;
+use tokio::time::{Instant, Sleep};
+
+/// Pattern period: a prime just under 1 MiB.
+pub const PERIOD: usize = 1_048_573;
+/// Largest slice handed to hyper at once when unthrottled.
+const MAX_SLICE: usize = 256 * 1024;
+
+/// The repeating pattern, leaked so body frames are zero-copy `Bytes::from_static`.
+pub fn pattern() -> &'static [u8] {
+    static PATTERN: std::sync::OnceLock<&'static [u8]> = std::sync::OnceLock::new();
+    PATTERN.get_or_init(|| {
+        let mut buf = vec![0u8; PERIOD + MAX_SLICE];
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        for b in buf.iter_mut().take(PERIOD) {
+            // xorshift64*
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            *b = (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8;
+        }
+        let (head, tail) = buf.split_at_mut(PERIOD);
+        tail.copy_from_slice(&head[..MAX_SLICE]);
+        Box::leak(buf.into_boxed_slice())
+    })
+}
+
+/// Content bytes `[offset, offset+len)`; `len <= MAX_SLICE`.
+pub fn slice(offset: u64, len: usize) -> &'static [u8] {
+    assert!(len <= MAX_SLICE);
+    let start = (offset % PERIOD as u64) as usize;
+    &pattern()[start..start + len]
+}
+
+/// SHA-256 (hex) of the generated file of `size` bytes.
+pub fn sha256_hex(size: u64) -> String {
+    let mut h = Sha256::new();
+    let mut off = 0u64;
+    while off < size {
+        let n = ((size - off) as usize).min(MAX_SLICE);
+        h.update(slice(off, n));
+        off += n as u64;
+    }
+    hex(&h.finalize())
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ServerConfig {
+    /// Bytes/s cap applied to every connection (None = unthrottled).
+    pub rate_per_conn: Option<u64>,
+    /// Delay added before every response head (simulated request RTT).
+    pub latency: Duration,
+    /// 1-based index of the accepted TCP connection that is throttled to `slow_rate`.
+    pub slow_conn: Option<usize>,
+    pub slow_rate: u64,
+    /// Answer HEAD with 405 (exercises the ranged-GET probe fallback).
+    pub no_head: bool,
+}
+
+/// Accepts connections forever.
+pub async fn serve(listener: TcpListener, cfg: Arc<ServerConfig>) -> anyhow::Result<()> {
+    let conn_counter = Arc::new(AtomicUsize::new(0));
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let _ = stream.set_nodelay(true);
+        let idx = conn_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let rate = if cfg.slow_conn == Some(idx) { Some(cfg.slow_rate) } else { cfg.rate_per_conn };
+        let cfg = cfg.clone();
+        tokio::spawn(async move {
+            let svc = hyper::service::service_fn(move |req| handle(req, cfg.clone(), rate));
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), svc)
+                .await;
+        });
+    }
+}
+
+type RespBody = BoxBody<Bytes, Infallible>;
+
+fn empty() -> RespBody {
+    Empty::<Bytes>::new().boxed()
+}
+
+fn status(code: StatusCode) -> Response<RespBody> {
+    let mut r = Response::new(empty());
+    *r.status_mut() = code;
+    r
+}
+
+/// Parses a single `bytes=` range against `total`. `Err(())` = unsatisfiable.
+pub fn parse_range(h: &str, total: u64) -> Option<Result<(u64, u64), ()>> {
+    let spec = h.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None; // multi-range: ignore, serve full body
+    }
+    let (a, b) = spec.split_once('-')?;
+    let (a, b) = (a.trim(), b.trim());
+    let r = if a.is_empty() {
+        let n: u64 = b.parse().ok()?;
+        if n == 0 || total == 0 {
+            return Some(Err(()));
+        }
+        (total.saturating_sub(n), total - 1)
+    } else {
+        let start: u64 = a.parse().ok()?;
+        let end: u64 = if b.is_empty() { total.saturating_sub(1) } else { b.parse::<u64>().ok()?.min(total.saturating_sub(1)) };
+        if start >= total || end < start {
+            return Some(Err(()));
+        }
+        (start, end)
+    };
+    Some(Ok(r))
+}
+
+async fn handle(req: Request<Incoming>, cfg: Arc<ServerConfig>, rate: Option<u64>) -> Result<Response<RespBody>, Infallible> {
+    if !cfg.latency.is_zero() {
+        tokio::time::sleep(cfg.latency).await;
+    }
+    let path = req.uri().path();
+    let Some(total) = path.strip_prefix("/gen/").and_then(|p| p.trim_end_matches(".bin").parse::<u64>().ok()) else {
+        return Ok(status(StatusCode::NOT_FOUND));
+    };
+    let etag = format!("\"gen-{total}\"");
+    let is_head = req.method() == Method::HEAD;
+    if is_head && cfg.no_head {
+        return Ok(status(StatusCode::METHOD_NOT_ALLOWED));
+    }
+    if !is_head && req.method() != Method::GET {
+        return Ok(status(StatusCode::METHOD_NOT_ALLOWED));
+    }
+
+    // If-Range: honour the Range only when the validator matches.
+    let if_range_ok = req
+        .headers()
+        .get(header::IF_RANGE)
+        .map(|v| v.to_str().map(|s| s == etag).unwrap_or(false))
+        .unwrap_or(true);
+    let range = if if_range_ok {
+        req.headers().get(header::RANGE).and_then(|v| v.to_str().ok()).and_then(|h| parse_range(h, total))
+    } else {
+        None
+    };
+
+    let (code, start, end_excl) = match range {
+        Some(Ok((s, e))) => (StatusCode::PARTIAL_CONTENT, s, e + 1),
+        Some(Err(())) => {
+            let mut r = status(StatusCode::RANGE_NOT_SATISFIABLE);
+            r.headers_mut().insert(header::CONTENT_RANGE, HeaderValue::from_str(&format!("bytes */{total}")).unwrap());
+            return Ok(r);
+        }
+        None => (StatusCode::OK, 0, total),
+    };
+
+    let body: RespBody = if is_head { empty() } else { GenBody::new(start, end_excl, rate).boxed() };
+    let mut resp = Response::new(body);
+    *resp.status_mut() = code;
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(end_excl - start));
+    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    h.insert(header::ETAG, HeaderValue::from_str(&etag).unwrap());
+    h.insert(header::LAST_MODIFIED, HeaderValue::from_static("Mon, 07 Dec 2026 00:00:00 GMT"));
+    if code == StatusCode::PARTIAL_CONTENT {
+        h.insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_str(&format!("bytes {}-{}/{}", start, end_excl - 1, total)).unwrap(),
+        );
+    }
+    Ok(resp)
+}
+
+/// Streams generated bytes `[pos, end)`, optionally paced to `rate` bytes/s.
+struct GenBody {
+    pos: u64,
+    end: u64,
+    rate: Option<u64>,
+    started: Instant,
+    sent: u64,
+    sleep: Option<Pin<Box<Sleep>>>,
+}
+
+impl GenBody {
+    fn new(pos: u64, end: u64, rate: Option<u64>) -> Self {
+        GenBody { pos, end, rate, started: Instant::now(), sent: 0, sleep: None }
+    }
+}
+
+impl Body for GenBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        if self.pos >= self.end {
+            return Poll::Ready(None);
+        }
+        let mut n = MAX_SLICE;
+        if let Some(rate) = self.rate {
+            // Pace: the next frame may go out once `sent / rate` seconds elapsed.
+            if let Some(s) = self.sleep.as_mut() {
+                if s.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                self.sleep = None;
+            } else {
+                let due = self.started + Duration::from_secs_f64(self.sent as f64 / rate as f64);
+                if due > Instant::now() {
+                    let mut s = Box::pin(tokio::time::sleep_until(due));
+                    if s.as_mut().poll(cx).is_pending() {
+                        self.sleep = Some(s);
+                        return Poll::Pending;
+                    }
+                }
+            }
+            // ~20 frames per second per connection, 1 KiB..64 KiB each.
+            n = ((rate / 20) as usize).clamp(1024, 64 * 1024);
+        }
+        let n = n.min((self.end - self.pos) as usize);
+        let data = Bytes::from_static(slice(self.pos, n));
+        self.pos += n as u64;
+        self.sent += n as u64;
+        Poll::Ready(Some(Ok(Frame::data(data))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.pos >= self.end
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.end - self.pos)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slices_are_consistent_across_offsets() {
+        let a = slice(PERIOD as u64 - 10, 100);
+        let b = slice(0, 90);
+        assert_eq!(&a[10..], b);
+        assert_eq!(slice(5, 50), slice(PERIOD as u64 * 3 + 5, 50));
+    }
+
+    #[test]
+    fn range_parsing() {
+        assert_eq!(parse_range("bytes=0-0", 10), Some(Ok((0, 0))));
+        assert_eq!(parse_range("bytes=5-", 10), Some(Ok((5, 9))));
+        assert_eq!(parse_range("bytes=-3", 10), Some(Ok((7, 9))));
+        assert_eq!(parse_range("bytes=2-100", 10), Some(Ok((2, 9))));
+        assert_eq!(parse_range("bytes=10-12", 10), Some(Err(())));
+        assert_eq!(parse_range("bytes=0-1,4-5", 10), None);
+    }
+
+    #[test]
+    fn sha_of_small_file_matches_direct_hash() {
+        let size = PERIOD as u64 + 12345;
+        let mut direct = Vec::new();
+        let mut off = 0;
+        while off < size {
+            let n = ((size - off) as usize).min(1000);
+            direct.extend_from_slice(slice(off, n));
+            off += n as u64;
+        }
+        assert_eq!(sha256_hex(size), hex(&Sha256::digest(&direct)));
+    }
+}

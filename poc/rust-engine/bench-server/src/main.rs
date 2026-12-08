@@ -1,0 +1,81 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use bench_server::{serve, sha256_hex, ServerConfig};
+use clap::{Parser, Subcommand};
+
+/// Sizes and rates accept K/M/G suffixes (binary: 1M = 1048576).
+fn parse_size(s: &str) -> Result<u64, String> {
+    let s = s.trim();
+    let (num, mul) = match s.chars().last() {
+        Some('K' | 'k') => (&s[..s.len() - 1], 1u64 << 10),
+        Some('M' | 'm') => (&s[..s.len() - 1], 1u64 << 20),
+        Some('G' | 'g') => (&s[..s.len() - 1], 1u64 << 30),
+        _ => (s, 1),
+    };
+    num.parse::<f64>().map(|n| (n * mul as f64) as u64).map_err(|e| e.to_string())
+}
+
+#[derive(Parser)]
+#[command(about = "Range-capable benchmark HTTP server for MacGet engine comparisons")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Serve generated files at /gen/<bytes>.bin
+    Serve {
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: String,
+        /// 0 = pick a free port (printed on stdout)
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Per-connection rate limit, bytes/s (e.g. 5M)
+        #[arg(long, value_parser = parse_size)]
+        rate_per_conn: Option<u64>,
+        /// Delay before every response, milliseconds
+        #[arg(long, default_value_t = 0)]
+        latency_ms: u64,
+        /// 1-based index of the TCP connection to throttle to --slow-rate
+        #[arg(long)]
+        slow_conn: Option<usize>,
+        #[arg(long, value_parser = parse_size, default_value = "256K")]
+        slow_rate: u64,
+        /// Answer HEAD with 405
+        #[arg(long)]
+        no_head: bool,
+    },
+    /// Print the SHA-256 of the generated file of this size
+    Sha256 {
+        #[arg(value_parser = parse_size)]
+        size: u64,
+    },
+}
+
+fn main() -> anyhow::Result<()> {
+    match Cli::parse().cmd {
+        Cmd::Sha256 { size } => {
+            println!("{}", sha256_hex(size));
+            Ok(())
+        }
+        Cmd::Serve { bind, port, rate_per_conn, latency_ms, slow_conn, slow_rate, no_head } => {
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind((bind.as_str(), port)).await?;
+                println!("listening {}", listener.local_addr()?);
+                use std::io::Write;
+                std::io::stdout().flush()?;
+                let cfg = ServerConfig {
+                    rate_per_conn,
+                    latency: Duration::from_millis(latency_ms),
+                    slow_conn,
+                    slow_rate,
+                    no_head,
+                };
+                serve(listener, Arc::new(cfg)).await
+            })
+        }
+    }
+}

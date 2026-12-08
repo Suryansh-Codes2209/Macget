@@ -193,6 +193,9 @@ pub async fn probe(target: &Target, addrs: &[SocketAddr], link: &Link, pool: &Po
     }
 }
 
+/// Longest a worker holds received bytes before writing them.
+const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+
 /// One HTTP attempt for `[start+written, end]` (`ChunkWorker.run`).
 async fn fetch(ctx: &Ctx, link: usize, start: u64, end: u64, written: &AtomicU64) -> Result<(), FetchErr> {
     use FetchErr::*;
@@ -260,6 +263,7 @@ async fn fetch(ctx: &Ctx, link: usize, start: u64, end: u64, written: &AtomicU64
     };
 
     let mut body = resp.into_body();
+    let mut last_flush = Instant::now();
     let clean_end;
     loop {
         match body.frame().await {
@@ -268,8 +272,14 @@ async fn fetch(ctx: &Ctx, link: usize, start: u64, end: u64, written: &AtomicU64
                 let room = (limit - pos) as usize - buf.len();
                 let usable = data.len().min(room);
                 buf.extend_from_slice(&data[..usable]);
-                if buf.len() >= ctx.write_buf {
+                // Flush when the buffer is full *or* has aged 250 ms. Without
+                // the age bound a slow connection (e.g. 40 KB/s) holds a 1 MiB
+                // buffer for ~25 s: progress is invisible to the 30 s stall
+                // watchdog, and every cancel (split, demotion, stall restart)
+                // throws the unflushed bytes away. Seen as "stalled" on OVH.
+                if buf.len() >= ctx.write_buf || last_flush.elapsed() >= FLUSH_INTERVAL {
                     flush(&mut buf, &mut pos)?;
+                    last_flush = Instant::now();
                 }
                 if pos + buf.len() as u64 >= limit {
                     // Got everything we asked for. If the server framed more,

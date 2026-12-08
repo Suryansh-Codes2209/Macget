@@ -1,0 +1,26 @@
+[package]
+name = "macget-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+libc.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+
+[dev-dependencies]
+bench-server = { path = "../bench-server" }
+sha2.workspace = true
+[dev-dependencies.socket2]
+workspace = true
+[dev-dependencies.tokio]
+workspace = true

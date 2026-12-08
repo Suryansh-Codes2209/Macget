@@ -71,6 +71,24 @@ async fn endgame_split_rescues_a_slow_connection() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn slow_connections_show_progress_before_the_write_buffer_fills() {
+    // 256 KiB/s per connection fills a 1 MiB buffer in 4 s, longer than the
+    // 2 s stall timeout. Progress must still be visible (and survive the
+    // watchdog), or every restart discards the buffers and the download fails.
+    let addr = start(ServerConfig { rate_per_conn: Some(256 * 1024), ..Default::default() }).await;
+    let size = 4 * 1024 * 1024;
+    let out = tmp("slowbuf");
+    let mut o = Options::new(format!("http://{addr}/gen/{size}.bin"), &out);
+    o.connections = 4;
+    o.stagger = Duration::from_millis(1);
+    o.write_buf = 1 << 20;
+    o.stall_timeout = Duration::from_secs(2);
+    let r = download(o).await.expect("download must not stall");
+    assert_eq!(r.bytes, size);
+    assert_eq!(sha_file(&out), bench_server::sha256_hex(size));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn ip_bound_if_pins_the_socket_to_the_named_interface() {
     let addr = start(ServerConfig::default()).await;
     let lo0 = Link::named("lo0").unwrap();

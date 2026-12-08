@@ -94,3 +94,8 @@ the cases from the Swift unit tests:
 - **The page cache is not dropped** between runs (`purge` needs root). `bench.py` runs `sync` and waits 2 s after each download, and it interleaves engines within each run (swift, rust, curl, aria2, then repeat) to spread any drift.
 - **Loopback numbers measure engine overhead**, not network behaviour. The server, the client and the disk all share one machine.
 - **Internet numbers** describe the link at the time they were taken. See the pre-flight note in the results file.
+- **Per-IP connection limits matter more than the engine.** proof.ovh.net
+  answers 429 beyond ~4 concurrent connections from one IP and leaves extra
+  HTTP/1.1 connections open but silent. Engines that open 16 TCP connections
+  (Rust, aria2) are exposed to that; URLSession can carry all workers over one
+  HTTP/2 connection. See `results/2026-12-08-d-rerun.md`.

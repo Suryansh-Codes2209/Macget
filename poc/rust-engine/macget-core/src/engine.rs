@@ -193,6 +193,14 @@ pub async fn probe(target: &Target, addrs: &[SocketAddr], link: &Link, pool: &Po
     }
 }
 
+/// `MACGET_RS_DEBUG=1` prints engine decisions to stderr.
+fn debug(args: std::fmt::Arguments) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("MACGET_RS_DEBUG").is_some()) {
+        eprintln!("[macget-rs] {args}");
+    }
+}
+
 /// Longest a worker holds received bytes before writing them.
 const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -334,7 +342,8 @@ async fn worker(ctx: Arc<Ctx>, id: u64, start: u64, end: u64, written: Arc<Atomi
                 let _ = tx.send(Ev::Done { id, outcome: Outcome::Fatal(m) });
                 return;
             }
-            Err(FetchErr::Retryable(_m)) => {
+            Err(FetchErr::Retryable(m)) => {
+                debug(format_args!("piece {id} attempt {attempt}: {m}"));
                 ctx.retries.fetch_add(1, Ordering::Relaxed);
                 if !ctx.ranged {
                     // No-Range streams restart from byte 0.
@@ -575,6 +584,8 @@ pub async fn download(opts: Options) -> anyhow::Result<Report> {
     let mut rapid_failures: VecDeque<Instant> = VecDeque::new();
     let mut last_progress = (Instant::now(), 0u64);
     let mut stall_restarts = 0u32;
+    let mut ticks = 0u64;
+    let mut parks = 0u32;
 
     let result: anyhow::Result<()> = loop {
         if total == 0 || co.all_complete() {
@@ -623,6 +634,7 @@ pub async fn download(opts: Options) -> anyhow::Result<Report> {
                         let speed = speed_of(&samples);
                         if plan::should_demote(rapid_failures.len(), speed) && co.cap > 1 {
                             co.cap = (co.cap / 2).max(1);
+                            debug(format_args!("demoted to {} workers", co.cap));
                             rapid_failures.clear();
                             co.cancel_excess().await;
                         }
@@ -633,6 +645,10 @@ pub async fn download(opts: Options) -> anyhow::Result<Report> {
                 let now = Instant::now();
                 let bytes = ctx.total_written.load(Ordering::Relaxed);
                 samples.push_back((now, bytes));
+                ticks += 1;
+                if ticks % 20 == 0 {
+                    debug(format_args!("{:.0}s: {bytes} bytes, {} workers, cap {}", ticks as f64 / 4.0, co.inflight.len(), co.cap));
+                }
                 while samples.front().is_some_and(|(t, _)| now.duration_since(*t) > Duration::from_secs(3)) {
                     samples.pop_front();
                 }
@@ -642,9 +658,25 @@ pub async fn download(opts: Options) -> anyhow::Result<Report> {
                     stall_restarts = 0;
                 } else if now.duration_since(last_progress.0) >= opts.stall_timeout && !co.inflight.is_empty() {
                     if stall_restarts >= 3 {
-                        break Err(anyhow!("stalled: no data received"));
+                        // Swift parks the download ("Waiting to retry — no data
+                        // received") and DownloadEngine retries it after 30 s,
+                        // 1 min, 2 min, then every 5 min. Mirror that in-process;
+                        // give up after 6 parks so a dead host still ends.
+                        parks += 1;
+                        if parks > 6 {
+                            break Err(anyhow!("stalled: no data received"));
+                        }
+                        let wait = [30u64, 60, 120, 300][(parks as usize - 1).min(3)];
+                        debug(format_args!("stalled: parked, retrying in {wait}s"));
+                        co.abort_all().await;
+                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                        stall_restarts = 0;
+                        last_progress.0 = Instant::now();
+                        co.fill_idle_slots().await;
+                        continue;
                     }
                     stall_restarts += 1;
+                    debug(format_args!("stall restart {stall_restarts}: {} workers in flight", co.inflight.len()));
                     last_progress.0 = now;
                     co.abort_all().await;
                     co.fill_idle_slots().await;

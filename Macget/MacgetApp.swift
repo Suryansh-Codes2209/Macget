@@ -9,6 +9,7 @@ struct MacgetApp: App {
     @State private var settingsVM: SettingsViewModel
     @State private var inspector: InspectorModel
     @State private var connections = ConnectionsModel()
+    @State private var hostLimits: HostLimitWatcher
 
     init() {
         let env = AppEnvironment()
@@ -17,20 +18,22 @@ struct MacgetApp: App {
         _listVM = State(initialValue: list)
         _settingsVM = State(initialValue: SettingsViewModel(environment: env, initial: env.settings))
         _inspector = State(initialValue: InspectorModel(engine: env.engine, list: list))
+        _hostLimits = State(initialValue: HostLimitWatcher(engine: env.engine, list: list))
     }
 
     var body: some Scene {
         WindowGroup {
             MainWindowView(listVM: listVM, appEnvironment: environment, mediaPick: environment.mediaPick, authPrompt: environment.authPrompt, inspector: inspector,
-                           settingsVM: settingsVM, connections: connections)
-                .frame(minWidth: 860, minHeight: 560)
+                           settingsVM: settingsVM, connections: connections, hostLimits: hostLimits)
+                .frame(minWidth: 900, minHeight: 600)
                 .themedRoot()
                 .task {
                     appDelegate.environment = environment
                     // Demo data (Debug only) never bootstraps the engine, so the
                     // real queue is neither loaded, resumed nor written.
                     if DemoMode.isOn {
-                        DemoMode.load(list: listVM, inspector: inspector)
+                        DemoMode.load(list: listVM, inspector: inspector, hostLimits: hostLimits,
+                                      connections: connections, settings: settingsVM)
                         appDelegate.installStatusBar(listVM: listVM)
                         return
                     }
@@ -57,9 +60,8 @@ struct MacgetApp: App {
                 // twice, and the loser came back as "already in the queue".
                 .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
         }
-        .defaultSize(width: 1180, height: 760)
+        .defaultSize(width: 1280, height: 800)
         .windowResizability(.contentMinSize)
-        .windowStyle(.hiddenTitleBar)
         .windowToolbarStyle(.unified)
         .commands {
             CommandGroup(replacing: .appInfo) {
@@ -80,12 +82,12 @@ struct MacgetApp: App {
                 .keyboardShortcut("n", modifiers: .command)
             }
             CommandGroup(after: .newItem) {
-                Button("Focus Command Bar") {
+                Button("Paste a Link…") {
                     NotificationCenter.default.post(name: .focusCommandBar, object: nil)
                 }
-                .keyboardShortcut("k", modifiers: .command)
+                .keyboardShortcut("l", modifiers: .command)
                 Divider()
-                Button("Clear Completed") {
+                Button("Clear Finished") {
                     NotificationCenter.default.post(name: .clearCompleted, object: nil)
                 }
             }

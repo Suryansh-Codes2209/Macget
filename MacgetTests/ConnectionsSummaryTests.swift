@@ -93,3 +93,27 @@ final class ConnectionsSummaryTests: XCTestCase {
                        "Connections: Wi-Fi \(ByteFormatter.speedString(1_000_000)), iPhone USB (not used). Combining on.")
     }
 }
+
+final class ConnectionsToolbarLabelTests: XCTestCase {
+    private func chip(_ id: String, _ name: String, enabled: Bool = true, isDefault: Bool = false) -> ConnectionChip {
+        ConnectionChip(id: id, displayName: name, kind: .wifi, isDefaultRoute: isDefault, isEnabled: enabled,
+                       speedBytesPerSec: 0)
+    }
+
+    func test_combining_namesBothLinks() {
+        let chips = [chip("en0", "Wi-Fi", isDefault: true), chip("en7", "iPhone USB")]
+        XCTAssertEqual(ConnectionsSummary.toolbarLabel(chips, combining: true), "Wi-Fi + iPhone")
+        XCTAssertEqual(ConnectionsSummary.toolbarLabel(chips, combining: false), "Wi-Fi")
+        XCTAssertEqual(ConnectionsSummary.combineTitle(chips), "Use Wi-Fi and iPhone together")
+    }
+
+    func test_aLinkSwitchedOff_isNotNamed() {
+        let chips = [chip("en0", "Wi-Fi", isDefault: true), chip("en7", "iPhone USB", enabled: false)]
+        XCTAssertEqual(ConnectionsSummary.toolbarLabel(chips, combining: true), "Wi-Fi")
+    }
+
+    func test_threeLinks_useAGenericTitle() {
+        let chips = [chip("a", "Wi-Fi"), chip("b", "iPhone USB"), chip("c", "Ethernet")]
+        XCTAssertEqual(ConnectionsSummary.combineTitle(chips), "Use these connections together")
+    }
+}

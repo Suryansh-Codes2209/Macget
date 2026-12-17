@@ -61,6 +61,22 @@ enum ConnectionsSummary {
         (chip.isEstimate ? "≈ " : "") + ByteFormatter.speedString(chip.speedBytesPerSec)
     }
 
+    /// The toolbar button's words: "Wi-Fi + iPhone" while combining two or more
+    /// links, otherwise the link in use ("Wi-Fi").
+    static func toolbarLabel(_ chips: [ConnectionChip], combining: Bool) -> String {
+        let used = combining ? chips.filter(\.isEnabled) : []
+        if used.count >= 2 { return PlainLinks.joined(used.prefix(2).map(\.displayName)) }
+        let main = chips.first(where: \.isDefaultRoute) ?? chips.first
+        return main.map { PlainLinks.shortName($0.displayName) } ?? "Offline"
+    }
+
+    /// "Use Wi-Fi and iPhone together".
+    static func combineTitle(_ chips: [ConnectionChip]) -> String {
+        let names = chips.prefix(2).map { PlainLinks.shortName($0.displayName) }
+        guard names.count == 2, chips.count == 2 else { return "Use these connections together" }
+        return "Use \(names[0]) and \(names[1]) together"
+    }
+
     /// "Connections: Wi-Fi 1.0 MB/s, iPhone USB (not used). Combining on."
     static func accessibilityLabel(chips: [ConnectionChip], totalSpeed: Double, combining: Bool) -> String {
         let items = chips.map { chip -> String in
@@ -74,74 +90,6 @@ enum ConnectionsSummary {
             label += " Total \(ByteFormatter.speedString(totalSpeed))."
         }
         return label
-    }
-}
-
-/// The toolbar's always-visible row of connected networks: a combining glyph,
-/// then a dot, name and live speed per link, then the total when several move.
-struct LinkStripView: View {
-    @Environment(\.theme) private var theme
-    let chips: [ConnectionChip]
-    let totalSpeed: Double
-    let combining: Bool
-
-    private var visible: ArraySlice<ConnectionChip> { chips.prefix(ConnectionsSummary.maxVisibleChips) }
-    private var overflow: Int { chips.count - visible.count }
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "point.3.connected.trianglepath.dotted")
-                .foregroundStyle(combining ? AnyShapeStyle(theme.ink) : AnyShapeStyle(.secondary))
-                .fontWeight(.medium)
-
-            ForEach(visible) { chip in
-                ChipLabel(chip: chip, dimmed: combining && !chip.isEnabled)
-            }
-
-            if overflow > 0 {
-                Text("+\(overflow)")
-                    .foregroundStyle(.secondary)
-            }
-
-            if ConnectionsSummary.showsTotal(chips, totalSpeed: totalSpeed) {
-                Divider().frame(height: 12)
-                HStack(spacing: 4) {
-                    Text("Total").foregroundStyle(.secondary)
-                    SpeedText(bytesPerSec: totalSpeed).fontWeight(.semibold)
-                }
-            }
-        }
-        .font(.callout)
-        .lineLimit(1)
-        .padding(.horizontal, 4)
-        // Speeds tick every 250 ms; only the idle ↔ moving transitions change
-        // the layout, and those should ease rather than snap.
-        .animation(.snappy(duration: 0.2), value: chips.map { $0.speedBytesPerSec > 0 })
-        .animation(.snappy(duration: 0.2), value: ConnectionsSummary.showsTotal(chips, totalSpeed: totalSpeed))
-    }
-
-    private struct ChipLabel: View {
-    @Environment(\.theme) private var theme
-        let chip: ConnectionChip
-        let dimmed: Bool
-
-        var body: some View {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(LinkPalette.color(for: chip.kind, theme: theme))
-                    .frame(width: 7, height: 7)
-                Text(chip.displayName)
-                    .truncationMode(.tail)
-                    // "Thunderbolt Ethernet Slot 2" shouldn't push buttons off.
-                    .frame(maxWidth: 120, alignment: .leading)
-                if chip.speedBytesPerSec > 0 {
-                    SpeedText(bytesPerSec: chip.speedBytesPerSec, isEstimate: chip.isEstimate)
-                        .foregroundStyle(.secondary)
-                        .transition(.opacity)
-                }
-            }
-            .opacity(dimmed ? 0.45 : 1)
-        }
     }
 }
 

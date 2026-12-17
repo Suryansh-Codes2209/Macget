@@ -43,15 +43,16 @@ final class MacgetUITests: XCTestCase {
     }
 
     @MainActor
-    func testMainWindow_hasCommandBar_andNoSidebar() throws {
+    func testMainWindow_hasCommandBar_sidebarPages_andDownloadsPage() throws {
         let app = launchDemo()
         let window = app.windows.firstMatch
         XCTAssertTrue(window.waitForExistence(timeout: 10))
         XCTAssertTrue(window.descendants(matching: .any)["commandBar"].waitForExistence(timeout: 5))
-        XCTAssertTrue(window.descendants(matching: .any)["stage"].exists)
-        XCTAssertTrue(window.descendants(matching: .any)["library"].exists)
-        XCTAssertEqual(window.outlines.count, 0, "the three-pane window's sidebar is back")
-        XCTAssertFalse(window.staticTexts["Filter"].exists)
+        XCTAssertTrue(window.descendants(matching: .any)["sidebar"].exists)
+        XCTAssertTrue(window.descendants(matching: .any)["downloadsPage"].exists)
+        // Clicking a sidebar page switches the detail.
+        window.descendants(matching: .any)["sidebar.finished"].click()
+        XCTAssertTrue(window.descendants(matching: .any)["finishedPage"].waitForExistence(timeout: 5))
     }
 
     @MainActor
@@ -59,8 +60,8 @@ final class MacgetUITests: XCTestCase {
         let app = launchDemo()
         let window = app.windows.firstMatch
         XCTAssertTrue(window.waitForExistence(timeout: 10))
-        XCTAssertGreaterThanOrEqual(window.frame.width, 860)
-        XCTAssertGreaterThanOrEqual(window.frame.height, 560)
+        XCTAssertGreaterThanOrEqual(window.frame.width, 900)
+        XCTAssertGreaterThanOrEqual(window.frame.height, 600)
     }
 
     @MainActor

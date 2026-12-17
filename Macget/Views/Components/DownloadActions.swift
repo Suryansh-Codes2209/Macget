@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 
 /// Everything a card, row or menu can do to a download, as closures built once
-/// by the window. Keeps the Stage and Shelf views free of the view model.
+/// by the window. Keeps the page views free of the view model.
 struct DownloadActions {
     var pause: (UUID) -> Void = { _ in }
     var resume: (UUID) -> Void = { _ in }
@@ -13,8 +13,12 @@ struct DownloadActions {
     var move: (Set<UUID>, DownloadListViewModel.QueueMove) -> Void = { _, _ in }
     var copyDiagnostics: (UUID) -> Void = { _ in }
     var chooseFiles: (DownloadRowItem) -> Void = { _ in }
+    /// Select a running download and open its Details.
     var showDetails: (DownloadRowItem) -> Void = { _ in }
-    var promote: (DownloadRowItem) -> Void = { _ in }
+    /// Make a running download the expanded card.
+    var select: (UUID) -> Void = { _ in }
+    /// Start a queued download now (or next, when every slot is busy).
+    var startNow: (DownloadRowItem) -> Void = { _ in }
 
     static let preview = DownloadActions()
 

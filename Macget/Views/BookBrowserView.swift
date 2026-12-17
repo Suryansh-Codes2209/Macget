@@ -1,13 +1,13 @@
 import SwiftUI
 
-/// Browse OPDS catalogs and send books to the download queue.
+/// Browse OPDS catalogs and send books to the download queue. Shown in the
+/// main window when "Free books" is selected in the sidebar.
 ///
 /// Layout is a three-part split: catalog picker + shelves on the left, a cover
 /// grid in the middle, and the selected book's detail on the right.
 struct BookBrowserView: View {
     @Environment(\.theme) private var theme
     @Bindable var model: BookBrowserModel
-    @Binding var isPresented: Bool
 
     private let columns = [GridItem(.adaptive(minimum: 132, maximum: 190), spacing: 16)]
 
@@ -28,7 +28,7 @@ struct BookBrowserView: View {
             Divider()
             footer
         }
-        .frame(minWidth: 900, idealWidth: 1040, minHeight: 560, idealHeight: 660)
+        .frame(minWidth: 620, minHeight: 420)
         .onAppear { model.bootstrap() }
     }
 
@@ -210,7 +210,7 @@ struct BookBrowserView: View {
     private var footer: some View {
         HStack(spacing: 10) {
             if let status = model.statusMessage {
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(theme.ok)
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(theme.blueInk)
                 Text(status).font(.callout).lineLimit(1)
             } else if !model.entries.isEmpty {
                 Text("\(model.entries.count) book\(model.entries.count == 1 ? "" : "s")")
@@ -218,12 +218,9 @@ struct BookBrowserView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Text("Public-domain and openly-licensed catalogs")
+            Text("Free, public-domain and openly-licensed books")
                 .font(.caption)
                 .foregroundStyle(.tertiary)
-            Button("Done") { isPresented = false }
-                .buttonStyle(.moon(.primary))
-                .keyboardShortcut(.defaultAction)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -253,7 +250,7 @@ private struct BookGridCell: View {
         .padding(6)
         .background(
             RoundedRectangle(cornerRadius: 8)
-                .fill(isSelected ? theme.ink.opacity(0.18) : Color.clear)
+                .fill(isSelected ? theme.blueInk.opacity(0.18) : Color.clear)
         )
         .contentShape(Rectangle())
     }
@@ -361,7 +358,7 @@ private struct BookDetailPane: View {
                         }
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.moon(.secondary))
+                    .buttonStyle(.app(.secondary))
                 }
                 archiveTorrentButton
             }
@@ -384,7 +381,7 @@ private struct BookDetailPane: View {
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.moon(.secondary))
+            .buttonStyle(.app(.secondary))
             .help("Download every file in this archive.org item over BitTorrent")
         }
     }

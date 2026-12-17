@@ -9,23 +9,35 @@ struct SettingsView: View {
     @State private var learnedHostCount: Int?
     @State private var torrentBondingFallback = false
     @AppStorage(AppearanceOverride.storageKey) private var appearance = AppearanceOverride.system.rawValue
+    /// Lets the main window open a particular tab ("Network settings…", "Learn how").
+    @AppStorage(SettingsTab.storageKey) private var tab = SettingsTab.general.rawValue
 
     var body: some View {
-        TabView {
+        TabView(selection: $tab) {
             generalTab
                 .tabItem { Label("General", systemImage: "gearshape") }
+                .tag(SettingsTab.general.rawValue)
             downloadsTab
                 .tabItem { Label("Downloads", systemImage: "arrow.down.circle") }
+                .tag(SettingsTab.downloads.rawValue)
             networkTab
                 .tabItem { Label("Network", systemImage: "network") }
+                .tag(SettingsTab.network.rawValue)
             CatalogSettingsView()
                 .tabItem { Label("Catalogs", systemImage: "books.vertical") }
+                .tag(SettingsTab.catalogs.rawValue)
             TorrentSettingsView(vm: vm, setup: vm.torrentSetup)
                 .tabItem { Label("Torrents", systemImage: "arrow.up.arrow.down.circle") }
+                .tag(SettingsTab.torrents.rawValue)
             aboutTab
                 .tabItem { Label("About", systemImage: "info.circle") }
+                .tag(SettingsTab.about.rawValue)
         }
-        .frame(width: 480, height: 400)
+        // Grouped forms scroll, so a tab taller than the window (Network with
+        // several links, Torrents) is never clipped. The old fixed 480×400 cut
+        // the Network and Torrents tabs off at the bottom.
+        .formStyle(.grouped)
+        .frame(minWidth: 640, idealWidth: 720, minHeight: 560, idealHeight: 660)
         .onChange(of: vm.settings) { _, _ in vm.persistAndPropagate() }
         // The Settings window is separate from the main one, so it needs its own
         // presentation of the shared setup sheet.

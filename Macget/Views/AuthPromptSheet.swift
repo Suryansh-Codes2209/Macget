@@ -45,12 +45,12 @@ struct AuthPromptSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel") { model.cancel() }
-                    .buttonStyle(.moon(.ghost))
+                    .buttonStyle(.app(.ghost))
                     .keyboardShortcut(.cancelAction)
                 Button("Sign In") {
                     model.submit(user: user, password: password, remember: remember)
                 }
-                .buttonStyle(.moon(.primary))
+                .buttonStyle(.app(.primary))
                 .keyboardShortcut(.defaultAction)
                 .disabled(user.isEmpty)
             }

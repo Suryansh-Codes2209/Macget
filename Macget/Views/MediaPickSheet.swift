@@ -80,7 +80,7 @@ struct MediaPickSheet: View {
 
         case .failed(let message):
             HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(theme.pause)
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(theme.warn)
                 Text(message).font(.callout).foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -134,7 +134,7 @@ struct MediaPickSheet: View {
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: checkedEntries.contains(entry.id) ? "checkmark.square.fill" : "square")
-                    .foregroundStyle(checkedEntries.contains(entry.id) ? theme.ink : .secondary)
+                    .foregroundStyle(checkedEntries.contains(entry.id) ? theme.blueInk : .secondary)
                 Text("\(idx + 1).")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
@@ -155,7 +155,7 @@ struct MediaPickSheet: View {
         } label: {
             HStack {
                 Image(systemName: selection == option.id ? "largecircle.fill.circle" : "circle")
-                    .foregroundStyle(selection == option.id ? theme.ink : .secondary)
+                    .foregroundStyle(selection == option.id ? theme.blueInk : .secondary)
                 Text(option.label)
                 Spacer()
             }
@@ -169,14 +169,14 @@ struct MediaPickSheet: View {
         HStack {
             Spacer()
             Button("Cancel") { model.cancel() }
-                .buttonStyle(.moon(.ghost))
+                .buttonStyle(.app(.ghost))
                 .keyboardShortcut(.cancelAction)
             if case .playlist(let entries) = model.session?.state {
                 Button("Download \(checkedEntries.count)") {
                     let chosen = entries.filter { checkedEntries.contains($0.id) }
                     model.pickPlaylist(chosen, quality: playlistQuality)
                 }
-                .buttonStyle(.moon(.primary))
+                .buttonStyle(.app(.primary))
                 .keyboardShortcut(.defaultAction)
                 .disabled(checkedEntries.isEmpty)
             } else {
@@ -187,7 +187,7 @@ struct MediaPickSheet: View {
                         model.pick(option)
                     }
                 }
-                .buttonStyle(.moon(.primary))
+                .buttonStyle(.app(.primary))
                 .keyboardShortcut(.defaultAction)
                 .disabled(!isReady)
             }

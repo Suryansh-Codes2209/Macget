@@ -30,7 +30,7 @@ struct CatalogSettingsView: View {
                                 // blows up type inference here.
                                 Text(catalog.note ?? catalog.feedURL.absoluteString)
                                     .font(.caption)
-                                    .foregroundStyle(catalog.note == nil ? Color.secondary : theme.pause)
+                                    .foregroundStyle(catalog.note == nil ? Color.secondary : theme.warn)
                                     .lineLimit(2)
                                     .truncationMode(.middle)
                             }
@@ -68,7 +68,7 @@ struct CatalogSettingsView: View {
                 if let addError {
                     Text(addError)
                         .font(.caption)
-                        .foregroundStyle(theme.err)
+                        .foregroundStyle(theme.alarm)
                 } else {
                     Text("Any OPDS feed works — including your own Calibre server's.")
                         .font(.caption)

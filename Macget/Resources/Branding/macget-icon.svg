@@ -1,44 +1,43 @@
 <svg viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="MacGet app icon">
   <defs>
-    <!-- Moon haze ground: dusk at the top, ink in the middle, night at the
-         bottom. Values come from ThemePalette.moonHaze. -->
+    <!-- Ink ground (ThemePalette.paperInk). The top is lifted to #4A4A56 so the
+         tile separates from a black desktop and the dark Dock (#1E1E1E). -->
     <linearGradient id="bgGrad" x1="512" y1="0" x2="512" y2="1024" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#747883"/>
-      <stop offset="0.55" stop-color="#3A404E"/>
-      <stop offset="1" stop-color="#232836"/>
+      <stop offset="0" stop-color="#4A4A56"/>
+      <stop offset="0.55" stop-color="#24242B"/>
+      <stop offset="1" stop-color="#1A1A1F"/>
     </linearGradient>
 
-    <!-- Soft moonlight from above -->
+    <!-- Paper light from above -->
     <radialGradient id="gloss" cx="512" cy="-100" r="780" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#E2D8C7" stop-opacity="0.40"/>
-      <stop offset="0.6" stop-color="#E2D8C7" stop-opacity="0.06"/>
-      <stop offset="1" stop-color="#E2D8C7" stop-opacity="0"/>
+      <stop offset="0" stop-color="#F3F2EE" stop-opacity="0.30"/>
+      <stop offset="0.6" stop-color="#F3F2EE" stop-opacity="0.04"/>
+      <stop offset="1" stop-color="#F3F2EE" stop-opacity="0"/>
     </radialGradient>
 
-    <!-- The hero card's haze, off the top-right corner -->
-    <radialGradient id="haze" cx="870" cy="-200" r="760" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#A19D98" stop-opacity="0.38"/>
-      <stop offset="1" stop-color="#A19D98" stop-opacity="0"/>
+    <!-- The one brand blue, off the top-right corner -->
+    <radialGradient id="haze" cx="900" cy="-120" r="700" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2440E6" stop-opacity="0.58"/>
+      <stop offset="1" stop-color="#2440E6" stop-opacity="0"/>
     </radialGradient>
 
-    <!-- Subtle bottom inner glow (gives the dome/spherical depth Apple icons have) -->
-    <radialGradient id="bottomGlow" cx="512" cy="1100" r="600" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#232836" stop-opacity="0.50"/>
-      <stop offset="1" stop-color="#232836" stop-opacity="0"/>
-    </radialGradient>
-
-    <!-- Bars and arrowhead: raised cream, lightened at the foot (#EEE8DE rather
-         than #E2D8C7) so the three bars hold apart from the tile at 16 px -->
-    <linearGradient id="whiteGrad" x1="512" y1="220" x2="512" y2="860" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#F9F6F0"/>
-      <stop offset="1" stop-color="#EEE8DE"/>
+    <!-- Streams and arrowhead: paper white -->
+    <linearGradient id="whiteGrad" x1="512" y1="216" x2="512" y2="862" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#ECEBE6"/>
     </linearGradient>
 
-    <!-- Soft drop shadow under the arrow -->
+    <!-- The leading (centre) stream starts blue: it's the one arriving now -->
+    <linearGradient id="leadGrad" x1="512" y1="216" x2="512" y2="606" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#8FA2FF"/>
+      <stop offset="0.8" stop-color="#F6F5F2"/>
+    </linearGradient>
+
+    <!-- Soft drop shadow under the arrow (left out of the small cut: it smears at 16 px) -->
     <filter id="softShadow" x="-10%" y="-10%" width="120%" height="125%">
       <feGaussianBlur in="SourceAlpha" stdDeviation="10"/>
       <feOffset dx="0" dy="8"/>
-      <feComponentTransfer><feFuncA type="linear" slope="0.25"/></feComponentTransfer>
+      <feComponentTransfer><feFuncA type="linear" slope="0.3"/></feComponentTransfer>
       <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
     </filter>
 
@@ -48,38 +47,23 @@
     </clipPath>
   </defs>
 
-  <!-- Everything inside the squircle -->
   <g clip-path="url(#squircleClip)">
-    <!-- Base color -->
     <rect width="1024" height="1024" fill="url(#bgGrad)"/>
-    <!-- Bottom inner glow -->
-    <rect width="1024" height="1024" fill="url(#bottomGlow)"/>
-    <!-- Top glass highlight -->
     <rect width="1024" height="1024" fill="url(#gloss)"/>
-    <!-- Haze from the top-right -->
     <rect width="1024" height="1024" fill="url(#haze)"/>
 
-    <!-- The icon: 3 parallel download "chunks" merging into a single arrowhead.
-         Heights are deliberately unequal — telling the multi-thread story:
-         each thread is fetching its own range, at its own pace. -->
+    <!-- Three download streams of unequal length (each part arrives at its own
+         pace) merging into one arrowhead (one file). -->
     <g filter="url(#softShadow)">
-      <!-- Left chunk (~70% complete) -->
-      <rect x="320" y="280" width="96" height="340" rx="48" ry="48" fill="url(#whiteGrad)"/>
-      <!-- Center chunk (leading, ~90%) -->
-      <rect x="464" y="230" width="96" height="390" rx="48" ry="48" fill="url(#whiteGrad)"/>
-      <!-- Right chunk (~60%) -->
-      <rect x="608" y="310" width="96" height="310" rx="48" ry="48" fill="url(#whiteGrad)"/>
-
-      <!-- Unified arrowhead (the chunks merge into one file) -->
-      <path d="M 220 570
-               L 804 570
-               L 540 848
-               Q 512 876 484 848 Z"
+      <rect x="320" y="266" width="96" height="340" rx="48" ry="48" fill="url(#whiteGrad)"/>
+      <rect x="464" y="216" width="96" height="390" rx="48" ry="48" fill="url(#leadGrad)"/>
+      <rect x="608" y="296" width="96" height="310" rx="48" ry="48" fill="url(#whiteGrad)"/>
+      <path d="M 250 556 L 774 556 Q 804 556 783.3 577.7 L 540 834 Q 512 862 484 834 L 240.7 577.7 Q 220 556 250 556 Z"
             fill="url(#whiteGrad)"/>
     </g>
   </g>
 
-  <!-- Haze rim, so the tile keeps an edge on a dark Dock as well as a light one -->
-  <rect x="0.5" y="0.5" width="1023" height="1023" rx="229.5" ry="229.5"
-        fill="none" stroke="#A19D98" stroke-opacity="0.45" stroke-width="1"/>
+  <!-- Light rim, so the tile keeps an edge on a dark desktop and the dark Dock -->
+  <rect x="3" y="3" width="1018" height="1018" rx="227" ry="227"
+        fill="none" stroke="#FFFFFF" stroke-opacity="0.28" stroke-width="6"/>
 </svg>

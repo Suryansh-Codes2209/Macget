@@ -31,4 +31,11 @@ final class ConnectionsModel {
             }
         }
     }
+
+    #if DEBUG
+    /// Sample links for `-MacgetDemoData YES`; the monitor is never started.
+    func loadDemo(_ links: [NetworkLink]) {
+        self.links = links
+    }
+    #endif
 }

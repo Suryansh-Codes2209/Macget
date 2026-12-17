@@ -19,6 +19,10 @@ struct SpeedSeries: Equatable {
     /// continuously instead of stepping four times a second.
     private(set) var lastAppendedAt: Date?
 
+    /// One minute at the inspector's 250 ms cadence, for the Details panel's
+    /// "Speed over the last minute".
+    static let minuteCapacity = 240
+
     init(capacity: Int = 120) {
         self.capacity = max(2, capacity)
         samples.reserveCapacity(self.capacity)

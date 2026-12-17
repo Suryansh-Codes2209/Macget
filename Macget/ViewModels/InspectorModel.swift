@@ -17,7 +17,7 @@ final class InspectorModel {
     private(set) var inspection: DownloadInspection?
 
     /// Throughput of the selected download.
-    private(set) var selectedSeries = SpeedSeries()
+    private(set) var selectedSeries = SpeedSeries(capacity: SpeedSeries.minuteCapacity)
 
     /// Combined throughput of everything active — what the panel shows when
     /// there's no selection.
@@ -74,6 +74,14 @@ final class InspectorModel {
     #if DEBUG
     /// Sample pieces for `-MacgetDemoData YES`.
     var demoInspection: ((UUID) -> DownloadInspection?)?
+    /// A minute of sample speed, so the demo's chart isn't empty. Kept across
+    /// the first `setTarget`.
+    func seedDemoHistory(_ values: [Double]) {
+        demoHistory = values
+        selectedSeries.reset()
+        values.forEach { selectedSeries.append($0) }
+    }
+    private var demoHistory: [Double] = []
     #endif
     private var targetID: UUID?
     private var pollTask: Task<Void, Never>?
@@ -89,6 +97,9 @@ final class InspectorModel {
         guard id != targetID else { return }
         targetID = id
         selectedSeries.reset()
+        #if DEBUG
+        demoHistory.forEach { selectedSeries.append($0) }
+        #endif
         workerSeries.reset()
         linkSeries = [:]
         inspection = nil

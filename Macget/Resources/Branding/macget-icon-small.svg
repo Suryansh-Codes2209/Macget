@@ -1,0 +1,61 @@
+<svg viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="MacGet app icon, small-size cut">
+  <!-- Small-size cut for 16 and 32 px: wider streams (108) with wider gaps, no
+       shadow, and a thicker rim, so all three streams survive downsampling. -->
+  <defs>
+    <!-- Ink ground (ThemePalette.paperInk). The top is lifted to #4A4A56 so the
+         tile separates from a black desktop and the dark Dock (#1E1E1E). -->
+    <linearGradient id="bgGrad" x1="512" y1="0" x2="512" y2="1024" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#4A4A56"/>
+      <stop offset="0.55" stop-color="#24242B"/>
+      <stop offset="1" stop-color="#1A1A1F"/>
+    </linearGradient>
+
+    <!-- Paper light from above -->
+    <radialGradient id="gloss" cx="512" cy="-100" r="780" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#F3F2EE" stop-opacity="0.30"/>
+      <stop offset="0.6" stop-color="#F3F2EE" stop-opacity="0.04"/>
+      <stop offset="1" stop-color="#F3F2EE" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- The one brand blue, off the top-right corner -->
+    <radialGradient id="haze" cx="900" cy="-120" r="700" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2440E6" stop-opacity="0.58"/>
+      <stop offset="1" stop-color="#2440E6" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Streams and arrowhead: paper white -->
+    <linearGradient id="whiteGrad" x1="512" y1="216" x2="512" y2="862" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#ECEBE6"/>
+    </linearGradient>
+
+    <!-- The leading (centre) stream starts blue: it's the one arriving now -->
+    <linearGradient id="leadGrad" x1="512" y1="216" x2="512" y2="606" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#8FA2FF"/>
+      <stop offset="0.8" stop-color="#F6F5F2"/>
+    </linearGradient>
+
+    <!-- Squircle clip (macOS-style rounded square) -->
+    <clipPath id="squircleClip">
+      <rect width="1024" height="1024" rx="230" ry="230"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#squircleClip)">
+    <rect width="1024" height="1024" fill="url(#bgGrad)"/>
+    <rect width="1024" height="1024" fill="url(#gloss)"/>
+    <rect width="1024" height="1024" fill="url(#haze)"/>
+
+    <!-- Three download streams of unequal length (each part arrives at its own
+         pace) merging into one arrowhead (one file). -->
+      <rect x="282" y="266" width="108" height="340" rx="54" ry="54" fill="url(#whiteGrad)"/>
+      <rect x="458" y="216" width="108" height="390" rx="54" ry="54" fill="url(#leadGrad)"/>
+      <rect x="634" y="296" width="108" height="310" rx="54" ry="54" fill="url(#whiteGrad)"/>
+      <path d="M 250 556 L 774 556 Q 804 556 783.3 577.7 L 540 834 Q 512 862 484 834 L 240.7 577.7 Q 220 556 250 556 Z"
+            fill="url(#whiteGrad)"/>
+  </g>
+
+  <!-- Light rim, so the tile keeps an edge on a dark desktop and the dark Dock -->
+  <rect x="20" y="20" width="984" height="984" rx="210" ry="210"
+        fill="none" stroke="#FFFFFF" stroke-opacity="0.3" stroke-width="40"/>
+</svg>

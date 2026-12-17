@@ -1,78 +1,70 @@
 import SwiftUI
 
-/// The kind of tile a file is drawn on. Tiles are cut from the five Moon haze
-/// stops and told apart by tone and label, never by hue.
-enum FileGlyphKind: String, CaseIterable, Hashable, Sendable {
-    case video, archive, app, book, torrent, audio
-}
-
-/// Moon haze, as data.
+/// Paper and ink, as data.
 ///
 /// This value is the single source of truth for the brand. The app icon and
 /// wordmark (`Resources/Branding/*.svg`), the site, and the browser extension's
 /// `theme.css` are all derived from it. Colours are stored as `0xRRGGBB` so the
 /// tests can pin the approved hex values and check contrast without going
 /// through AppKit.
+///
+/// The brand is an accent, not a costume: warm paper grounds, near-black ink,
+/// hairline borders and one blue (`blue`) for the primary action, progress and
+/// selection. Values come from `docs/design/2026-12-friendly-ui/build2.py`.
 struct ThemePalette: Equatable, Sendable {
     struct Scheme: Equatable, Sendable {
-        let bg1: UInt32, bg2: UInt32            // window ground gradient, top to bottom
-        let surface: UInt32, raised: UInt32     // card gradient runs raised (top) to surface (bottom)
-        let stroke: UInt32
-        let text: UInt32, muted: UInt32
-        let ink: UInt32, ink2: UInt32, haze: UInt32
-        let onInk: UInt32                       // text on an ink fill
-        let ok: UInt32, err: UInt32, pause: UInt32
-        let highlightAlpha: Double              // white inner top highlight
-        let shadow: UInt32, shadowAlpha: Double
+        /// Window grounds: `paper` behind everything, `paper2` behind the content.
+        let paper: UInt32, paper2: UInt32
+        /// Grouped surfaces: `sheet` for cards and rows, `sheet2` for bars and footers.
+        let sheet: UInt32, sheet2: UInt32
+        /// Text, strongest to quietest. All three clear AA on every ground.
+        let fg: UInt32, fg2: UInt32, fg3: UInt32
+        /// `hair` borders controls, `hair2` borders groups, `rule` divides rows.
+        let hair: UInt32, hair2: UInt32, rule: UInt32
+        /// `blueInk` for blue text, icons and progress; `blue` for filled buttons
+        /// and switches (white text sits on it).
+        let blueInk: UInt32, blue: UInt32
+        /// Status inks. Always paired with an icon, never colour alone.
+        let alarm: UInt32, warn: UInt32
+        /// A second, muted data colour (the secondary link) and the empty track.
+        let grey: UInt32, cell: UInt32
+        /// Blue-tinted grounds: `tint` for an open control, `sel` for the selected row.
+        let tint: UInt32, sel: UInt32
     }
-    struct Glyph: Equatable, Sendable { let from: UInt32, to: UInt32, label: UInt32 }
 
     let id: String
     let day: Scheme
     let night: Scheme
-    let glyphs: [FileGlyphKind: Glyph]          // same in Day and Night
-    let grainOpacity: Double
+
+    /// Text on a `blue` fill.
+    static let onBlue: UInt32 = 0xFFFFFF
 
     func resolved(for colorScheme: ColorScheme) -> ResolvedTheme {
-        ResolvedTheme(scheme: colorScheme == .dark ? night : day,
-                      glyphs: glyphs,
-                      grainOpacity: grainOpacity,
-                      isDark: colorScheme == .dark)
+        ResolvedTheme(scheme: colorScheme == .dark ? night : day, isDark: colorScheme == .dark)
     }
 
-    static let moonHaze = ThemePalette(
-        id: "moonHaze",
+    static let paperInk = ThemePalette(
+        id: "paperInk",
         day: Scheme(
-            bg1: 0xE2D8C7, bg2: 0xD6CEC1,
-            surface: 0xF3EEE5, raised: 0xF9F6F0,
-            stroke: 0xD3CABB,
-            text: 0x232836, muted: 0x4A4E5A,
-            ink: 0x3A404E, ink2: 0x747883, haze: 0xA19D98,
-            onInk: 0xF3EEE5,
-            ok: 0x17602F, err: 0x9E2A20, pause: 0x6A4400,
-            highlightAlpha: 0.70,
-            shadow: 0x232836, shadowAlpha: 0.16
+            paper: 0xF3F2EE, paper2: 0xFAF9F6,
+            sheet: 0xFFFFFF, sheet2: 0xF6F5F1,
+            fg: 0x0F0F10, fg2: 0x3E3E44, fg3: 0x55555A,
+            hair: 0xCFCDC5, hair2: 0xD9D7D0, rule: 0xE9E7E0,
+            blueInk: 0x2440E6, blue: 0x2440E6,
+            alarm: 0xB8321A, warn: 0x7A4A00,
+            grey: 0x8D8C86, cell: 0xE4E2DB,
+            tint: 0xEEF1FE, sel: 0xE6EAFD
         ),
         night: Scheme(
-            bg1: 0x323846, bg2: 0x232836,
-            surface: 0x2C3240, raised: 0x353B49,
-            stroke: 0x454B59,
-            text: 0xE2D8C7, muted: 0xB2ADA6,
-            ink: 0xE2D8C7, ink2: 0xA19D98, haze: 0x747883,
-            onInk: 0x232836,
-            ok: 0x6CC07B, err: 0xF48C79, pause: 0xDDA04A,
-            highlightAlpha: 0.07,
-            shadow: 0x000000, shadowAlpha: 0.45
-        ),
-        glyphs: [
-            .video:   Glyph(from: 0x3A404E, to: 0x747883, label: 0xE2D8C7),
-            .archive: Glyph(from: 0x747883, to: 0xA19D98, label: 0x232836),
-            .app:     Glyph(from: 0x232836, to: 0x3A404E, label: 0xE2D8C7),
-            .book:    Glyph(from: 0xA19D98, to: 0xE2D8C7, label: 0x232836),
-            .torrent: Glyph(from: 0x3A404E, to: 0xA19D98, label: 0xF3EEE5),
-            .audio:   Glyph(from: 0x747883, to: 0x3A404E, label: 0xE2D8C7),
-        ],
-        grainOpacity: 0.065
+            paper: 0x0F0F10, paper2: 0x18181B,
+            sheet: 0x1E1E22, sheet2: 0x141416,
+            fg: 0xF3F2EE, fg2: 0xCFCEC8, fg3: 0xA9A8A2,
+            hair: 0x3D3D44, hair2: 0x2C2C31, rule: 0x2A2A2F,
+            blueInk: 0x8FA2FF, blue: 0x2440E6,
+            alarm: 0xFF8F76, warn: 0xE6B35C,
+            grey: 0x77766F, cell: 0x34343A,
+            tint: 0x1A1F3D, sel: 0x232A52
+        )
     )
 
     // MARK: - Contrast
@@ -108,45 +100,28 @@ extension Color {
 /// from `@Environment(\.theme)` and never branch on the colour scheme.
 struct ResolvedTheme: Equatable {
     let scheme: ThemePalette.Scheme
-    let glyphs: [FileGlyphKind: ThemePalette.Glyph]
-    let grainOpacity: Double
     let isDark: Bool
 
-    var bg1: Color { Color(hex: scheme.bg1) }
-    var bg2: Color { Color(hex: scheme.bg2) }
-    var surface: Color { Color(hex: scheme.surface) }
-    var raised: Color { Color(hex: scheme.raised) }
-    var stroke: Color { Color(hex: scheme.stroke) }
-    var text: Color { Color(hex: scheme.text) }
-    var muted: Color { Color(hex: scheme.muted) }
-    var ink: Color { Color(hex: scheme.ink) }
-    var ink2: Color { Color(hex: scheme.ink2) }
-    var haze: Color { Color(hex: scheme.haze) }
-    var onInk: Color { Color(hex: scheme.onInk) }
-    var ok: Color { Color(hex: scheme.ok) }
-    var err: Color { Color(hex: scheme.err) }
-    var pause: Color { Color(hex: scheme.pause) }
-    /// The white inner top highlight that lights a card from above.
-    var highlight: Color { Color.white.opacity(scheme.highlightAlpha) }
-    var shadow: Color { Color(hex: scheme.shadow, opacity: scheme.shadowAlpha) }
+    var paper: Color { Color(hex: scheme.paper) }
+    var paper2: Color { Color(hex: scheme.paper2) }
+    var sheet: Color { Color(hex: scheme.sheet) }
+    var sheet2: Color { Color(hex: scheme.sheet2) }
+    var fg: Color { Color(hex: scheme.fg) }
+    var fg2: Color { Color(hex: scheme.fg2) }
+    var fg3: Color { Color(hex: scheme.fg3) }
+    var hair: Color { Color(hex: scheme.hair) }
+    var hair2: Color { Color(hex: scheme.hair2) }
+    var rule: Color { Color(hex: scheme.rule) }
+    var blueInk: Color { Color(hex: scheme.blueInk) }
+    var blue: Color { Color(hex: scheme.blue) }
+    var onBlue: Color { Color(hex: ThemePalette.onBlue) }
+    var alarm: Color { Color(hex: scheme.alarm) }
+    var warn: Color { Color(hex: scheme.warn) }
+    var grey: Color { Color(hex: scheme.grey) }
+    var cell: Color { Color(hex: scheme.cell) }
+    var tint: Color { Color(hex: scheme.tint) }
+    var sel: Color { Color(hex: scheme.sel) }
 
-    var groundGradient: LinearGradient {
-        LinearGradient(colors: [bg1, bg2], startPoint: .top, endPoint: .bottom)
-    }
-    var cardGradient: LinearGradient {
-        LinearGradient(colors: [raised, surface], startPoint: .top, endPoint: .bottom)
-    }
-    var railGradient: LinearGradient {
-        LinearGradient(colors: [ink2, ink], startPoint: .leading, endPoint: .trailing)
-    }
-
-    /// The tile gradient (150°, top-left to bottom-right) and label colour.
-    func glyph(_ kind: FileGlyphKind) -> (gradient: LinearGradient, label: Color) {
-        let g = glyphs[kind] ?? glyphs[.archive]!
-        // 150° in CSS runs from the top-left-ish corner to the bottom-right-ish.
-        let gradient = LinearGradient(colors: [Color(hex: g.from), Color(hex: g.to)],
-                                      startPoint: UnitPoint(x: 0.21, y: 0.0),
-                                      endPoint: UnitPoint(x: 0.79, y: 1.0))
-        return (gradient, Color(hex: g.label))
-    }
+    /// The soft drop shadow under popovers and floating cards.
+    var shadow: Color { Color(hex: 0x0F0F10, opacity: isDark ? 0.5 : 0.12) }
 }

@@ -1,8 +1,8 @@
 import SwiftUI
 
 extension EnvironmentValues {
-    /// The resolved Moon haze tokens for the current appearance.
-    @Entry var theme: ResolvedTheme = ThemePalette.moonHaze.resolved(for: .light)
+    /// The resolved paper-and-ink tokens for the current appearance.
+    @Entry var theme: ResolvedTheme = ThemePalette.paperInk.resolved(for: .light)
 }
 
 /// Settings ▸ General ▸ Appearance. Day and Night follow the system unless the
@@ -49,12 +49,12 @@ struct ThemedRoot: ViewModifier {
             .preferredColorScheme(override.colorScheme)
             .environment(\.theme, theme)
             .environment(\.motion, Motion(reduceMotion: reduceMotion))
-            .tint(theme.ink)
+            .tint(theme.blue)
     }
 }
 
 extension View {
-    func themedRoot(_ palette: ThemePalette = .moonHaze) -> some View {
+    func themedRoot(_ palette: ThemePalette = .paperInk) -> some View {
         modifier(ThemedRoot(palette: palette))
     }
 }

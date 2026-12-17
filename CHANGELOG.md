@@ -4,6 +4,22 @@ All notable changes to Macget. Format follows [Keep a Changelog](https://keepach
 
 ## [Unreleased]
 
+## [1.6.0] — 2026-12-18
+
+A friendlier window. MacGet keeps every download feature but explains itself in plain words: a sidebar, big readable numbers, and problems that tell you what happened and what to do next.
+
+### Added
+- **Sidebar window.** Downloads, Finished, Needs a look and Free books, each with a count. The toolbar holds the add-a-link field (⌘L), a Wi-Fi + iPhone connections button and Pause all.
+- **Needs a look.** Downloads that are waiting, refused by the server, limited by the website or slow to find torrent peers gather in one place. Each says what happened, what MacGet is already doing and what you can do, with one clear button.
+- **Big, plain figures** for the download in front: "62% downloaded · 41.6 MB/s · About 1 min left". Piece-by-piece detail and the 16 connections now sit behind a Details disclosure.
+- **A calmer first screen.** "Paste or drop a link to start", a one-click download for a link you just copied, and Browse free books.
+
+### Changed
+- **New paper and ink look** with one blue accent, in Day and Night, using the system font.
+- **Refined app icon.** The same arrow and three streams, on an ink ground that stays visible on dark desktops and in the Dock, plus a sharper version for small sizes.
+- **Settings is bigger** (720×660 and resizable); the Network and Torrents tabs are no longer cut off.
+- **The add-a-link shortcut is now ⌘L** (was ⌘K).
+
 ## [1.5.0] — 2026-12-05
 
 A new look, and downloads that finish. MacGet moves to the Moon haze palette and a single-window Stage & Shelf layout, large downloads no longer end up Failed after a network blip, and the browser extension captures only real file downloads.

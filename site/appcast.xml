@@ -3,6 +3,29 @@
     <channel>
         <title>Macget</title>
         <item>
+            <title>1.6.0</title>
+            <pubDate>Fri, 18 Dec 2026 02:10:00 +0530</pubDate>
+            <link>https://macget.suryansh.work/</link>
+            <sparkle:version>7</sparkle:version>
+            <sparkle:shortVersionString>1.6.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.4</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[A friendlier window. MacGet keeps every download feature but explains itself in plain words: a sidebar, big readable numbers, and problems that tell you what happened and what to do next.
+
+### Added
+- **Sidebar window.** Downloads, Finished, Needs a look and Free books, each with a count. The toolbar holds the add-a-link field (⌘L), a Wi-Fi + iPhone connections button and Pause all.
+- **Needs a look.** Downloads that are waiting, refused by the server, limited by the website or slow to find torrent peers gather in one place. Each says what happened, what MacGet is already doing and what you can do, with one clear button.
+- **Big, plain figures** for the download in front: "62% downloaded · 41.6 MB/s · About 1 min left". Piece-by-piece detail and the 16 connections now sit behind a Details disclosure.
+- **A calmer first screen.** "Paste or drop a link to start", a one-click download for a link you just copied, and Browse free books.
+
+### Changed
+- **New paper and ink look** with one blue accent, in Day and Night, using the system font.
+- **Refined app icon.** The same arrow and three streams, on an ink ground that stays visible on dark desktops and in the Dock, plus a sharper version for small sizes.
+- **Settings is bigger** (720×660 and resizable); the Network and Torrents tabs are no longer cut off.
+- **The add-a-link shortcut is now ⌘L** (was ⌘K).]]></description>
+            <enclosure url="https://github.com/Suryansh-Codes2209/Macget/releases/download/v1.6.0/macget.dmg" length="140897167" type="application/octet-stream" sparkle:edSignature="JEvpJQLth4eJjE/zORZiX0ndLomHmpTumy7AKxeg92hzpP8Oc+xp8TGfYI4i7ftDHYOtDatqZugX580bfWKGCQ=="/>
+        </item>
+        <item>
             <title>1.5.0</title>
             <pubDate>Sat, 05 Dec 2026 21:45:00 +0530</pubDate>
             <link>https://macget.suryansh.work/</link>

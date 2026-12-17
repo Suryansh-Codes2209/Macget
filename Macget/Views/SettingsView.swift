@@ -25,7 +25,11 @@ struct SettingsView: View {
             aboutTab
                 .tabItem { Label("About", systemImage: "info.circle") }
         }
-        .frame(width: 480, height: 400)
+        // Grouped forms scroll, so a tab taller than the window (Network with
+        // several links, Torrents) is never clipped. The old fixed 480×400 cut
+        // the Network and Torrents tabs off at the bottom.
+        .formStyle(.grouped)
+        .frame(minWidth: 640, idealWidth: 720, minHeight: 560, idealHeight: 660)
         .onChange(of: vm.settings) { _, _ in vm.persistAndPropagate() }
         // The Settings window is separate from the main one, so it needs its own
         // presentation of the shared setup sheet.

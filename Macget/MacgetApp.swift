@@ -95,6 +95,8 @@ struct MacgetApp: App {
             SettingsView(vm: settingsVM, connections: connections)
                 .themedRoot()
         }
+        .defaultSize(width: 720, height: 660)
+        .windowResizability(.contentMinSize)
     }
 }
 

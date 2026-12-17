@@ -20,6 +20,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 ICON="Macget/Resources/Branding/macget-icon.svg"
+# Small-size cut for 16 and 32 px: wider streams, no shadow, thicker rim.
+ICON_SMALL="Macget/Resources/Branding/macget-icon-small.svg"
 WORDMARK="Macget/Resources/Branding/macget-wordmark.svg"
 
 if ! command -v rsvg-convert >/dev/null 2>&1; then
@@ -27,7 +29,7 @@ if ! command -v rsvg-convert >/dev/null 2>&1; then
     exit 1
 fi
 
-for f in "$ICON" "$WORDMARK"; do
+for f in "$ICON" "$ICON_SMALL" "$WORDMARK"; do
     [ -f "$f" ] || { echo "error: missing $f" >&2; exit 1; }
 done
 
@@ -43,9 +45,9 @@ echo "AppIcon.appiconset"
 APPICON="Macget/Assets.xcassets/AppIcon.appiconset"
 # @1x and @2x for each of the five macOS icon slots. The @2x file for slot N is
 # the same pixel size as the @1x for slot N+1, but Xcode requires both files.
-render "$ICON"   16 "$APPICON/icon_16x16.png"
-render "$ICON"   32 "$APPICON/icon_16x16@2x.png"
-render "$ICON"   32 "$APPICON/icon_32x32.png"
+render "$ICON_SMALL" 16 "$APPICON/icon_16x16.png"
+render "$ICON_SMALL" 32 "$APPICON/icon_16x16@2x.png"
+render "$ICON_SMALL" 32 "$APPICON/icon_32x32.png"
 render "$ICON"   64 "$APPICON/icon_32x32@2x.png"
 render "$ICON"  128 "$APPICON/icon_128x128.png"
 render "$ICON"  256 "$APPICON/icon_128x128@2x.png"
@@ -58,7 +60,10 @@ render "$ICON" 1024 "$APPICON/icon_512x512@2x.png"
 # each browser's build. (This used to write chromium/ and firefox/ folders that
 # no longer exist.)
 echo "BrowserExtension/shared/icons"
-for size in 16 32 48 128; do
+for size in 16 32; do
+    render "$ICON_SMALL" "$size" "BrowserExtension/shared/icons/icon-$size.png"
+done
+for size in 48 128; do
     render "$ICON" "$size" "BrowserExtension/shared/icons/icon-$size.png"
 done
 
@@ -80,4 +85,4 @@ if [ -d "launch/linkedin" ]; then
 fi
 
 echo
-echo "Done. Check the 16px render — the arrowhead's drop shadow can smear at that size."
+echo "Done. Check the 16 and 32 px renders on a dark background: all three streams should read."

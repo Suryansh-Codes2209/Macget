@@ -60,7 +60,7 @@ enum CoordinatorError: Error, LocalizedError {
 
 /// Owns the lifecycle of a single download: probe, plan, allocate, run workers,
 /// finalize. Pause/resume/cancel are exposed as async methods.
-actor DownloadCoordinator {
+actor DownloadCoordinator: HTTPDownloadJob {
     private(set) var download: Download
     private let session: URLSession
     private let hostCapStore: HostCapStore
@@ -110,7 +110,7 @@ actor DownloadCoordinator {
     /// backoff timer — a silent link is a network problem, not a failure.
     private static let maxStallRestarts = 3
     /// Shown on a row parked by the stall watchdog until the engine retries it.
-    static let waitingToRetryMessage = "Waiting to retry — no data received."
+    static let waitingToRetryMessage = HTTPDownloadJobMessages.waitingToRetry
 
     /// Endgame splits performed so far. Surfaced on `DownloadInspection` — it's
     /// the only way to tell that `fillIdleSlots` ever took the split branch, and

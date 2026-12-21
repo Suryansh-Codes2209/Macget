@@ -15,7 +15,7 @@ enum EngineEvent: Sendable {
 /// `AppSettings.maxConcurrentDownloads`. Persists state changes to a `DownloadStore`.
 actor DownloadEngine {
     private var downloads: [UUID: Download] = [:]
-    private var coordinators: [UUID: DownloadCoordinator] = [:]
+    private var coordinators: [UUID: any HTTPDownloadJob] = [:]
     /// Media (`kind == .media`) downloads run via yt-dlp instead of the chunked
     /// coordinator. Tracked separately but surfaced through the same events.
     private var extractors: [UUID: MediaExtractionJob] = [:]
@@ -924,7 +924,7 @@ actor DownloadEngine {
             Log.engine.error("Refusing to start a second job for \(download.filename, privacy: .public) — one is already running.")
             return
         }
-        let coord = DownloadCoordinator(
+        let coord: any HTTPDownloadJob = DownloadCoordinator(
             download: download,
             session: session,
             rateLimiter: rateLimiter,
@@ -977,7 +977,7 @@ actor DownloadEngine {
     private func retryAfterStall(_ id: UUID) async {
         stallRetryTasks[id] = nil
         guard !isShuttingDown, let d = downloads[id], d.status == .paused,
-              d.error == DownloadCoordinator.waitingToRetryMessage else { return }
+              d.error == HTTPDownloadJobMessages.waitingToRetry else { return }
         // Another hold (network down, quiet hours) owns the resume instead.
         guard !networkPausedIDs.contains(id), !scheduledPausedIDs.contains(id), scheduleWindowOpen else { return }
         await requeue(id)

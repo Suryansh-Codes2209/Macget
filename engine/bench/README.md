@@ -2,15 +2,15 @@
 
 A proof of concept for answering one question with numbers: would a Rust
 download engine beat MacGet's Swift engine? **Nothing here is wired into the
-app.** The Rust engine lives in [`poc/rust-engine`](../rust-engine), and the Swift side is
+app.** The Rust engine lives in [`engine/`](..), and the Swift side is
 the env-gated test `MacgetTests/EngineBenchmarkTests.swift`, which drives the
 real `DownloadCoordinator` headlessly.
 
 ## Running it
 
 ```bash
-poc/bench/run.sh                       # a–c x3 runs, d/e x1 (~45–60 min)
-poc/bench/run.sh --runs 1 --scenarios a --scale 0.05   # smoke test
+engine/bench/run.sh                       # a–c x3 runs, d/e x1 (~45–60 min)
+engine/bench/run.sh --runs 1 --scenarios a --scale 0.05   # smoke test
 ```
 
 `run.sh` builds the Rust workspace in release mode and the Xcode test bundle

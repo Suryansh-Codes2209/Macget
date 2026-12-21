@@ -78,5 +78,5 @@ Vendor/bin/
 # Superpowers SDD scratch (ledger, briefs, review packages)
 .superpowers/
 
-# Rust POC build output
-poc/rust-engine/target/
+# Rust engine build output
+engine/target/

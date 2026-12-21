@@ -3,7 +3,7 @@ import CryptoKit
 import Darwin
 @testable import Macget
 
-/// Headless benchmark of the real `DownloadCoordinator` for `poc/bench/run.sh`.
+/// Headless benchmark of the real `DownloadCoordinator` for `engine/bench/run.sh`.
 ///
 /// Skipped unless `MACGET_BENCH_URL` reaches the test runner, so normal test
 /// runs and CI are unaffected. xcodebuild forwards `TEST_RUNNER_<NAME>` as

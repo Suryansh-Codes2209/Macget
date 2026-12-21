@@ -21,7 +21,7 @@ if [ -z "${DEVELOPER_DIR:-}" ] && [ -d /Applications/Xcode.app ]; then
 fi
 
 echo "==> Building Rust engine and bench server (release)" >&2
-(cd "$REPO/poc/rust-engine" && cargo build --release --quiet)
+(cd "$REPO/engine" && cargo build --release --quiet)
 
 echo "==> Building Macget + MacgetTests for testing" >&2
 xcodebuild build-for-testing -project "$REPO/Macget.xcodeproj" -scheme Macget \

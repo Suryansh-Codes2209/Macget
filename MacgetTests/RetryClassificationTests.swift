@@ -89,4 +89,18 @@ final class RetryClassificationTests: XCTestCase {
         XCTAssertTrue(DownloadCoordinator.isPermanentChunkError(nsURLError(NSURLErrorBadURL)))
         XCTAssertTrue(DownloadCoordinator.isPermanentChunkError(nsURLError(NSURLErrorUnsupportedURL)))
     }
+
+    // Regression: a host that limits connections answers the extras with 429.
+    // Counting those toward the piece cap failed the download after ~25 busy
+    // replies ("Unexpected HTTP status 0"), caught by EngineParityTests.
+    func test_serverBusyDoesNotCountTowardAttemptCap() {
+        XCTAssertFalse(DownloadCoordinator.countsTowardAttemptCap(ChunkError.serverBusy(code: 429, retryAfter: 1)))
+        XCTAssertFalse(DownloadCoordinator.countsTowardAttemptCap(ChunkError.serverBusy(code: 503, retryAfter: nil)))
+    }
+
+    func test_otherFailuresStillCountTowardAttemptCap() {
+        XCTAssertTrue(DownloadCoordinator.countsTowardAttemptCap(ChunkError.noHttpResponse))
+        XCTAssertTrue(DownloadCoordinator.countsTowardAttemptCap(ChunkError.unexpectedStatus(500)))
+        XCTAssertTrue(DownloadCoordinator.countsTowardAttemptCap(nsURLError(NSURLErrorTimedOut)))
+    }
 }

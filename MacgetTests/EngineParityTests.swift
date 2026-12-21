@@ -1,0 +1,261 @@
+import XCTest
+import CryptoKit
+@testable import Macget
+
+/// Correctness parity for HTTP download engines, run against `bench-server`
+/// (`engine/bench-server`). Every scenario runs once per `ParityEngine` through
+/// the `HTTPDownloadJob` protocol and asserts the same facts for each: the run
+/// completes, the file has the expected SHA-256 and name, the partial file is
+/// gone, and the pieces collapsed to one.
+///
+/// Today only the Swift engine exists; the Rust engine joins `ParityEngine`
+/// once it can run inside the app (Phase 3 of
+/// `docs/plans/2026-12-22-rust-engine-migration.md`).
+///
+/// Skipped unless `MACGET_PARITY_SERVER` (the path to a built `bench-server`)
+/// reaches the test runner:
+///
+///     (cd engine && cargo build --release -p bench-server)
+///     TEST_RUNNER_MACGET_PARITY_SERVER=$PWD/engine/target/release/bench-server \
+///     xcodebuild test … -only-testing:MacgetTests/EngineParityTests
+final class EngineParityTests: XCTestCase {
+
+    /// The engines under test.
+    enum ParityEngine: String, CaseIterable {
+        case swift
+    }
+
+    private static let size: Int64 = 32 << 20
+
+    // MARK: - Scenarios
+
+    func test_plain() async throws {
+        try await runEveryEngine(serverArgs: [])
+    }
+
+    /// Server answers HEAD with 405, so the probe falls back to a ranged GET.
+    func test_noHead() async throws {
+        try await runEveryEngine(serverArgs: ["--no-head"])
+    }
+
+    /// The second connection crawls at 256 KiB/s; the rest must finish its work.
+    func test_slowConnection() async throws {
+        try await runEveryEngine(serverArgs: ["--slow-conn", "2", "--slow-rate", "256K"])
+    }
+
+    /// At most 4 connections; extra ones get 429 + Retry-After.
+    /// The Swift engine takes about 55 s here (backoff on each 429).
+    func test_connectionLimitRejects() async throws {
+        try await runEveryEngine(serverArgs: ["--max-conns", "4", "--over-limit", "reject"], deadline: .seconds(150))
+    }
+
+    /// At most 4 connections; extra ones are accepted and never answered.
+    func test_connectionLimitSilent() async throws {
+        try await runEveryEngine(serverArgs: ["--max-conns", "4", "--over-limit", "silent"], deadline: .seconds(150))
+    }
+
+    /// Pause partway through, then finish with a fresh job from the persisted
+    /// pieces, the way a relaunch resumes.
+    func test_pauseAndResume() async throws {
+        let server = try requireServer()
+        for engine in ParityEngine.allCases {
+            // 8 connections x 1 MiB/s: about 4 s for 32 MiB, time enough to pause.
+            let bench = try BenchServer(binary: server, args: ["--rate-per-conn", "1M"])
+            defer { bench.stop() }
+            let dir = try scratchDirectory()
+            defer { try? FileManager.default.removeItem(at: dir) }
+
+            let first = Recorder()
+            let job = makeJob(engine, download: newDownload(bench, dir: dir), dir: dir, recorder: first)
+            await job.start()
+            try await first.waitForBytes(atLeast: Self.size / 4, deadline: .seconds(30))
+            await job.pause()
+            let paused = try await first.waitForStatus(.paused, deadline: .seconds(10))
+            let kept = paused.chunks.reduce(Int64(0)) { $0 + $1.bytesWritten }
+            XCTAssertGreaterThan(kept, 0, "\(engine): pause kept no progress")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: paused.partialFileURL.path),
+                          "\(engine): pause removed the partial file")
+
+            let second = Recorder()
+            let resumed = makeJob(engine, download: paused, dir: dir, recorder: second)
+            await resumed.start()
+            let final = try await second.waitForTerminal(deadline: .seconds(60))
+            try assertCompleted(final, engine: engine, expectedSHA: bench.expectedSHA(Self.size))
+            let firstResumedBytes = await second.firstBytes
+            XCTAssertGreaterThanOrEqual(firstResumedBytes ?? 0, kept,
+                                        "\(engine): resume started below the bytes kept at pause")
+        }
+    }
+
+    // MARK: - Running
+
+    private func runEveryEngine(serverArgs: [String], deadline: Duration = .seconds(60)) async throws {
+        let server = try requireServer()
+        for engine in ParityEngine.allCases {
+            let bench = try BenchServer(binary: server, args: serverArgs)
+            defer { bench.stop() }
+            let dir = try scratchDirectory()
+            defer { try? FileManager.default.removeItem(at: dir) }
+
+            let recorder = Recorder()
+            let job = makeJob(engine, download: newDownload(bench, dir: dir), dir: dir, recorder: recorder)
+            await job.start()
+            let final: Download
+            do {
+                final = try await recorder.waitForTerminal(deadline: deadline)
+            } catch {
+                await job.cancelAndDiscard()
+                throw error
+            }
+            try assertCompleted(final, engine: engine, expectedSHA: bench.expectedSHA(Self.size))
+        }
+    }
+
+    private func makeJob(_ engine: ParityEngine, download: Download, dir: URL, recorder: Recorder) -> any HTTPDownloadJob {
+        switch engine {
+        case .swift:
+            return DownloadCoordinator(
+                download: download,
+                session: URLSessionFactory.makeSession(),
+                // A private store, so learned caps never leak between scenarios or into the app.
+                hostCapStore: HostCapStore(fileURL: dir.appendingPathComponent(".hostcaps.json")),
+                systemProxyCheck: { _ in false },
+                onStateChange: { await recorder.state($0) },
+                onSnapshot: { await recorder.snapshot($0) }
+            )
+        }
+    }
+
+    private func newDownload(_ bench: BenchServer, dir: URL) -> Download {
+        var d = Download(url: bench.url(forSize: Self.size), destinationFolder: dir, filename: "parity.bin")
+        d.threadCount = 8
+        return d
+    }
+
+    private func assertCompleted(_ d: Download, engine: ParityEngine, expectedSHA: String) throws {
+        XCTAssertEqual(d.status, .completed, "\(engine): \(d.error ?? "no error")")
+        guard d.status == .completed else { return }
+        XCTAssertEqual(d.destinationURL.lastPathComponent, "parity.bin", "\(engine): final filename")
+        XCTAssertEqual(try Self.sha256(of: d.destinationURL), expectedSHA, "\(engine): file contents")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: d.partialFileURL.path), "\(engine): partial left behind")
+        XCTAssertLessThanOrEqual(d.chunks.count, 1, "\(engine): pieces not collapsed")
+    }
+
+    // MARK: - Helpers
+
+    private func requireServer() throws -> URL {
+        guard let path = ProcessInfo.processInfo.environment["MACGET_PARITY_SERVER"], !path.isEmpty else {
+            throw XCTSkip("Parity: set TEST_RUNNER_MACGET_PARITY_SERVER to a built bench-server")
+        }
+        return URL(fileURLWithPath: path)
+    }
+
+    private func scratchDirectory() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("macget-parity-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private static func sha256(of url: URL) throws -> String {
+        let fh = try FileHandle(forReadingFrom: url)
+        defer { try? fh.close() }
+        var hasher = SHA256()
+        while let data = try fh.read(upToCount: 4 << 20), !data.isEmpty { hasher.update(data: data) }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    struct Timeout: Error, CustomStringConvertible {
+        let what: String
+        var description: String { "Timed out waiting for \(what)" }
+    }
+
+    /// Collects a job's callbacks and lets the test wait on them.
+    private actor Recorder {
+        private(set) var latest: Download?
+        private(set) var bytes: Int64 = 0
+        private(set) var firstBytes: Int64?
+
+        func state(_ d: Download) { latest = d }
+
+        func snapshot(_ s: DownloadSnapshot) {
+            bytes = s.bytesDownloaded
+            if firstBytes == nil, s.bytesDownloaded > 0 { firstBytes = s.bytesDownloaded }
+        }
+
+        func waitForTerminal(deadline: Duration) async throws -> Download {
+            try await poll("a finished download", deadline: deadline) { self.latest.flatMap { $0.status.isTerminal ? $0 : nil } }
+        }
+
+        func waitForStatus(_ status: DownloadStatus, deadline: Duration) async throws -> Download {
+            try await poll("status \(status)", deadline: deadline) { self.latest.flatMap { $0.status == status ? $0 : nil } }
+        }
+
+        func waitForBytes(atLeast n: Int64, deadline: Duration) async throws {
+            _ = try await poll("\(n) bytes", deadline: deadline) { self.bytes >= n ? true : nil }
+        }
+
+        private func poll<T>(_ what: String, deadline: Duration, _ check: () -> T?) async throws -> T {
+            let clock = ContinuousClock()
+            let end = clock.now + deadline
+            while clock.now < end {
+                if let value = check() { return value }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            if let value = check() { return value }
+            throw Timeout(what: what)
+        }
+    }
+
+    /// One `bench-server serve` process on a free loopback port.
+    private final class BenchServer {
+        private let process = Process()
+        private let binary: URL
+        let port: Int
+
+        init(binary: URL, args: [String]) throws {
+            self.binary = binary
+            let out = Pipe()
+            process.executableURL = binary
+            process.arguments = ["serve", "--port", "0"] + args
+            process.standardOutput = out
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            // First line: "listening 127.0.0.1:<port>".
+            var line = Data()
+            let handle = out.fileHandleForReading
+            while !line.contains(UInt8(ascii: "\n")) {
+                let chunk = handle.availableData
+                if chunk.isEmpty { break }
+                line.append(chunk)
+            }
+            let text = String(decoding: line, as: UTF8.self)
+            guard let portText = text.split(separator: ":").last?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let port = Int(portText) else {
+                process.terminate()
+                throw Timeout(what: "bench-server to print its port (got \"\(text)\")")
+            }
+            self.port = port
+        }
+
+        func url(forSize size: Int64) -> URL {
+            URL(string: "http://127.0.0.1:\(port)/gen/\(size).bin")!
+        }
+
+        func expectedSHA(_ size: Int64) throws -> String {
+            let p = Process()
+            let out = Pipe()
+            p.executableURL = binary
+            p.arguments = ["sha256", String(size)]
+            p.standardOutput = out
+            try p.run()
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        func stop() {
+            if process.isRunning { process.terminate() }
+            process.waitUntilExit()
+        }
+    }
+}

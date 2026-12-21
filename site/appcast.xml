@@ -3,6 +3,20 @@
     <channel>
         <title>Macget</title>
         <item>
+            <title>1.7.0</title>
+            <pubDate>Tue, 22 Dec 2026 01:30:00 +0530</pubDate>
+            <link>https://macget.suryansh.work/</link>
+            <sparkle:version>8</sparkle:version>
+            <sparkle:shortVersionString>1.7.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.4</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[Updates now come from MacGet's own website.
+
+### Changed
+- **Update checks moved to macget.suryansh.work.** MacGet now looks for new versions at `https://macget.suryansh.work/appcast.xml` instead of a GitHub Pages address. Nothing changes for you: updates are signed the same way and arrive as before. This keeps updates working if the project's GitHub home moves later.]]></description>
+            <enclosure url="https://github.com/Suryansh-Codes2209/Macget/releases/download/v1.7.0/macget.dmg" length="140009312" type="application/octet-stream" sparkle:edSignature="cnhsEgj4Z9HAdVnDxdnFA504zRy7TGgFYAFC8Yqtzm+vnx+fxWVjeiRiDdyxT+dDIjEXasFhQRiVFftCLEK3BQ=="/>
+        </item>
+        <item>
             <title>1.6.0</title>
             <pubDate>Fri, 18 Dec 2026 02:10:00 +0530</pubDate>
             <link>https://macget.suryansh.work/</link>

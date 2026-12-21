@@ -492,6 +492,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "macget-ffi"
+version = "0.1.0"
+dependencies = [
+ "bench-server",
+ "macget-core",
+ "serde_json",
+ "sha2",
+ "tokio",
+]
+
+[[package]]
 name = "macget-rs"
 version = "0.1.0"
 dependencies = [
@@ -499,6 +510,7 @@ dependencies = [
  "clap",
  "libc",
  "macget-core",
+ "macget-ffi",
  "serde_json",
  "sha2",
  "tokio",

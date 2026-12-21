@@ -25,6 +25,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Run one session over the wire protocol: the first stdin line is the
+    /// spec, later lines are commands, stdout gets one event per line.
+    /// Closing stdin cancels. (`--jsonl` is the only format.)
+    Run {
+        #[arg(long)]
+        jsonl: bool,
+    },
     /// Download a URL
     Get {
         url: String,
@@ -83,8 +90,60 @@ fn sha256_file(p: &std::path::Path) -> anyhow::Result<String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// `run --jsonl`: the same messages as the C ABI, over stdin/stdout.
+fn run_jsonl() -> anyhow::Result<()> {
+    use std::io::{BufRead, Write};
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let (tx, mut lines) = tokio::sync::mpsc::unbounded_channel::<String>();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if !line.trim().is_empty() && tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    rt.block_on(async {
+        let first = lines.recv().await.ok_or_else(|| anyhow::anyhow!("stdin closed before the spec"))?;
+        let spec = macget_ffi::wire::spec_from_json(&serde_json::from_str(&first)?).map_err(|e| anyhow::anyhow!("spec: {e}"))?;
+        let mut session = macget_core::session::Session::start(spec);
+        let mut open = true;
+        let mut out = std::io::stdout().lock();
+        loop {
+            tokio::select! {
+                ev = session.next_event() => {
+                    let Some(ev) = ev else { break };
+                    writeln!(out, "{}", macget_ffi::wire::event_to_json(&ev))?;
+                    out.flush()?;
+                    if ev.is_terminal() {
+                        break;
+                    }
+                }
+                line = lines.recv(), if open => match line {
+                    None => {
+                        open = false;
+                        session.cancel();
+                    }
+                    Some(l) => match serde_json::from_str(&l).map_err(|e| e.to_string()).and_then(|v| macget_ffi::wire::command_from_json(&v)) {
+                        Ok(macget_ffi::wire::WireCommand::Begin { partial_path, initial_cap, resume }) => session.begin(partial_path, initial_cap, resume),
+                        Ok(macget_ffi::wire::WireCommand::SetConnections(n)) => session.set_connections(n),
+                        Ok(macget_ffi::wire::WireCommand::Cancel) => session.cancel(),
+                        Err(e) => eprintln!("ignored command: {e}"),
+                    },
+                },
+            }
+        }
+        Ok(())
+    })
+}
+
 fn main() -> anyhow::Result<()> {
-    let Cmd::Get { url, output, conns, bond, stagger_ms, write_buf_kb, http, h2_conns, no_ramp, json: _ } = Cli::parse().cmd;
+    let (url, output, conns, bond, stagger_ms, write_buf_kb, http, h2_conns, no_ramp) = match Cli::parse().cmd {
+        Cmd::Run { jsonl: _ } => return run_jsonl(),
+        Cmd::Get { url, output, conns, bond, stagger_ms, write_buf_kb, http, h2_conns, no_ramp, json: _ } => {
+            (url, output, conns, bond, stagger_ms, write_buf_kb, http, h2_conns, no_ramp)
+        }
+    };
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
 
     let mut opts = Options::new(url, &output);

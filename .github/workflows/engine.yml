@@ -39,3 +39,17 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --release --all-targets --locked
+
+      # The app links this archive. Build it for the app's deployment target
+      # (ring's assembly otherwise targets the runner's macOS) and prove
+      # Apple's clang and linker accept it.
+      - name: Static library links with Apple clang
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "26.4"
+        run: |
+          cargo build --release --locked -p macget-ffi
+          ls -l target/release/libmacget_ffi.a
+          clang -arch arm64 -mmacosx-version-min=26.4 -I macget-ffi/include macget-ffi/tests/link_smoke.c \
+            target/release/libmacget_ffi.a -framework Security -framework CoreFoundation -framework SystemConfiguration \
+            -o "$RUNNER_TEMP/link_smoke"
+          "$RUNNER_TEMP/link_smoke"

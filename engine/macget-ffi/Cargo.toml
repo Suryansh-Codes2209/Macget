@@ -1,0 +1,18 @@
+[package]
+name = "macget-ffi"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "C ABI over macget-core sessions, speaking JSON (the app links the static library)"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+macget-core = { path = "../macget-core" }
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+bench-server = { path = "../bench-server" }
+sha2.workspace = true

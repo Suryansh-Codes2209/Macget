@@ -641,9 +641,13 @@ actor DownloadCoordinator: HTTPDownloadJob {
     private func processChunkWithRetries(chunkID: UUID, route: WorkerRoute) async throws {
         let maxAttempts = maxAttemptsPerChunk
         var attempt = 0
+        // Set when the latest attempt got 429/503; rethrown if that was the
+        // last attempt, so the piece's error says what actually happened.
+        var lastBusy: ChunkError?
         while true {
             try Task.checkCancellation()
             attempt += 1
+            lastBusy = nil
             // Server-supplied backoff (Retry-After) for this attempt, if any.
             var retryAfter: TimeInterval?
             let bytesBefore = chunkBytesWritten(chunkID)
@@ -670,6 +674,7 @@ actor DownloadCoordinator: HTTPDownloadJob {
                     // 429/503 — retryable; honor the server's Retry-After.
                     recordChunkError(chunkID: chunkID, error: err)
                     retryAfter = ra
+                    lastBusy = err
                 default:
                     recordChunkError(chunkID: chunkID, error: err)
                 }
@@ -694,6 +699,7 @@ actor DownloadCoordinator: HTTPDownloadJob {
                 if case .pinned(let id) = route {
                     throw ChunkError.linkRejected(linkID: id, serverRefused: false)
                 }
+                if let lastBusy { throw lastBusy }
                 throw ChunkError.unexpectedStatus(0)
             }
             let delay = Self.retryDelaySeconds(
@@ -823,9 +829,23 @@ actor DownloadCoordinator: HTTPDownloadJob {
 
     private func recordChunkError(chunkID: UUID, error: Error) {
         if let i = download.chunks.firstIndex(where: { $0.id == chunkID }) {
-            download.chunks[i].attempts += 1
+            if Self.countsTowardAttemptCap(error) {
+                download.chunks[i].attempts += 1
+            }
             download.chunks[i].lastError = error.localizedDescription
         }
+    }
+
+    /// Whether a failed attempt moves a piece toward `maxChunkAttempts`, the cap
+    /// that fails the whole download. 429/503 don't: the server is alive and
+    /// asking us to wait, which is the opposite of a broken piece. Counting them
+    /// failed downloads from hosts that limit connections (a piece refused 25
+    /// times at `Retry-After: 1` failed the download in about 25 s). A host that
+    /// refuses every connection forever is caught by the stall watchdog, which
+    /// parks the download as waiting to retry rather than failing it.
+    static func countsTowardAttemptCap(_ error: Error) -> Bool {
+        if case ChunkError.serverBusy = error { return false }
+        return true
     }
 
     private func reportBytes(chunkID: UUID, bytes: Int) async {

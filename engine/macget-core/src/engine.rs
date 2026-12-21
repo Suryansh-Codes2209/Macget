@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,7 @@ use tokio::task::JoinHandle;
 
 use crate::net::{self, HttpMode, Link, Pool, Sender, Target};
 use crate::plan::{self, Span};
+use crate::request::{self, Challenge, Policy};
 use crate::session::{CapReason, Command, Event, FailureKind, PieceState, Probed, Progress, Resume, Session, Spec, Stats};
 
 #[derive(Debug, Clone)]
@@ -90,6 +91,8 @@ impl Options {
             max_attempts: self.max_attempts,
             stall_timeout: self.stall_timeout,
             user_agent: self.user_agent.clone(),
+            headers: Default::default(),
+            credential: None,
             http: self.http,
             h2_conns: self.h2_conns,
             header_timeout: self.header_timeout,
@@ -117,9 +120,20 @@ pub struct Report {
     pub throttled: u64,
 }
 
-struct Ctx {
+/// Where workers send requests: the URL after redirects, and its addresses.
+/// Swapped as a whole when the download re-resolves.
+#[derive(Debug)]
+struct Dest {
     target: Target,
     addrs: Vec<SocketAddr>,
+}
+
+struct Ctx {
+    dest: std::sync::RwLock<Arc<Dest>>,
+    /// The probe followed a redirect, so a 401/403/404 on the final URL may
+    /// be an expired signed URL rather than a real refusal.
+    redirected: AtomicBool,
+    policy: Policy,
     links: Vec<Link>,
     pools: Vec<Pool>,
     file: std::fs::File,
@@ -129,7 +143,6 @@ struct Ctx {
     ranged: bool,
     write_buf: usize,
     max_attempts: u32,
-    user_agent: String,
     http: HttpMode,
     header_timeout: Duration,
     idle_timeout: Duration,
@@ -182,6 +195,9 @@ impl std::fmt::Display for Fail {
 enum FetchErr {
     /// Never retried: the server can't serve this download correctly.
     Fatal(Fail),
+    /// The URL moved under us (a 3xx on a worker request, or 401/403/404
+    /// after the probe followed a redirect): re-resolve, or fail with this.
+    Moved(Fail),
     Retryable(String),
     /// 429 / 503: the host wants fewer connections from us (`Retry-After`, if sent).
     Throttled { status: u16, retry_after: Option<Duration> },
@@ -190,6 +206,7 @@ enum FetchErr {
 enum Outcome {
     Ok,
     Fatal(Fail),
+    Moved(Fail),
     /// `attempts` counts only real failures: 429/503 are the host asking us
     /// to wait, not a broken piece, so they never move a piece toward the
     /// cap that fails the download (the Swift engine had this bug; #38).
@@ -257,7 +274,7 @@ fn header_str(h: &hyper::HeaderMap, name: header::HeaderName) -> Option<String> 
     h.get(name).and_then(|v| v.to_str().ok()).map(str::to_string)
 }
 
-fn request(target: &Target, ua: &str, method: Method, h2: bool) -> hyper::http::request::Builder {
+fn request(target: &Target, policy: &Policy, method: Method, h2: bool) -> hyper::http::request::Builder {
     // HTTP/2 takes the authority from the URI (`:authority`); HTTP/1.1 needs
     // origin-form plus a Host header.
     let b = if h2 {
@@ -265,7 +282,7 @@ fn request(target: &Target, ua: &str, method: Method, h2: bool) -> hyper::http::
     } else {
         Request::builder().uri(target.path_and_query()).header(header::HOST, target.authority())
     };
-    b.method(method).header(header::USER_AGENT, ua).header(header::ACCEPT, "*/*")
+    policy.apply(b.method(method), target)
 }
 
 /// `Retry-After` as delta-seconds (the HTTP-date form is ignored), capped at 5 min.
@@ -274,58 +291,133 @@ fn retry_after(h: &hyper::HeaderMap) -> Option<Duration> {
     Some(Duration::from_secs(secs.min(300)))
 }
 
-/// `RangeProbe.probe`: HEAD first, then `GET Range: bytes=0-0`.
-pub async fn probe(target: &Target, addrs: &[SocketAddr], link: &Link, pool: &Pool, ua: &str, mode: HttpMode) -> Result<ProbeResult, Fail> {
+const MAX_REDIRECTS: usize = 5;
+
+fn connect_fail(what: &str, e: anyhow::Error) -> Fail {
+    let kind = if request::is_certificate_error(&e) { FailureKind::TlsCertificate } else { FailureKind::Network };
+    Fail::new(kind, format!("{what}: {e:#}"), None)
+}
+
+/// One probe request's answer.
+enum Hop {
+    Done(ProbeResult),
+    Redirect(Target),
+    /// Same URL again (the credential was just unlocked by a challenge).
+    Again,
+}
+
+fn status_is_redirect(st: StatusCode) -> bool {
+    matches!(st.as_u16(), 301 | 302 | 303 | 307 | 308)
+}
+
+/// Follows `Location`, refusing https → http (the Swift pinned path does).
+fn follow(from: &Target, h: &hyper::HeaderMap) -> Result<Target, Fail> {
+    let loc = header_str(h, header::LOCATION).ok_or_else(|| Fail::new(FailureKind::HttpStatus, "redirect without Location", None))?;
+    let to = request::redirect_target(from, &loc).map_err(|e| Fail::new(FailureKind::BadUrl, format!("redirect: {e:#}"), None))?;
+    if from.tls && !to.tls {
+        return Err(Fail::new(FailureKind::Unsupported, "redirect from https to http", None));
+    }
+    Ok(to)
+}
+
+/// Classifies a non-success probe status (`Ok(Hop::Again)` to retry).
+fn probe_status(t: &Target, policy: &Policy, st: StatusCode, h: &hyper::HeaderMap) -> Result<Hop, Fail> {
+    if status_is_redirect(st) {
+        return follow(t, h).map(Hop::Redirect);
+    }
+    if st == StatusCode::UNAUTHORIZED {
+        return match policy.on_unauthorized(t, h) {
+            Challenge::Retry => Ok(Hop::Again),
+            Challenge::Unsupported => Err(Fail::new(FailureKind::Unsupported, "authentication scheme other than Basic", Some(401))),
+            Challenge::AuthRequired => Err(Fail::status(401)),
+        };
+    }
+    Err(Fail::status(st.as_u16()))
+}
+
+/// One hop: HEAD, then `GET Range: bytes=0-0` if HEAD fails or isn't allowed.
+async fn probe_hop(t: &Target, addrs: &[SocketAddr], link: &Link, pool: &Pool, policy: &Policy, mode: HttpMode) -> Result<Hop, Fail> {
     let head = async {
         let mut s = match pool.take() {
             Some(s) => s,
-            None => pool.connect(target, addrs, link, mode).await?,
+            None => pool.connect(t, addrs, link, mode).await?,
         };
         s.ready().await?;
         let h2 = s.is_h2();
-        let resp = s.send_request(request(target, ua, Method::HEAD, h2).body(Empty::new())?).await?;
+        let resp = s.send_request(request(t, policy, Method::HEAD, h2).body(Empty::new())?).await?;
+        policy.store_cookies(t, resp.headers());
         let st = resp.status();
-        if !st.is_success() {
-            bail!("HEAD returned {st}");
-        }
-        let h = resp.headers();
-        let total = header_str(h, header::CONTENT_LENGTH).and_then(|v| v.parse().ok());
-        let ranges = header_str(h, header::ACCEPT_RANGES).map(|v| v.eq_ignore_ascii_case("bytes")).unwrap_or(false);
-        let r = ProbeResult::from_headers(h, total, ranges);
+        let h = resp.headers().clone();
         drop(resp);
         pool.put(s);
-        Ok::<_, anyhow::Error>(r)
+        Ok::<_, anyhow::Error>((st, h))
     };
     match head.await {
-        Ok(r) => return Ok(r),
+        Ok((st, h)) if st.is_success() => {
+            let total = header_str(&h, header::CONTENT_LENGTH).and_then(|v| v.parse().ok());
+            let ranges = header_str(&h, header::ACCEPT_RANGES).map(|v| v.eq_ignore_ascii_case("bytes")).unwrap_or(false);
+            return Ok(Hop::Done(ProbeResult::from_headers(&h, total, ranges)));
+        }
+        Ok((st, h)) if status_is_redirect(st) || st == StatusCode::UNAUTHORIZED => return probe_status(t, policy, st, &h),
+        Ok((st, _)) => debug(format_args!("probe: HEAD returned {st}, trying a ranged GET")),
+        Err(e) if request::is_certificate_error(&e) => return Err(connect_fail("probe", e)),
         Err(e) => debug(format_args!("probe: HEAD failed ({e:#}), trying a ranged GET")),
     }
     // Fallback: tiny ranged GET. Only the head matters. An HTTP/1.1
     // connection is dropped rather than draining a possibly-huge 200 body; on
-    // HTTP/2 dropping the response resets just that stream. A 401 on HEAD
-    // lands here too, so the GET's status decides.
+    // HTTP/2 dropping the response resets just that stream.
     let get = async {
         let mut s = match pool.take() {
             Some(s) => s,
-            None => pool.connect(target, addrs, link, mode).await?,
+            None => pool.connect(t, addrs, link, mode).await?,
         };
         s.ready().await?;
         let h2 = s.is_h2();
-        let req = request(target, ua, Method::GET, h2).header(header::RANGE, "bytes=0-0").body(Empty::new())?;
+        let req = request(t, policy, Method::GET, h2).header(header::RANGE, "bytes=0-0").body(Empty::new())?;
         let resp = s.send_request(req).await?;
-        let st = resp.status();
-        let h = resp.headers();
-        Ok::<_, anyhow::Error>(if st == StatusCode::PARTIAL_CONTENT {
-            let total = header_str(h, header::CONTENT_RANGE).and_then(|cr| cr.rsplit('/').next().and_then(|t| t.parse().ok()));
-            Ok(ProbeResult::from_headers(h, total, true))
-        } else if st.is_success() {
-            let total = header_str(h, header::CONTENT_LENGTH).and_then(|v| v.parse().ok());
-            Ok(ProbeResult::from_headers(h, total, false))
-        } else {
-            Err(Fail::status(st.as_u16()))
-        })
+        policy.store_cookies(t, resp.headers());
+        Ok::<_, anyhow::Error>((resp.status(), resp.headers().clone()))
     };
-    get.await.map_err(|e| Fail::new(FailureKind::Network, format!("probe: {e:#}"), None))?
+    let (st, h) = get.await.map_err(|e| connect_fail("probe", e))?;
+    if st == StatusCode::PARTIAL_CONTENT {
+        let total = header_str(&h, header::CONTENT_RANGE).and_then(|cr| cr.rsplit('/').next().and_then(|t| t.parse().ok()));
+        Ok(Hop::Done(ProbeResult::from_headers(&h, total, true)))
+    } else if st.is_success() {
+        let total = header_str(&h, header::CONTENT_LENGTH).and_then(|v| v.parse().ok());
+        Ok(Hop::Done(ProbeResult::from_headers(&h, total, false)))
+    } else {
+        probe_status(t, policy, st, &h)
+    }
+}
+
+/// `RangeProbe.probe`, following up to 5 redirects. Returns the answer and
+/// where workers should go. `pool` ends up holding connections to that
+/// final origin only.
+async fn probe(start: &Target, link: &Link, pool: &Pool, policy: &Policy, mode: HttpMode) -> Result<(ProbeResult, Dest, bool), Fail> {
+    let mut t = start.clone();
+    let mut addrs = net::resolve(&t).await.map_err(|e| Fail::new(FailureKind::Network, format!("{e:#}"), None))?;
+    let mut hops = 0;
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match probe_hop(&t, &addrs, link, pool, policy, mode).await? {
+            Hop::Done(pr) => return Ok((pr, Dest { target: t, addrs }, hops > 0)),
+            Hop::Again if tries <= MAX_REDIRECTS + 2 => {}
+            Hop::Again => return Err(Fail::status(401)),
+            Hop::Redirect(next) => {
+                hops += 1;
+                if hops > MAX_REDIRECTS {
+                    return Err(Fail::new(FailureKind::HttpStatus, format!("more than {MAX_REDIRECTS} redirects"), None));
+                }
+                debug(format_args!("probe: redirect {hops}"));
+                if request::Origin::of(&next) != request::Origin::of(&t) {
+                    pool.reset();
+                    addrs = net::resolve(&next).await.map_err(|e| Fail::new(FailureKind::Network, format!("{e:#}"), None))?;
+                }
+                t = next;
+            }
+        }
+    }
 }
 
 /// `MACGET_RS_DEBUG=1` prints engine decisions to stderr.
@@ -347,11 +439,18 @@ async fn fetch(ctx: &Ctx, link: usize, start: u64, end: u64, written: &AtomicU64
         return Ok(());
     }
     let pool = &ctx.pools[link];
+    let dest = ctx.dest.read().unwrap().clone();
     let mut sender: Sender = match pool.take() {
         Some(s) => s,
-        None => pool.connect(&ctx.target, &ctx.addrs, &ctx.links[link], ctx.http).await.map_err(|e| Retryable(format!("connect: {e:#}")))?,
+        None => pool.connect(&dest.target, &dest.addrs, &ctx.links[link], ctx.http).await.map_err(|e| {
+            if request::is_certificate_error(&e) {
+                Fatal(connect_fail("connect", e))
+            } else {
+                Retryable(format!("connect: {e:#}"))
+            }
+        })?,
     };
-    match exchange(ctx, link, &mut sender, offset, end, written).await {
+    match exchange(ctx, &dest.target, link, &mut sender, offset, end, written).await {
         Ok(true) => {
             pool.put(sender);
             Ok(())
@@ -368,11 +467,12 @@ async fn fetch(ctx: &Ctx, link: usize, start: u64, end: u64, written: &AtomicU64
 
 /// Sends the request and streams the body into the file. `Ok(true)` = the
 /// connection is clean and can be reused.
-async fn exchange(ctx: &Ctx, link: usize, sender: &mut Sender, offset: u64, end: u64, written: &AtomicU64) -> Result<bool, FetchErr> {
+#[allow(clippy::too_many_arguments)]
+async fn exchange(ctx: &Ctx, target: &Target, link: usize, sender: &mut Sender, offset: u64, end: u64, written: &AtomicU64) -> Result<bool, FetchErr> {
     use FetchErr::*;
     sender.ready().await.map_err(|e| Retryable(format!("conn not ready: {e}")))?;
 
-    let mut rb = request(&ctx.target, &ctx.user_agent, Method::GET, sender.is_h2());
+    let mut rb = request(target, &ctx.policy, Method::GET, sender.is_h2());
     if ctx.ranged {
         rb = rb.header(header::RANGE, format!("bytes={offset}-{end}"));
         if let Some(v) = &ctx.validator {
@@ -385,8 +485,23 @@ async fn exchange(ctx: &Ctx, link: usize, sender: &mut Sender, offset: u64, end:
         Err(_) => return Err(Retryable(format!("no response head in {:?}", ctx.header_timeout))),
     };
 
+    ctx.policy.store_cookies(target, resp.headers());
     // RangeResponseValidator.validate
     let st = resp.status().as_u16();
+    if status_is_redirect(resp.status()) {
+        return Err(Moved(Fail::new(FailureKind::HttpStatus, format!("HTTP {st}: the URL moved"), Some(st))));
+    }
+    if st == 401 {
+        return Err(match ctx.policy.on_unauthorized(target, resp.headers()) {
+            Challenge::Retry => Retryable("HTTP 401: answering the Basic challenge".into()),
+            Challenge::Unsupported => Fatal(Fail::new(FailureKind::Unsupported, "authentication scheme other than Basic", Some(401))),
+            Challenge::AuthRequired if ctx.redirected.load(Ordering::Acquire) => Moved(Fail::status(401)),
+            Challenge::AuthRequired => Fatal(Fail::status(401)),
+        });
+    }
+    if matches!(st, 403 | 404) && ctx.redirected.load(Ordering::Acquire) {
+        return Err(Moved(Fail::status(st)));
+    }
     if ctx.ranged {
         if st == 200 {
             // With If-Range, a full 200 means the validator no longer matches.
@@ -519,6 +634,10 @@ async fn worker(ctx: Arc<Ctx>, id: u64, start: u64, end: u64, written: Arc<Atomi
                 let _ = tx.send(Ev::Done { id, outcome: Outcome::Fatal(m) });
                 return;
             }
+            Err(FetchErr::Moved(m)) => {
+                let _ = tx.send(Ev::Done { id, outcome: Outcome::Moved(m) });
+                return;
+            }
             Err(e @ (FetchErr::Retryable(_) | FetchErr::Throttled { .. })) => {
                 let mut floor = Duration::ZERO;
                 match e {
@@ -534,7 +653,7 @@ async fn worker(ctx: Arc<Ctx>, id: u64, start: u64, end: u64, written: Arc<Atomi
                         counted += 1;
                         debug(format_args!("piece {id} attempt {attempt}: {m}"));
                     }
-                    FetchErr::Fatal(_) => unreachable!(),
+                    FetchErr::Fatal(_) | FetchErr::Moved(_) => unreachable!(),
                 }
                 ctx.retries.fetch_add(1, Ordering::Relaxed);
                 if !ctx.ranged {
@@ -845,10 +964,7 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
         Ok(t) => t,
         Err(e) => return failed(Fail::new(FailureKind::BadUrl, format!("{e:#}"), None), Vec::new()),
     };
-    let addrs = match net::resolve(&target).await {
-        Ok(a) => a,
-        Err(e) => return failed(Fail::new(FailureKind::Network, format!("{e:#}"), None), Vec::new()),
-    };
+    let policy = Policy::new(&target, &spec.user_agent, &spec.headers, spec.credential.clone());
     let threads = spec.connections.clamp(1, plan::MAX_THREADS);
 
     // Links: bonding only when >= 2 links fit at >= 2 slots each, else the default route.
@@ -872,8 +988,8 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
 
     // Probe, cancellable. Connect (10 s) plus two request heads bounds it.
     let probe_deadline = net::CONNECT_TIMEOUT + spec.header_timeout * 2;
-    let pr = {
-        let probing = tokio::time::timeout(probe_deadline, probe(&target, &addrs, &links[0], &pools[0], &spec.user_agent, spec.http));
+    let probed = {
+        let probing = tokio::time::timeout(probe_deadline, probe(&target, &links[0], &pools[0], &policy, spec.http));
         tokio::pin!(probing);
         loop {
             tokio::select! {
@@ -885,8 +1001,8 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
             }
         }
     };
-    let pr = match pr {
-        Ok(Ok(pr)) => pr,
+    let (pr, dest, redirected) = match probed {
+        Ok(Ok(p)) => p,
         Ok(Err(f)) => return failed(f, Vec::new()),
         Err(_) => return failed(Fail::new(FailureKind::Network, format!("probe: no answer in {probe_deadline:?}"), None), Vec::new()),
     };
@@ -979,8 +1095,9 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
     let already: u64 = spans.iter().map(|s| s.written).sum();
 
     let ctx = Arc::new(Ctx {
-        target,
-        addrs,
+        dest: std::sync::RwLock::new(Arc::new(dest)),
+        redirected: AtomicBool::new(redirected),
+        policy,
         link_bytes: links.iter().map(|_| AtomicU64::new(0)).collect(),
         links,
         pools,
@@ -989,7 +1106,6 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
         ranged: pr.ranges,
         write_buf: spec.write_buf.max(16 * 1024),
         max_attempts: spec.max_attempts.max(1),
-        user_agent: spec.user_agent.clone(),
         http: spec.http,
         header_timeout: spec.header_timeout,
         idle_timeout: spec.idle_timeout,
@@ -1029,6 +1145,10 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
     let mut last_progress = (Instant::now(), already);
     let mut stall_restarts = 0u32;
     let mut ticks = 0u64;
+    // A 3xx on a worker, or 401/403/404 after a redirect (an expired signed
+    // URL), re-runs the probe from the original URL. Once per session, as in
+    // the plan.
+    let mut re_resolves = 1u32;
 
     let end: End = loop {
         if total == 0 || co.all_complete() {
@@ -1061,6 +1181,32 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
                         match outcome {
                             Outcome::Ok => {}
                             Outcome::Fatal(f) => break End::Fail(f),
+                            Outcome::Moved(f) => {
+                                if re_resolves == 0 {
+                                    break End::Fail(f);
+                                }
+                                re_resolves -= 1;
+                                debug(format_args!("{}: re-resolving from the original URL", f.message));
+                                // The pools hold connections to the old final
+                                // origin; the probe must not reuse them for
+                                // the original one.
+                                co.abort_all().await;
+                                ctx.pools.iter().for_each(Pool::reset);
+                                let again = tokio::time::timeout(probe_deadline, probe(&target, &ctx.links[0], &ctx.pools[0], &ctx.policy, spec.http)).await;
+                                match again {
+                                    Ok(Ok((p2, d2, r2))) => {
+                                        if p2.total != Some(total) || (pr.etag.is_some() && p2.etag != pr.etag) {
+                                            break End::Fail(Fail::new(FailureKind::ValidatorChanged, "the file changed on the server (re-resolve)", None));
+                                        }
+                                        // pools[0] now holds the new final origin's connections.
+                                        ctx.pools.iter().skip(1).for_each(Pool::reset);
+                                        *ctx.dest.write().unwrap() = Arc::new(d2);
+                                        ctx.redirected.store(r2, Ordering::Release);
+                                    }
+                                    Ok(Err(f2)) => break End::Fail(f2),
+                                    Err(_) => break End::Fail(f),
+                                }
+                            }
                             Outcome::Exhausted { attempts, progressed } => {
                                 if let Some(p) = co.pieces.iter_mut().find(|p| p.id == id) {
                                     p.attempts = if progressed { attempts } else { p.attempts + attempts };
@@ -1194,5 +1340,27 @@ fn speed_of(samples: &VecDeque<(Instant, u64)>) -> f64 {
     match (samples.front(), samples.back()) {
         (Some((t0, b0)), Some((t1, b1))) if t1 > t0 => (b1 - b0) as f64 / t1.duration_since(*t0).as_secs_f64(),
         _ => 0.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn loc(v: &str) -> hyper::HeaderMap {
+        let mut h = hyper::HeaderMap::new();
+        h.insert(header::LOCATION, v.parse().unwrap());
+        h
+    }
+
+    #[test]
+    fn redirects_never_downgrade_https() {
+        let from = Target::parse("https://a.example/f").unwrap();
+        let err = follow(&from, &loc("http://a.example/f")).unwrap_err();
+        assert_eq!(err.kind, FailureKind::Unsupported);
+        assert!(follow(&from, &loc("https://b.example/g")).is_ok());
+        let plain = Target::parse("http://a.example/f").unwrap();
+        assert!(follow(&plain, &loc("https://a.example/f")).is_ok(), "upgrades are fine");
+        assert_eq!(follow(&from, &hyper::HeaderMap::new()).unwrap_err().kind, FailureKind::HttpStatus);
     }
 }

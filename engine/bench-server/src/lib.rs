@@ -99,7 +99,42 @@ pub struct ServerConfig {
     pub served_bytes: Arc<AtomicU64>,
     /// GET requests answered so far, server-wide.
     pub get_requests: Arc<AtomicUsize>,
+    /// `/r/<rest>` answers 302 to `<redirect_base>/<rest>` (same origin when
+    /// `None`).
+    pub redirect_base: Option<String>,
+    /// Sent as `Set-Cookie` on every redirect.
+    pub redirect_cookie: Option<String>,
+    /// `/gen` answers 403 unless the request's `Cookie` contains this.
+    pub require_cookie: Option<String>,
+    /// `/gen` answers 401 unless `Authorization` equals this.
+    pub basic_auth: Option<String>,
+    /// The 401's `WWW-Authenticate` (default `Basic realm="bench"`).
+    pub challenge: Option<String>,
+    /// Same-origin redirects add `?t=<n>`, a fresh token each time (0, 1,
+    /// ...). Token 0 is good for this many GETs, then `/gen` answers 403 to
+    /// it (an expiring signed URL); later tokens never expire. Requests
+    /// without a token are refused.
+    pub token_uses: Option<usize>,
+    /// Tokens issued so far.
+    pub tokens_issued: Arc<AtomicUsize>,
+    /// Every request's method, path and query, and selected headers.
+    pub seen: Arc<std::sync::Mutex<Vec<Seen>>>,
 }
+
+/// What a request carried. Test-only server, so values are kept.
+#[derive(Debug, Clone)]
+pub struct Seen {
+    pub method: String,
+    pub path: String,
+    pub authorization: Option<String>,
+    pub cookie: Option<String>,
+    pub referer: Option<String>,
+    pub user_agent: Option<String>,
+}
+
+/// GETs made with token 0, per server.
+static TOKEN0_GETS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// What a connection beyond `max_conns` gets.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -199,7 +234,58 @@ async fn handle(req: Request<Incoming>, cfg: Arc<ServerConfig>, rate: Option<u64
     if !cfg.latency.is_zero() {
         tokio::time::sleep(cfg.latency).await;
     }
+    let hv = |n: header::HeaderName| req.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
+    cfg.seen.lock().unwrap().push(Seen {
+        method: req.method().to_string(),
+        path: req.uri().path_and_query().map(|p| p.to_string()).unwrap_or_default(),
+        authorization: hv(header::AUTHORIZATION),
+        cookie: hv(header::COOKIE),
+        referer: hv(header::REFERER),
+        user_agent: hv(header::USER_AGENT),
+    });
     let path = req.uri().path();
+    if let Some(rest) = path.strip_prefix("/r/") {
+        let mut loc = format!("{}/{rest}", cfg.redirect_base.as_deref().unwrap_or(""));
+        if cfg.token_uses.is_some() && cfg.redirect_base.is_none() {
+            loc = format!("{loc}?t={}", cfg.tokens_issued.fetch_add(1, Ordering::SeqCst));
+        }
+        let mut r = status(StatusCode::FOUND);
+        r.headers_mut().insert(header::LOCATION, HeaderValue::from_str(&loc).unwrap());
+        if let Some(c) = &cfg.redirect_cookie {
+            r.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(c).unwrap());
+        }
+        return Ok(r);
+    }
+    if let Some(want) = &cfg.require_cookie {
+        if !hv(header::COOKIE).is_some_and(|c| c.contains(want.as_str())) {
+            return Ok(status(StatusCode::FORBIDDEN));
+        }
+    }
+    if let Some(want) = &cfg.basic_auth {
+        if hv(header::AUTHORIZATION).as_deref() != Some(want.as_str()) {
+            let mut r = status(StatusCode::UNAUTHORIZED);
+            let c = cfg.challenge.clone().unwrap_or_else(|| "Basic realm=\"bench\"".into());
+            r.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_str(&c).unwrap());
+            return Ok(r);
+        }
+    }
+    if let Some(uses) = cfg.token_uses {
+        let token = req.uri().query().and_then(|q| q.strip_prefix("t=")).map(str::to_string);
+        let ok = token.is_some_and(|t| {
+            if t != "0" {
+                return true;
+            }
+            let mut counts = TOKEN0_GETS.lock().unwrap();
+            let n = counts.entry(Arc::as_ptr(&cfg) as usize).or_insert(0);
+            if req.method() == Method::GET {
+                *n += 1;
+            }
+            *n <= uses
+        });
+        if !ok {
+            return Ok(status(StatusCode::FORBIDDEN));
+        }
+    }
     let Some(total) = path.strip_prefix("/gen/").and_then(|p| p.trim_end_matches(".bin").parse::<u64>().ok()) else {
         return Ok(status(StatusCode::NOT_FOUND));
     };

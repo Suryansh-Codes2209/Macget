@@ -28,7 +28,7 @@
 		<true/>
 	</dict>
 	<key>SUFeedURL</key>
-	<string>https://suryansh-codes2209.github.io/Macget/appcast.xml</string>
+	<string>https://macget.suryansh.work/appcast.xml</string>
 	<key>SUEnableInstallerLauncherService</key>
 	<true/>
 	<key>SUPublicEDKey</key>

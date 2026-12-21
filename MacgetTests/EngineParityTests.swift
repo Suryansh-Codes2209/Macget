@@ -44,7 +44,8 @@ final class EngineParityTests: XCTestCase {
     }
 
     /// At most 4 connections; extra ones get 429 + Retry-After.
-    /// The Swift engine takes about 55 s here (backoff on each 429).
+    /// The Swift engine has taken 4 s (CI) to 55 s (locally) here: how long it
+    /// backs off depends on which workers draw the 429s.
     func test_connectionLimitRejects() async throws {
         try await runEveryEngine(serverArgs: ["--max-conns", "4", "--over-limit", "reject"], deadline: .seconds(150))
     }

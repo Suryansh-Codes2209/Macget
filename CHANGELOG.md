@@ -4,6 +4,13 @@ All notable changes to Macget. Format follows [Keep a Changelog](https://keepach
 
 ## [Unreleased]
 
+## [1.7.0] — 2026-12-22
+
+Updates now come from MacGet's own website.
+
+### Changed
+- **Update checks moved to macget.suryansh.work.** MacGet now looks for new versions at `https://macget.suryansh.work/appcast.xml` instead of a GitHub Pages address. Nothing changes for you: updates are signed the same way and arrive as before. This keeps updates working if the project's GitHub home moves later.
+
 ## [1.6.0] — 2026-12-18
 
 A friendlier window. MacGet keeps every download feature but explains itself in plain words: a sidebar, big readable numbers, and problems that tell you what happened and what to do next.

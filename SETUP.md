@@ -92,8 +92,7 @@ Skip until you're preparing a release.
 3. Copy the printed **public** key into `Macget/Resources/Info.plist` under
    `SUPublicEDKey`.
 4. Confirm `SUFeedURL` in `Info.plist` points at your appcast (the repo ships
-   `https://suryansh-codes2209.github.io/Macget/appcast.xml` — change it if you
-   fork).
+   `https://macget.suryansh.work/appcast.xml` — change it if you fork).
 
 > **Never commit** the private key, `*.eddsa`, `.notarize.env`, `*.p12`, or
 > `*.cer`. They're already in `.gitignore`.

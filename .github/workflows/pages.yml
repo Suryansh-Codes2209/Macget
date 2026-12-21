@@ -1,8 +1,11 @@
 name: Deploy site (appcast)
 
-# Publishes the `site/` directory to GitHub Pages so the Sparkle appcast is served
-# at https://suryansh-codes2209.github.io/Macget/appcast.xml (the SUFeedURL in
-# Macget/Resources/Info.plist). After the first run, enable Pages in
+# Publishes the `site/` directory to GitHub Pages, serving the Sparkle appcast at
+# https://suryansh-codes2209.github.io/Macget/appcast.xml. That URL is both:
+#   - the SUFeedURL of every install older than 1.7.0, and
+#   - the origin that https://macget.suryansh.work/appcast.xml (the SUFeedURL
+#     from 1.7.0 on, in Macget/Resources/Info.plist) serves from our own domain.
+# So keep publishing here. After the first run, enable Pages in
 # Settings → Pages → Source = "GitHub Actions".
 
 on:

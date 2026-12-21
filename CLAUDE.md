@@ -44,6 +44,13 @@ xattr in a `postflight` block because the DMG is ad-hoc signed rather than notar
 — `homebrew/cask` forbids exactly that, so an upstream submission would need
 notarization first, not just more stars.
 
+**Update feed.** From 1.7.0 the `SUFeedURL` is `https://macget.suryansh.work/appcast.xml`,
+served by the private `macget-site` Worker from the GitHub Pages copy of `site/appcast.xml`
+(`lib/appcast.ts` there). Older installs poll the GitHub Pages URL directly, so keep
+publishing `site/` to Pages. Moving the feed off a github.io address is what makes a repo
+transfer (e.g. to an organisation) safe: Pages URLs are not redirected on transfer, so
+older installs need a copy kept at the old path, and the site's `APPCAST_ORIGIN` changes.
+
 The release asset must be named exactly `macget.dmg`. The Sparkle appcast's
 `<enclosure url>` points at it, so renaming published assets breaks in-app updates
 for existing users. `publish-cask.sh` fails loudly if the name is wrong.

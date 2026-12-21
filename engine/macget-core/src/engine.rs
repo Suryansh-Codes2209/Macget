@@ -1,6 +1,7 @@
 //! The download coordinator: probe → plan → preallocate → dynamic worker pool
-//! (steal, then endgame split) → fsync → rename. Mirrors
-//! `DownloadCoordinator.runDownload` minus persistence/UI concerns.
+//! (steal, then endgame split) → fsync. Mirrors `DownloadCoordinator.runDownload`
+//! minus persistence/UI concerns. [`run`] drives one [`Session`]; [`download`]
+//! is the one-shot wrapper the CLI and benchmark use (it also renames).
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -11,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Context as _};
+use anyhow::bail;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Body as _;
@@ -22,6 +23,7 @@ use tokio::task::JoinHandle;
 
 use crate::net::{self, HttpMode, Link, Pool, Sender, Target};
 use crate::plan::{self, Span};
+use crate::session::{CapReason, Command, Event, FailureKind, PieceState, Probed, Progress, Session, Spec, Stats};
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -77,6 +79,26 @@ impl Options {
     }
 }
 
+impl Options {
+    fn spec(&self) -> Spec {
+        Spec {
+            url: self.url.clone(),
+            connections: self.connections,
+            bond: self.bond.clone(),
+            stagger: self.stagger,
+            write_buf: self.write_buf,
+            max_attempts: self.max_attempts,
+            stall_timeout: self.stall_timeout,
+            user_agent: self.user_agent.clone(),
+            http: self.http,
+            h2_conns: self.h2_conns,
+            header_timeout: self.header_timeout,
+            idle_timeout: self.idle_timeout,
+            ramp: self.ramp,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Report {
     pub bytes: u64,
@@ -128,10 +150,36 @@ impl Drop for Streaming<'_> {
     }
 }
 
+/// A failure that ends the session.
+#[derive(Debug, Clone)]
+pub struct Fail {
+    pub kind: FailureKind,
+    pub message: String,
+    pub http_status: Option<u16>,
+}
+
+impl Fail {
+    fn new(kind: FailureKind, message: impl Into<String>, http_status: Option<u16>) -> Self {
+        Fail { kind, message: message.into(), http_status }
+    }
+
+    /// A status the download can't get past.
+    fn status(st: u16) -> Self {
+        let kind = if matches!(st, 401 | 407) { FailureKind::AuthRequired } else { FailureKind::HttpStatus };
+        Fail::new(kind, format!("HTTP {st}"), Some(st))
+    }
+}
+
+impl std::fmt::Display for Fail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 #[derive(Debug)]
 enum FetchErr {
     /// Never retried: the server can't serve this download correctly.
-    Fatal(String),
+    Fatal(Fail),
     Retryable(String),
     /// 429 / 503: the host wants fewer connections from us (`Retry-After`, if sent).
     Throttled { status: u16, retry_after: Option<Duration> },
@@ -139,7 +187,10 @@ enum FetchErr {
 
 enum Outcome {
     Ok,
-    Fatal(String),
+    Fatal(Fail),
+    /// `attempts` counts only real failures: 429/503 are the host asking us
+    /// to wait, not a broken piece, so they never move a piece toward the
+    /// cap that fails the download (the Swift engine had this bug; #38).
     Exhausted { attempts: u32, progressed: bool },
 }
 
@@ -198,7 +249,7 @@ fn retry_after(h: &hyper::HeaderMap) -> Option<Duration> {
 }
 
 /// `RangeProbe.probe`: HEAD first, then `GET Range: bytes=0-0`.
-pub async fn probe(target: &Target, addrs: &[SocketAddr], link: &Link, pool: &Pool, ua: &str, mode: HttpMode) -> anyhow::Result<ProbeResult> {
+pub async fn probe(target: &Target, addrs: &[SocketAddr], link: &Link, pool: &Pool, ua: &str, mode: HttpMode) -> Result<ProbeResult, Fail> {
     let head = async {
         let mut s = match pool.take() {
             Some(s) => s,
@@ -208,9 +259,6 @@ pub async fn probe(target: &Target, addrs: &[SocketAddr], link: &Link, pool: &Po
         let h2 = s.is_h2();
         let resp = s.send_request(request(target, ua, Method::HEAD, h2).body(Empty::new())?).await?;
         let st = resp.status();
-        if st == StatusCode::UNAUTHORIZED || st == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
-            bail!("auth required ({st})");
-        }
         if !st.is_success() {
             bail!("HEAD returned {st}");
         }
@@ -222,32 +270,37 @@ pub async fn probe(target: &Target, addrs: &[SocketAddr], link: &Link, pool: &Po
         pool.put(s);
         Ok::<_, anyhow::Error>(ProbeResult { total, ranges, etag })
     };
-    if let Ok(r) = head.await {
-        return Ok(r);
+    match head.await {
+        Ok(r) => return Ok(r),
+        Err(e) => debug(format_args!("probe: HEAD failed ({e:#}), trying a ranged GET")),
     }
     // Fallback: tiny ranged GET. Only the head matters. An HTTP/1.1
     // connection is dropped rather than draining a possibly-huge 200 body; on
-    // HTTP/2 dropping the response resets just that stream.
-    let mut s = match pool.take() {
-        Some(s) => s,
-        None => pool.connect(target, addrs, link, mode).await?,
+    // HTTP/2 dropping the response resets just that stream. A 401 on HEAD
+    // lands here too, so the GET's status decides.
+    let get = async {
+        let mut s = match pool.take() {
+            Some(s) => s,
+            None => pool.connect(target, addrs, link, mode).await?,
+        };
+        s.ready().await?;
+        let h2 = s.is_h2();
+        let req = request(target, ua, Method::GET, h2).header(header::RANGE, "bytes=0-0").body(Empty::new())?;
+        let resp = s.send_request(req).await?;
+        let st = resp.status();
+        let h = resp.headers();
+        let etag = header_str(h, header::ETAG);
+        Ok::<_, anyhow::Error>(if st == StatusCode::PARTIAL_CONTENT {
+            let total = header_str(h, header::CONTENT_RANGE).and_then(|cr| cr.rsplit('/').next().and_then(|t| t.parse().ok()));
+            Ok(ProbeResult { total, ranges: true, etag })
+        } else if st.is_success() {
+            let total = header_str(h, header::CONTENT_LENGTH).and_then(|v| v.parse().ok());
+            Ok(ProbeResult { total, ranges: false, etag })
+        } else {
+            Err(Fail::status(st.as_u16()))
+        })
     };
-    s.ready().await?;
-    let h2 = s.is_h2();
-    let req = request(target, ua, Method::GET, h2).header(header::RANGE, "bytes=0-0").body(Empty::new())?;
-    let resp = s.send_request(req).await?;
-    let st = resp.status();
-    let h = resp.headers();
-    let etag = header_str(h, header::ETAG);
-    if st == StatusCode::PARTIAL_CONTENT {
-        let total = header_str(h, header::CONTENT_RANGE).and_then(|cr| cr.rsplit('/').next().and_then(|t| t.parse().ok()));
-        Ok(ProbeResult { total, ranges: true, etag })
-    } else if st.is_success() {
-        let total = header_str(h, header::CONTENT_LENGTH).and_then(|v| v.parse().ok());
-        Ok(ProbeResult { total, ranges: false, etag })
-    } else {
-        bail!("probe failed: HTTP {st}")
-    }
+    get.await.map_err(|e| Fail::new(FailureKind::Network, format!("probe: {e:#}"), None))?
 }
 
 /// `MACGET_RS_DEBUG=1` prints engine decisions to stderr.
@@ -301,7 +354,7 @@ async fn exchange(ctx: &Ctx, link: usize, sender: &mut Sender, offset: u64, end:
             rb = rb.header(header::IF_RANGE, etag.as_str());
         }
     }
-    let req = rb.body(Empty::<Bytes>::new()).map_err(|e| Fatal(e.to_string()))?;
+    let req = rb.body(Empty::<Bytes>::new()).map_err(|e| Fatal(Fail::new(FailureKind::Internal, format!("request: {e}"), None)))?;
     let resp = match tokio::time::timeout(ctx.header_timeout, sender.send_request(req)).await {
         Ok(r) => r.map_err(|e| Retryable(format!("send: {e}")))?,
         Err(_) => return Err(Retryable(format!("no response head in {:?}", ctx.header_timeout))),
@@ -311,13 +364,17 @@ async fn exchange(ctx: &Ctx, link: usize, sender: &mut Sender, offset: u64, end:
     let st = resp.status().as_u16();
     if ctx.ranged {
         if st == 200 {
-            return Err(Fatal("server refused Range (HTTP 200)".into()));
+            return Err(Fatal(Fail::new(FailureKind::HttpStatus, "server refused Range (HTTP 200)", Some(200))));
         }
         if st == 206 {
             let expected = format!("bytes {offset}-{end}/");
             if let Some(cr) = resp.headers().get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok()) {
                 if !cr.starts_with(&expected) {
-                    return Err(Fatal(format!("wrong Content-Range: expected {expected}<total>, got {cr}")));
+                    return Err(Fatal(Fail::new(
+                        FailureKind::WrongContentRange,
+                        format!("wrong Content-Range: expected {expected}<total>, got {cr}"),
+                        Some(206),
+                    )));
                 }
             }
         }
@@ -326,7 +383,7 @@ async fn exchange(ctx: &Ctx, link: usize, sender: &mut Sender, offset: u64, end:
     if !ok {
         // isTerminalHTTPStatus + auth; 429/503 and everything else retry.
         return Err(match st {
-            401 | 403 | 404 | 407 | 410 | 451 => Fatal(format!("HTTP {st}")),
+            401 | 403 | 404 | 407 | 410 | 451 => Fatal(Fail::status(st)),
             429 | 503 => Throttled { status: st, retry_after: retry_after(resp.headers()) },
             _ => Retryable(format!("HTTP {st}")),
         });
@@ -345,7 +402,7 @@ async fn exchange(ctx: &Ctx, link: usize, sender: &mut Sender, offset: u64, end:
             return Ok(());
         }
         // pwrite(2): positional, no shared seek, no lock between workers.
-        ctx.file.write_all_at(buf, *pos).map_err(|e| Fatal(format!("write: {e}")))?;
+        ctx.file.write_all_at(buf, *pos).map_err(|e| Fatal(Fail::new(FailureKind::Disk, format!("write: {e}"), None)))?;
         let n = buf.len() as u64;
         *pos += n;
         written.fetch_add(n, Ordering::AcqRel);
@@ -418,6 +475,8 @@ fn rand01(seed: u64) -> f64 {
 async fn worker(ctx: Arc<Ctx>, id: u64, start: u64, end: u64, written: Arc<AtomicU64>, link: usize, tx: mpsc::UnboundedSender<Ev>) {
     let at_spawn = written.load(Ordering::Acquire);
     let mut attempt = 0u32;
+    // Attempts that count toward the piece's cap (not 429/503).
+    let mut counted = 0u32;
     loop {
         attempt += 1;
         let before = written.load(Ordering::Acquire);
@@ -441,7 +500,10 @@ async fn worker(ctx: Arc<Ctx>, id: u64, start: u64, end: u64, written: Arc<Atomi
                             let _ = tx.send(Ev::Throttled);
                         }
                     }
-                    FetchErr::Retryable(m) => debug(format_args!("piece {id} attempt {attempt}: {m}")),
+                    FetchErr::Retryable(m) => {
+                        counted += 1;
+                        debug(format_args!("piece {id} attempt {attempt}: {m}"));
+                    }
                     FetchErr::Fatal(_) => unreachable!(),
                 }
                 ctx.retries.fetch_add(1, Ordering::Relaxed);
@@ -456,7 +518,7 @@ async fn worker(ctx: Arc<Ctx>, id: u64, start: u64, end: u64, written: Arc<Atomi
                 }
                 if attempt >= ctx.max_attempts {
                     let progressed = written.load(Ordering::Acquire) > at_spawn;
-                    let _ = tx.send(Ev::Done { id, outcome: Outcome::Exhausted { attempts: attempt, progressed } });
+                    let _ = tx.send(Ev::Done { id, outcome: Outcome::Exhausted { attempts: counted, progressed } });
                     return;
                 }
                 let delay = Duration::from_secs_f64(plan::retry_delay_secs(attempt, rand01(id))).max(floor);
@@ -512,6 +574,23 @@ impl Coordinator {
 
     fn spans(&self) -> Vec<Span> {
         self.pieces.iter().map(Piece::span).collect()
+    }
+
+    /// The piece table as the caller sees it, ordered by offset.
+    fn piece_states(&self) -> Vec<PieceState> {
+        let mut v: Vec<PieceState> = self
+            .pieces
+            .iter()
+            .map(|p| PieceState {
+                id: p.id,
+                start: p.start,
+                end: p.end,
+                written: p.written.load(Ordering::Acquire),
+                active: self.inflight.contains_key(&p.id),
+            })
+            .collect();
+        v.sort_by_key(|p| p.start);
+        v
     }
 
     fn all_complete(&self) -> bool {
@@ -646,21 +725,85 @@ impl Coordinator {
     }
 }
 
-fn partial_path(output: &Path) -> PathBuf {
+pub(crate) fn partial_path(output: &Path) -> PathBuf {
     let name = output.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "download".into());
     output.with_file_name(format!(".{name}.macget-partial"))
 }
 
-/// Downloads `opts.url` to `opts.output`.
+/// Downloads `opts.url` to `opts.output`: one [`Session`], then the rename
+/// the session leaves to its caller. A stall ends the download with an error
+/// (the app decides when to retry; this wrapper doesn't).
 pub async fn download(opts: Options) -> anyhow::Result<Report> {
-    let target = Target::parse(&opts.url)?;
-    let addrs = net::resolve(&target).await?;
-    let threads = opts.connections.clamp(1, plan::MAX_THREADS);
+    if let Some(dir) = opts.output.parent() {
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir)?;
+        }
+    }
+    let partial = partial_path(&opts.output);
+    let mut session = Session::start(opts.spec());
+    let mut stalled = false;
+    while let Some(ev) = session.next_event().await {
+        match ev {
+            Event::Probed(_) => session.begin(&partial, None),
+            Event::Stalled => stalled = true,
+            Event::Done { bytes, stats } => {
+                std::fs::rename(&partial, &opts.output)?;
+                return Ok(Report {
+                    bytes,
+                    supports_range: stats.supports_range,
+                    pieces_planned: stats.pieces_planned,
+                    pieces_final: stats.pieces_final,
+                    splits: stats.splits,
+                    retries: stats.retries,
+                    final_workers: stats.final_workers,
+                    link_bytes: stats.link_bytes,
+                    bonded: stats.bonded,
+                    protocol: stats.protocol,
+                    throttled: stats.throttled,
+                });
+            }
+            Event::Stopped { .. } if stalled => bail!("stalled: no data received"),
+            Event::Stopped { .. } => bail!("stopped"),
+            Event::Failed { kind, message, .. } => bail!("{message} ({kind:?})"),
+            Event::Progress(_) | Event::CapLearned { .. } => {}
+        }
+    }
+    bail!("session ended without a result")
+}
+
+/// How the transfer loop ended.
+enum End {
+    Complete,
+    Fail(Fail),
+    Cancelled,
+    Stalled,
+}
+
+fn failed(f: Fail, pieces: Vec<PieceState>) -> Event {
+    Event::Failed { kind: f.kind, message: f.message, http_status: f.http_status, pieces }
+}
+
+/// Runs one session to its terminal event (returned, not sent; the caller
+/// sends it). Non-terminal events go to `events`. A closed command channel
+/// counts as `Cancel`.
+pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>, events: &mpsc::UnboundedSender<Event>) -> Event {
+    let target = match Target::parse(&spec.url) {
+        Ok(t) => t,
+        Err(e) => return failed(Fail::new(FailureKind::BadUrl, format!("{e:#}"), None), Vec::new()),
+    };
+    let addrs = match net::resolve(&target).await {
+        Ok(a) => a,
+        Err(e) => return failed(Fail::new(FailureKind::Network, format!("{e:#}"), None), Vec::new()),
+    };
+    let threads = spec.connections.clamp(1, plan::MAX_THREADS);
 
     // Links: bonding only when >= 2 links fit at >= 2 slots each, else the default route.
     let mut links = Vec::new();
-    for name in &opts.bond {
-        links.push(Link::named(name)?);
+    for name in &spec.bond {
+        match Link::named(name) {
+            Ok(l) => links.push(l),
+            Err(e) => return failed(Fail::new(FailureKind::Unsupported, format!("{e:#}"), None), Vec::new()),
+        }
     }
     let quotas = plan::link_quotas(links.len(), threads);
     let bonded = !quotas.is_empty();
@@ -670,11 +813,39 @@ pub async fn download(opts: Options) -> anyhow::Result<Report> {
         links.truncate(quotas.len());
     }
     // HTTP/2: spread this link's workers over up to `h2_conns` connections.
-    let h2_conns = opts.h2_conns.clamp(1, plan::MAX_THREADS);
+    let h2_conns = spec.h2_conns.clamp(1, plan::MAX_THREADS);
     let pools: Vec<Pool> = links.iter().map(|_| Pool::new(h2_conns, threads.div_ceil(h2_conns))).collect();
 
-    let pr = probe(&target, &addrs, &links[0], &pools[0], &opts.user_agent, opts.http).await?;
-    let total = pr.total.ok_or_else(|| anyhow!("server did not report a size (unbounded streams are out of POC scope)"))?;
+    // Probe, cancellable. Connect (10 s) plus two request heads bounds it.
+    let probe_deadline = net::CONNECT_TIMEOUT + spec.header_timeout * 2;
+    let pr = {
+        let probing = tokio::time::timeout(probe_deadline, probe(&target, &addrs, &links[0], &pools[0], &spec.user_agent, spec.http));
+        tokio::pin!(probing);
+        loop {
+            tokio::select! {
+                r = &mut probing => break r,
+                cmd = cmds.recv() => match cmd {
+                    Some(Command::Cancel) | None => return Event::Stopped { pieces: Vec::new() },
+                    Some(Command::Begin { .. }) => debug(format_args!("Begin before Probed: ignored")),
+                },
+            }
+        }
+    };
+    let pr = match pr {
+        Ok(Ok(pr)) => pr,
+        Ok(Err(f)) => return failed(f, Vec::new()),
+        Err(_) => return failed(Fail::new(FailureKind::Network, format!("probe: no answer in {probe_deadline:?}"), None), Vec::new()),
+    };
+    let protocol = if pools[0].is_h2() { "h2" } else { "http/1.1" };
+    let _ = events.send(Event::Probed(Probed { total: pr.total, ranges: pr.ranges, etag: pr.etag.clone(), protocol }));
+
+    let (partial, initial_cap) = match cmds.recv().await {
+        Some(Command::Begin { partial_path, initial_cap }) => (partial_path, initial_cap),
+        Some(Command::Cancel) | None => return Event::Stopped { pieces: Vec::new() },
+    };
+    let Some(total) = pr.total else {
+        return failed(Fail::new(FailureKind::Unsupported, "server did not report a size", None), Vec::new());
+    };
 
     // ChunkPlanner.plan with the 8 MB target for range-capable downloads.
     let mut next_id = 0u64;
@@ -689,14 +860,14 @@ pub async fn download(opts: Options) -> anyhow::Result<Report> {
     };
 
     // FileWriter: create the partial and size it (sparse on APFS).
-    if let Some(dir) = opts.output.parent() {
-        if !dir.as_os_str().is_empty() {
-            std::fs::create_dir_all(dir)?;
-        }
+    let disk = |what: &str, e: std::io::Error| failed(Fail::new(FailureKind::Disk, format!("{what} {}: {e}", partial.display()), None), Vec::new());
+    let file = match std::fs::OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&partial) {
+        Ok(f) => f,
+        Err(e) => return disk("open", e),
+    };
+    if let Err(e) = file.set_len(total) {
+        return disk("size", e);
     }
-    let partial = partial_path(&opts.output);
-    let file = std::fs::OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&partial).with_context(|| format!("open {}", partial.display()))?;
-    file.set_len(total)?;
 
     let ctx = Arc::new(Ctx {
         target,
@@ -707,12 +878,12 @@ pub async fn download(opts: Options) -> anyhow::Result<Report> {
         file,
         etag: pr.etag.clone(),
         ranged: pr.ranges,
-        write_buf: opts.write_buf.max(16 * 1024),
-        max_attempts: opts.max_attempts.max(1),
-        user_agent: opts.user_agent.clone(),
-        http: opts.http,
-        header_timeout: opts.header_timeout,
-        idle_timeout: opts.idle_timeout,
+        write_buf: spec.write_buf.max(16 * 1024),
+        max_attempts: spec.max_attempts.max(1),
+        user_agent: spec.user_agent.clone(),
+        http: spec.http,
+        header_timeout: spec.header_timeout,
+        idle_timeout: spec.idle_timeout,
         total_written: AtomicU64::new(0),
         retries: AtomicU64::new(0),
         throttled: AtomicU64::new(0),
@@ -722,6 +893,7 @@ pub async fn download(opts: Options) -> anyhow::Result<Report> {
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let pieces_planned = spans.len();
+    let cap = if pr.ranges { initial_cap.map_or(threads, |c| c.clamp(1, threads)) } else { 1 };
     let mut co = Coordinator {
         ctx: ctx.clone(),
         pieces: spans
@@ -730,17 +902,17 @@ pub async fn download(opts: Options) -> anyhow::Result<Report> {
             .collect(),
         inflight: HashMap::new(),
         tx,
-        cap: if pr.ranges { threads } else { 1 },
-        ramp: if opts.ramp { 2 } else { plan::MAX_THREADS },
+        cap,
+        ramp: if spec.ramp { 2 } else { plan::MAX_THREADS },
         ramp_mark: 0,
         quotas,
         next_id,
         splits: 0,
     };
 
-    let total_attempt_cap = opts.max_attempts.max(1) * MAX_CHUNK_ATTEMPTS_FACTOR;
+    let total_attempt_cap = spec.max_attempts.max(1) * MAX_CHUNK_ATTEMPTS_FACTOR;
     let mut staggering = true;
-    let mut stagger = tokio::time::interval(opts.stagger.max(Duration::from_millis(1)));
+    let mut stagger = tokio::time::interval(spec.stagger.max(Duration::from_millis(1)));
     stagger.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut samples: VecDeque<(Instant, u64)> = VecDeque::new();
@@ -748,13 +920,16 @@ pub async fn download(opts: Options) -> anyhow::Result<Report> {
     let mut last_progress = (Instant::now(), 0u64);
     let mut stall_restarts = 0u32;
     let mut ticks = 0u64;
-    let mut parks = 0u32;
 
-    let result: anyhow::Result<()> = loop {
+    let end: End = loop {
         if total == 0 || co.all_complete() {
-            break Ok(());
+            break End::Complete;
         }
         tokio::select! {
+            cmd = cmds.recv() => match cmd {
+                Some(Command::Cancel) | None => break End::Cancelled,
+                Some(Command::Begin { .. }) => debug(format_args!("second Begin: ignored")),
+            },
             // `fillWorkersUpToTarget`: one spawn per stagger tick.
             _ = stagger.tick(), if staggering => {
                 co.grow_ramp(ctx.heads_ok.load(Ordering::Acquire), ctx.streaming.load(Ordering::Acquire));
@@ -768,7 +943,7 @@ pub async fn download(opts: Options) -> anyhow::Result<Report> {
                 }
             }
             ev = rx.recv() => {
-                let Some(ev) = ev else { break Err(anyhow!("event channel closed")) };
+                let Some(ev) = ev else { break End::Fail(Fail::new(FailureKind::Internal, "worker channel closed", None)) };
                 match ev {
                     Ev::Done { id, outcome } => {
                         if co.inflight.remove(&id).is_none() {
@@ -776,12 +951,16 @@ pub async fn download(opts: Options) -> anyhow::Result<Report> {
                         }
                         match outcome {
                             Outcome::Ok => {}
-                            Outcome::Fatal(m) => break Err(anyhow!(m)),
+                            Outcome::Fatal(f) => break End::Fail(f),
                             Outcome::Exhausted { attempts, progressed } => {
                                 if let Some(p) = co.pieces.iter_mut().find(|p| p.id == id) {
                                     p.attempts = if progressed { attempts } else { p.attempts + attempts };
                                     if p.attempts >= total_attempt_cap {
-                                        break Err(anyhow!("piece {}-{} failed {} times", p.start, p.end, p.attempts));
+                                        break End::Fail(Fail::new(
+                                            FailureKind::AttemptsExhausted,
+                                            format!("piece {}-{} failed {} times", p.start, p.end, p.attempts),
+                                            None,
+                                        ));
                                     }
                                 }
                             }
@@ -801,6 +980,7 @@ pub async fn download(opts: Options) -> anyhow::Result<Report> {
                         if plan::should_demote(rapid_failures.len(), speed) && co.cap > 1 {
                             co.cap = (co.cap / 2).max(1);
                             debug(format_args!("demoted to {} workers", co.cap));
+                            let _ = events.send(Event::CapLearned { cap: co.cap, reason: CapReason::Demoted });
                             rapid_failures.clear();
                             co.cancel_excess().await;
                         }
@@ -815,6 +995,7 @@ pub async fn download(opts: Options) -> anyhow::Result<Report> {
                         if new_cap < co.cap {
                             debug(format_args!("throttled: cap {} -> {new_cap} ({active} workers receiving)", co.cap));
                             co.cap = new_cap;
+                            let _ = events.send(Event::CapLearned { cap: co.cap, reason: CapReason::Throttled });
                             co.cancel_excess().await;
                         }
                         let merged = co.coalesce_unstarted();
@@ -835,6 +1016,14 @@ pub async fn download(opts: Options) -> anyhow::Result<Report> {
                 if ticks % 20 == 0 {
                     debug(format_args!("{:.0}s: {bytes} bytes, {} workers, cap {}", ticks as f64 / 4.0, co.inflight.len(), co.limit()));
                 }
+                let _ = events.send(Event::Progress(Progress {
+                    bytes,
+                    total,
+                    pieces: co.piece_states(),
+                    workers: co.inflight.len(),
+                    cap: co.limit(),
+                    protocol,
+                }));
                 while samples.front().is_some_and(|(t, _)| now.duration_since(*t) > Duration::from_secs(3)) {
                     samples.pop_front();
                 }
@@ -842,25 +1031,13 @@ pub async fn download(opts: Options) -> anyhow::Result<Report> {
                 if bytes > last_progress.1 {
                     last_progress = (now, bytes);
                     stall_restarts = 0;
-                } else if now.duration_since(last_progress.0) >= opts.stall_timeout && !co.inflight.is_empty() {
+                } else if now.duration_since(last_progress.0) >= spec.stall_timeout && !co.inflight.is_empty() {
                     if stall_restarts >= 3 {
                         // Swift parks the download ("Waiting to retry — no data
-                        // received") and DownloadEngine retries it after 30 s,
-                        // 1 min, 2 min, then every 5 min. Mirror that in-process;
-                        // give up after 6 parks so a dead host still ends.
-                        parks += 1;
-                        if parks > 6 {
-                            break Err(anyhow!("stalled: no data received"));
-                        }
-                        let wait = [30u64, 60, 120, 300][(parks as usize - 1).min(3)];
-                        debug(format_args!("stalled: parked, retrying in {wait}s"));
-                        co.abort_all().await;
-                        ctx.pools.iter().for_each(Pool::reset);
-                        tokio::time::sleep(Duration::from_secs(wait)).await;
-                        stall_restarts = 0;
-                        last_progress.0 = Instant::now();
-                        co.fill_idle_slots().await;
-                        continue;
+                        // received") and DownloadEngine retries it on a backoff.
+                        // That policy belongs to the caller: report and stop.
+                        let _ = events.send(Event::Stalled);
+                        break End::Stalled;
                     }
                     stall_restarts += 1;
                     debug(format_args!("stall restart {stall_restarts}: {} workers in flight", co.inflight.len()));
@@ -875,27 +1052,33 @@ pub async fn download(opts: Options) -> anyhow::Result<Report> {
 
     let final_workers = co.limit();
     co.abort_all().await;
-    result?;
-
-    // FileWriter.close(): synchronize() is fsync(2) (not F_FULLFSYNC).
-    if unsafe { libc::fsync(ctx.file.as_raw_fd()) } != 0 {
-        bail!("fsync: {}", std::io::Error::last_os_error());
+    let pieces = co.piece_states();
+    match end {
+        End::Complete => {
+            // FileWriter.close(): synchronize() is fsync(2) (not F_FULLFSYNC).
+            if unsafe { libc::fsync(ctx.file.as_raw_fd()) } != 0 {
+                let e = std::io::Error::last_os_error();
+                return failed(Fail::new(FailureKind::Disk, format!("fsync: {e}"), None), pieces);
+            }
+            Event::Done {
+                bytes: ctx.total_written.load(Ordering::Relaxed),
+                stats: Stats {
+                    supports_range: pr.ranges,
+                    pieces_planned,
+                    pieces_final: co.pieces.len(),
+                    splits: co.splits,
+                    retries: ctx.retries.load(Ordering::Relaxed),
+                    final_workers,
+                    link_bytes: ctx.links.iter().zip(&ctx.link_bytes).map(|(l, b)| (l.name.clone(), b.load(Ordering::Relaxed))).collect(),
+                    bonded,
+                    protocol: if ctx.pools[0].is_h2() { "h2" } else { "http/1.1" },
+                    throttled: ctx.throttled.load(Ordering::Relaxed),
+                },
+            }
+        }
+        End::Fail(f) => failed(f, pieces),
+        End::Cancelled | End::Stalled => Event::Stopped { pieces },
     }
-    std::fs::rename(&partial, &opts.output)?;
-
-    Ok(Report {
-        bytes: ctx.total_written.load(Ordering::Relaxed),
-        supports_range: pr.ranges,
-        pieces_planned,
-        pieces_final: co.pieces.len(),
-        splits: co.splits,
-        retries: ctx.retries.load(Ordering::Relaxed),
-        final_workers,
-        link_bytes: ctx.links.iter().zip(&ctx.link_bytes).map(|(l, b)| (l.name.clone(), b.load(Ordering::Relaxed))).collect(),
-        bonded,
-        protocol: if ctx.pools[0].is_h2() { "h2" } else { "http/1.1" },
-        throttled: ctx.throttled.load(Ordering::Relaxed),
-    })
 }
 
 fn speed_of(samples: &VecDeque<(Instant, u64)>) -> f64 {

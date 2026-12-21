@@ -9,7 +9,7 @@
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -87,6 +87,10 @@ pub struct ServerConfig {
     /// proof.ovh.net, which allows ~4 per IP.
     pub max_conns: Option<usize>,
     pub over_limit: OverLimit,
+    /// Once this many body bytes have been served in total (all connections),
+    /// every body goes silent: connections stay open, no more bytes. Models a
+    /// dead link or a host that stops sending.
+    pub stall_after: Option<u64>,
 }
 
 /// What a connection beyond `max_conns` gets.
@@ -103,12 +107,14 @@ pub enum OverLimit {
 pub async fn serve(listener: TcpListener, cfg: Arc<ServerConfig>) -> anyhow::Result<()> {
     let conn_counter = Arc::new(AtomicUsize::new(0));
     let open = Arc::new(AtomicUsize::new(0));
+    let served = Arc::new(AtomicU64::new(0));
     loop {
         let (stream, _) = listener.accept().await?;
         let _ = stream.set_nodelay(true);
         let idx = conn_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let rate = if cfg.slow_conn == Some(idx) { Some(cfg.slow_rate) } else { cfg.rate_per_conn };
         let cfg = cfg.clone();
+        let served = served.clone();
         let over = cfg.max_conns.is_some_and(|max| open.load(Ordering::SeqCst) >= max);
         if over && cfg.over_limit == OverLimit::Silent {
             // Hold the socket, never read or answer it, until the client hangs up.
@@ -127,13 +133,14 @@ pub async fn serve(listener: TcpListener, cfg: Arc<ServerConfig>) -> anyhow::Res
         tokio::spawn(async move {
             let svc = hyper::service::service_fn(move |req| {
                 let cfg = cfg.clone();
+                let served = served.clone();
                 async move {
                     if over {
                         let mut r = status(StatusCode::TOO_MANY_REQUESTS);
                         r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
                         return Ok::<_, Infallible>(r);
                     }
-                    handle(req, cfg, rate).await
+                    handle(req, cfg, rate, served).await
                 }
             });
             let _ = hyper::server::conn::http1::Builder::new()
@@ -183,7 +190,7 @@ pub fn parse_range(h: &str, total: u64) -> Option<Result<(u64, u64), ()>> {
     Some(Ok(r))
 }
 
-async fn handle(req: Request<Incoming>, cfg: Arc<ServerConfig>, rate: Option<u64>) -> Result<Response<RespBody>, Infallible> {
+async fn handle(req: Request<Incoming>, cfg: Arc<ServerConfig>, rate: Option<u64>, served: Arc<AtomicU64>) -> Result<Response<RespBody>, Infallible> {
     if !cfg.latency.is_zero() {
         tokio::time::sleep(cfg.latency).await;
     }
@@ -222,7 +229,13 @@ async fn handle(req: Request<Incoming>, cfg: Arc<ServerConfig>, rate: Option<u64
         None => (StatusCode::OK, 0, total),
     };
 
-    let body: RespBody = if is_head { empty() } else { GenBody::new(start, end_excl, rate).boxed() };
+    let body: RespBody = if is_head {
+        empty()
+    } else {
+        let mut b = GenBody::new(start, end_excl, rate);
+        b.stall = cfg.stall_after.map(|limit| (served, limit));
+        b.boxed()
+    };
     let mut resp = Response::new(body);
     *resp.status_mut() = code;
     let h = resp.headers_mut();
@@ -248,11 +261,13 @@ struct GenBody {
     started: Instant,
     sent: u64,
     sleep: Option<Pin<Box<Sleep>>>,
+    /// (bytes served server-wide, limit): past the limit the body goes silent.
+    stall: Option<(Arc<AtomicU64>, u64)>,
 }
 
 impl GenBody {
     fn new(pos: u64, end: u64, rate: Option<u64>) -> Self {
-        GenBody { pos, end, rate, started: Instant::now(), sent: 0, sleep: None }
+        GenBody { pos, end, rate, started: Instant::now(), sent: 0, sleep: None, stall: None }
     }
 }
 
@@ -285,7 +300,15 @@ impl Body for GenBody {
             // ~20 frames per second per connection, 1 KiB..64 KiB each.
             n = ((rate / 20) as usize).clamp(1024, 64 * 1024);
         }
-        let n = n.min((self.end - self.pos) as usize);
+        let mut n = n.min((self.end - self.pos) as usize);
+        if let Some((served, limit)) = &self.stall {
+            let before = served.fetch_add(n as u64, Ordering::SeqCst);
+            if before >= *limit {
+                // Never woken: the connection stays open with no more bytes.
+                return Poll::Pending;
+            }
+            n = n.min((*limit - before) as usize);
+        }
         let data = Bytes::from_static(slice(self.pos, n));
         self.pos += n as u64;
         self.sent += n as u64;

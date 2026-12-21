@@ -24,6 +24,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 use crate::net::HttpMode;
+pub use crate::request::{Credential, Headers};
 
 /// Everything a session needs before it starts.
 #[derive(Debug, Clone)]
@@ -41,7 +42,13 @@ pub struct Spec {
     pub max_attempts: u32,
     /// No bytes for this long restarts every worker (`stallTimeout`, 30 s).
     pub stall_timeout: Duration,
+    /// Used unless `headers` carries a `User-Agent`.
     pub user_agent: String,
+    /// Sent on every request (e.g. Cookie, Referer from the browser).
+    /// `Authorization` and `Cookie` go only to the URL's own origin.
+    pub headers: Headers,
+    /// Basic: sent up front over https, and over http once the server asks.
+    pub credential: Option<Credential>,
     pub http: HttpMode,
     /// Most HTTP/2 connections per link.
     pub h2_conns: usize,
@@ -64,6 +71,8 @@ impl Spec {
             max_attempts: 5,
             stall_timeout: Duration::from_secs(30),
             user_agent: "macget-rs/0.1 (POC)".into(),
+            headers: Headers::default(),
+            credential: None,
             http: HttpMode::Auto,
             h2_conns: 1,
             header_timeout: Duration::from_secs(15),
@@ -158,6 +167,8 @@ pub enum FailureKind {
     HttpStatus,
     /// The server sent a different byte range than requested.
     WrongContentRange,
+    /// The server's TLS certificate was rejected.
+    TlsCertificate,
     /// The file on the server is not the one the resumed bytes came from
     /// (ETag, Last-Modified or size differ, or `If-Range` got a full 200).
     /// Start over without the partial.

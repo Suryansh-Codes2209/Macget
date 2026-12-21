@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use bench_server::{serve, sha256_hex, ServerConfig};
+use bench_server::{serve, sha256_hex, OverLimit, ServerConfig};
 use clap::{Parser, Subcommand};
 
 /// Sizes and rates accept K/M/G suffixes (binary: 1M = 1048576).
@@ -46,6 +46,12 @@ enum Cmd {
         /// Answer HEAD with 405
         #[arg(long)]
         no_head: bool,
+        /// Most connections open at once; extra ones get --over-limit
+        #[arg(long)]
+        max_conns: Option<usize>,
+        /// What an extra connection gets: reject (429) or silent
+        #[arg(long, default_value = "reject")]
+        over_limit: String,
     },
     /// Print the SHA-256 of the generated file of this size
     Sha256 {
@@ -60,7 +66,12 @@ fn main() -> anyhow::Result<()> {
             println!("{}", sha256_hex(size));
             Ok(())
         }
-        Cmd::Serve { bind, port, rate_per_conn, latency_ms, slow_conn, slow_rate, no_head } => {
+        Cmd::Serve { bind, port, rate_per_conn, latency_ms, slow_conn, slow_rate, no_head, max_conns, over_limit } => {
+            let over_limit = match over_limit.as_str() {
+                "reject" => OverLimit::Reject,
+                "silent" => OverLimit::Silent,
+                other => anyhow::bail!("--over-limit must be reject or silent, not {other}"),
+            };
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             rt.block_on(async move {
                 let listener = tokio::net::TcpListener::bind((bind.as_str(), port)).await?;
@@ -73,6 +84,8 @@ fn main() -> anyhow::Result<()> {
                     slow_conn,
                     slow_rate,
                     no_head,
+                    max_conns,
+                    over_limit,
                 };
                 serve(listener, Arc::new(cfg)).await
             })

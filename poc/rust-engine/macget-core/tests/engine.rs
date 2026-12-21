@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bench_server::{hex, ServerConfig};
+use bench_server::{hex, OverLimit, ServerConfig};
 use macget_core::engine::{download, Options};
 use macget_core::net::{connect_tcp, Link};
 use sha2::{Digest, Sha256};
@@ -99,4 +99,59 @@ async fn ip_bound_if_pins_the_socket_to_the_named_interface() {
     let s = connect_tcp(addr, &Link::default_route()).await.unwrap();
     assert_eq!(socket2::SockRef::from(&s).device_index_v4().unwrap(), None);
     assert!(Link::named("definitely-not-an-if0").is_err());
+}
+
+/// proof.ovh.net-style limit: 4 connections, the rest answered 429.
+#[tokio::test(flavor = "multi_thread")]
+async fn throttled_host_drops_to_its_connection_limit() {
+    let cfg = ServerConfig { max_conns: Some(4), rate_per_conn: Some(4 << 20), ..Default::default() };
+    let addr = start(cfg).await;
+    let size = 48 * 1024 * 1024 + 3;
+    let out = tmp("limit429");
+    let mut o = Options::new(format!("http://{addr}/gen/{size}.bin"), &out);
+    o.connections = 16;
+    o.stagger = Duration::from_millis(10);
+    let t = Instant::now();
+    let r = download(o).await.unwrap();
+    assert_eq!(sha_file(&out), bench_server::sha256_hex(size));
+    assert!(r.throttled > 0, "the server must have answered 429");
+    assert!(r.final_workers <= 4, "cap should fall to the limit, got {}", r.final_workers);
+    assert!(r.pieces_final < r.pieces_planned, "unstarted pieces should be merged once throttled");
+    // The ramp (2 → 4 → 8) meets the limit at 8, so most connections never ask.
+    assert!(r.throttled <= 8, "ramp should avoid a burst of 429s, got {}", r.throttled);
+    // 48 MiB at 4 x 4 MiB/s is 3 s; without the cap the 429s retry for much longer.
+    assert!(t.elapsed() < Duration::from_secs(15), "took {:?}", t.elapsed());
+}
+
+/// Connections over the limit are accepted and never answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn silent_connections_time_out_instead_of_hanging() {
+    let cfg = ServerConfig { max_conns: Some(4), over_limit: OverLimit::Silent, rate_per_conn: Some(4 << 20), ..Default::default() };
+    let addr = start(cfg).await;
+    let size = 48 * 1024 * 1024 + 3;
+    let out = tmp("limitsilent");
+    let mut o = Options::new(format!("http://{addr}/gen/{size}.bin"), &out);
+    o.connections = 16;
+    o.stagger = Duration::from_millis(10);
+    o.header_timeout = Duration::from_secs(2);
+    let t = Instant::now();
+    let r = download(o).await.unwrap();
+    assert_eq!(sha_file(&out), bench_server::sha256_hex(size));
+    assert!(t.elapsed() < Duration::from_secs(30), "took {:?}", t.elapsed());
+    assert!(r.retries > 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ramp_reaches_full_concurrency_on_a_willing_host() {
+    let addr = start(ServerConfig { rate_per_conn: Some(2 << 20), ..Default::default() }).await;
+    let size = 160 * 1024 * 1024;
+    let out = tmp("ramp");
+    let mut o = Options::new(format!("http://{addr}/gen/{size}.bin"), &out);
+    o.connections = 16;
+    o.stagger = Duration::from_millis(10);
+    let t = Instant::now();
+    let r = download(o).await.unwrap();
+    assert_eq!(r.final_workers, 16);
+    // 160 MiB at 16 x 2 MiB/s is 5 s; stuck at 2 workers it would be 40 s.
+    assert!(t.elapsed() < Duration::from_secs(9), "took {:?}", t.elapsed());
 }

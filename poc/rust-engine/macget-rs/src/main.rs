@@ -42,6 +42,15 @@ enum Cmd {
         /// Per-worker write buffer in KiB (Swift: 64)
         #[arg(long, default_value_t = 1024)]
         write_buf_kb: usize,
+        /// HTTP versions to offer: auto (h2 + http/1.1 via ALPN) or 1.1
+        #[arg(long, default_value = "auto")]
+        http: String,
+        /// Most HTTP/2 connections; workers become streams spread across them
+        #[arg(long, default_value_t = 1)]
+        h2_conns: usize,
+        /// Open all connections at once instead of ramping 2 → 4 → 8 → 16
+        #[arg(long)]
+        no_ramp: bool,
         /// Print JSON (the only output format; accepted for CLI symmetry)
         #[arg(long)]
         json: bool,
@@ -75,7 +84,7 @@ fn sha256_file(p: &std::path::Path) -> anyhow::Result<String> {
 }
 
 fn main() -> anyhow::Result<()> {
-    let Cmd::Get { url, output, conns, bond, stagger_ms, write_buf_kb, json: _ } = Cli::parse().cmd;
+    let Cmd::Get { url, output, conns, bond, stagger_ms, write_buf_kb, http, h2_conns, no_ramp, json: _ } = Cli::parse().cmd;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
 
     let mut opts = Options::new(url, &output);
@@ -83,6 +92,13 @@ fn main() -> anyhow::Result<()> {
     opts.bond = bond;
     opts.stagger = Duration::from_millis(stagger_ms);
     opts.write_buf = write_buf_kb * 1024;
+    opts.http = match http.as_str() {
+        "auto" | "2" | "h2" => macget_core::net::HttpMode::Auto,
+        "1.1" | "1" | "h1" => macget_core::net::HttpMode::H1,
+        other => anyhow::bail!("--http must be auto or 1.1, not {other}"),
+    };
+    opts.h2_conns = h2_conns;
+    opts.ramp = !no_ramp;
 
     let started = Instant::now();
     let report = rt.block_on(download(opts))?;
@@ -108,6 +124,9 @@ fn main() -> anyhow::Result<()> {
         "splits": report.splits,
         "retries": report.retries,
         "bonded": report.bonded,
+        "protocol": report.protocol,
+        "h2_conns": h2_conns,
+        "throttled": report.throttled,
         "link_bytes": report.link_bytes.iter().map(|(n, b)| serde_json::json!({"link": n, "bytes": b})).collect::<Vec<_>>(),
     });
     println!("{out}");

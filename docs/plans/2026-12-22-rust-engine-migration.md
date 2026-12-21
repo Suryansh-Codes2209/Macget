@@ -154,7 +154,7 @@ command set_connections {n} | set_links {links[]} | cancel
   terminal: done {bytes}  |  stopped {pieces}  |  failed {kind, message, http_status?, pieces}
 ```
 
-`spec` carries: url, headers, user agent, credential (Basic), connections, max attempts, idle timeout, links, and for a resume the known `total`/`etag`/`last_modified` so the probe is skipped (as Swift does today). `failed.kind` is one of `auth_required`, `http_status`, `validator_changed`, `wrong_content_range`, `tls_certificate`, `bad_url`, `disk`, `truncated`, `attempts_exhausted`, `unsupported`, `internal`. PR 3 added `network` (name resolution failed, or the probe got no answer): the app should treat it like Swift's retryable errors, not as a reason to fall back.
+`spec` carries: url, headers, user agent, credential (Basic), connections, max attempts, idle timeout, links, and for a resume the known `total`/`etag`/`last_modified` so the probe is skipped (as Swift does today). `failed.kind` is one of `auth_required`, `http_status`, `validator_changed`, `wrong_content_range`, `tls_certificate`, `bad_url`, `disk`, `truncated`, `attempts_exhausted`, `unsupported`, `internal`. PR 3 added `network` (name resolution failed, or the probe got no answer): the app should treat it like Swift's retryable errors, not as a reason to fall back. PR 4 added `partial_mismatch` (the resume table or the partial file doesn't fit): start over without the partial, as for `validator_changed`.
 
 Secrets (Cookie, Authorization, password) cross only in the in-memory spec. Rust must never log header values.
 

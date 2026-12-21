@@ -10,7 +10,7 @@
 //! ```text
 //! Session::start(spec)          -> probing
 //!   Event::Probed                (then waits for a command)
-//! Command::Begin { partial_path, initial_cap }
+//! Command::Begin { partial_path, initial_cap, resume }
 //!   Event::Progress              every 250 ms
 //!   Event::CapLearned            when demotion or throttling lowers the cap
 //!   Event::Stalled               after 3 stall restarts (then Stopped)
@@ -76,12 +76,25 @@ impl Spec {
 /// What the caller tells a running session.
 #[derive(Debug, Clone)]
 pub enum Command {
-    /// Start transferring into `partial_path` (created and sized by the
-    /// session). `initial_cap` limits workers from the start, e.g. a cap the
-    /// app learned for this host earlier.
-    Begin { partial_path: PathBuf, initial_cap: Option<usize> },
+    /// Start transferring into `partial_path`. Without `resume` the session
+    /// creates (or truncates) and sizes it; with `resume` it keeps the bytes
+    /// the piece table says are there. `initial_cap` limits workers from the
+    /// start, e.g. a cap the app learned for this host earlier.
+    Begin { partial_path: PathBuf, initial_cap: Option<usize>, resume: Option<Resume> },
     /// Stop as soon as possible; the session ends with `Stopped`.
     Cancel,
+}
+
+/// What a previous run left on disk, from its `Stopped` or `Failed` event
+/// (or the app's persisted pieces), plus the validators it ran against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resume {
+    /// Must tile `[0, total)` in order, each `written` within its piece.
+    pub pieces: Vec<PieceState>,
+    /// The `Probed::etag` of the run that wrote these bytes.
+    pub etag: Option<String>,
+    /// The `Probed::last_modified` of that run.
+    pub last_modified: Option<String>,
 }
 
 /// The server's answer to the probe.
@@ -91,6 +104,10 @@ pub struct Probed {
     pub total: Option<u64>,
     pub ranges: bool,
     pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    /// Raw header, for the caller's filename logic.
+    pub content_disposition: Option<String>,
+    pub content_type: Option<String>,
     /// "h2" or "http/1.1".
     pub protocol: &'static str,
 }
@@ -141,6 +158,13 @@ pub enum FailureKind {
     HttpStatus,
     /// The server sent a different byte range than requested.
     WrongContentRange,
+    /// The file on the server is not the one the resumed bytes came from
+    /// (ETag, Last-Modified or size differ, or `If-Range` got a full 200).
+    /// Start over without the partial.
+    ValidatorChanged,
+    /// The resume table doesn't fit the partial file (wrong size, gaps,
+    /// overlaps). Start over without it.
+    PartialMismatch,
     BadUrl,
     /// Name resolution, or the probe could not reach the server.
     Network,
@@ -219,8 +243,8 @@ impl Session {
     }
 
     /// Sends `Command::Begin`. Ignored unless the session is waiting after `Probed`.
-    pub fn begin(&self, partial_path: impl Into<PathBuf>, initial_cap: Option<usize>) {
-        let _ = self.commands.send(Command::Begin { partial_path: partial_path.into(), initial_cap });
+    pub fn begin(&self, partial_path: impl Into<PathBuf>, initial_cap: Option<usize>, resume: Option<Resume>) {
+        let _ = self.commands.send(Command::Begin { partial_path: partial_path.into(), initial_cap, resume });
     }
 
     pub fn cancel(&self) {

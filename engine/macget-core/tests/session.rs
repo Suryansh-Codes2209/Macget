@@ -69,7 +69,7 @@ async fn events_run_probed_progress_done_and_the_partial_is_left_in_place() {
     let p = path.clone();
     let (seen, terminal) = drain(s, move |ev, s| {
         if let Event::Probed(_) = ev {
-            s.begin(&p, None);
+            s.begin(&p, None, None);
         }
     })
     .await;
@@ -96,7 +96,7 @@ async fn cancel_mid_download_stops_with_pieces_that_match_the_file() {
     let p = path.clone();
     let mut cancelled = false;
     let (_, terminal) = drain(s, move |ev, s| match ev {
-        Event::Probed(_) => s.begin(&p, None),
+        Event::Probed(_) => s.begin(&p, None, None),
         Event::Progress(pr) if !cancelled && pr.bytes >= size / 4 => {
             cancelled = true;
             s.cancel();
@@ -130,7 +130,7 @@ async fn a_silent_host_ends_in_stalled_then_stopped() {
     let p = path.clone();
     let (seen, terminal) = drain(s, move |ev, s| {
         if let Event::Probed(_) = ev {
-            s.begin(&p, None);
+            s.begin(&p, None, None);
         }
     })
     .await;
@@ -186,7 +186,7 @@ async fn initial_cap_limits_workers_from_the_start() {
     let p = path.clone();
     let mut most = 0;
     let (_, terminal) = drain(s, |ev, s| match ev {
-        Event::Probed(_) => s.begin(&p, Some(2)),
+        Event::Probed(_) => s.begin(&p, Some(2), None),
         Event::Progress(pr) => {
             assert!(pr.workers <= 2 && pr.cap <= 2, "cap 2 exceeded: {} workers, cap {}", pr.workers, pr.cap);
             most = most.max(pr.workers);

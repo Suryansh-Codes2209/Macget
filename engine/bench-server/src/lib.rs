@@ -91,6 +91,14 @@ pub struct ServerConfig {
     /// every body goes silent: connections stay open, no more bytes. Models a
     /// dead link or a host that stops sending.
     pub stall_after: Option<u64>,
+    /// After this many GET requests (server-wide) the ETag changes, as if the
+    /// file were replaced. Content stays the same; `If-Range` with the old
+    /// ETag then gets a full 200.
+    pub etag_change_after: Option<usize>,
+    /// Body bytes served so far, server-wide. Shared so tests can read it.
+    pub served_bytes: Arc<AtomicU64>,
+    /// GET requests answered so far, server-wide.
+    pub get_requests: Arc<AtomicUsize>,
 }
 
 /// What a connection beyond `max_conns` gets.
@@ -107,14 +115,12 @@ pub enum OverLimit {
 pub async fn serve(listener: TcpListener, cfg: Arc<ServerConfig>) -> anyhow::Result<()> {
     let conn_counter = Arc::new(AtomicUsize::new(0));
     let open = Arc::new(AtomicUsize::new(0));
-    let served = Arc::new(AtomicU64::new(0));
     loop {
         let (stream, _) = listener.accept().await?;
         let _ = stream.set_nodelay(true);
         let idx = conn_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let rate = if cfg.slow_conn == Some(idx) { Some(cfg.slow_rate) } else { cfg.rate_per_conn };
         let cfg = cfg.clone();
-        let served = served.clone();
         let over = cfg.max_conns.is_some_and(|max| open.load(Ordering::SeqCst) >= max);
         if over && cfg.over_limit == OverLimit::Silent {
             // Hold the socket, never read or answer it, until the client hangs up.
@@ -133,14 +139,13 @@ pub async fn serve(listener: TcpListener, cfg: Arc<ServerConfig>) -> anyhow::Res
         tokio::spawn(async move {
             let svc = hyper::service::service_fn(move |req| {
                 let cfg = cfg.clone();
-                let served = served.clone();
                 async move {
                     if over {
                         let mut r = status(StatusCode::TOO_MANY_REQUESTS);
                         r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
                         return Ok::<_, Infallible>(r);
                     }
-                    handle(req, cfg, rate, served).await
+                    handle(req, cfg, rate).await
                 }
             });
             let _ = hyper::server::conn::http1::Builder::new()
@@ -190,7 +195,7 @@ pub fn parse_range(h: &str, total: u64) -> Option<Result<(u64, u64), ()>> {
     Some(Ok(r))
 }
 
-async fn handle(req: Request<Incoming>, cfg: Arc<ServerConfig>, rate: Option<u64>, served: Arc<AtomicU64>) -> Result<Response<RespBody>, Infallible> {
+async fn handle(req: Request<Incoming>, cfg: Arc<ServerConfig>, rate: Option<u64>) -> Result<Response<RespBody>, Infallible> {
     if !cfg.latency.is_zero() {
         tokio::time::sleep(cfg.latency).await;
     }
@@ -198,8 +203,10 @@ async fn handle(req: Request<Incoming>, cfg: Arc<ServerConfig>, rate: Option<u64
     let Some(total) = path.strip_prefix("/gen/").and_then(|p| p.trim_end_matches(".bin").parse::<u64>().ok()) else {
         return Ok(status(StatusCode::NOT_FOUND));
     };
-    let etag = format!("\"gen-{total}\"");
     let is_head = req.method() == Method::HEAD;
+    let gets_before = if req.method() == Method::GET { cfg.get_requests.fetch_add(1, Ordering::SeqCst) } else { cfg.get_requests.load(Ordering::SeqCst) };
+    let changed = cfg.etag_change_after.is_some_and(|n| gets_before >= n);
+    let etag = if changed { format!("\"gen-{total}-v2\"") } else { format!("\"gen-{total}\"") };
     if is_head && cfg.no_head {
         return Ok(status(StatusCode::METHOD_NOT_ALLOWED));
     }
@@ -232,8 +239,8 @@ async fn handle(req: Request<Incoming>, cfg: Arc<ServerConfig>, rate: Option<u64
     let body: RespBody = if is_head {
         empty()
     } else {
-        let mut b = GenBody::new(start, end_excl, rate);
-        b.stall = cfg.stall_after.map(|limit| (served, limit));
+        let mut b = GenBody::new(start, end_excl, rate, cfg.served_bytes.clone());
+        b.stall_after = cfg.stall_after;
         b.boxed()
     };
     let mut resp = Response::new(body);
@@ -261,13 +268,15 @@ struct GenBody {
     started: Instant,
     sent: u64,
     sleep: Option<Pin<Box<Sleep>>>,
-    /// (bytes served server-wide, limit): past the limit the body goes silent.
-    stall: Option<(Arc<AtomicU64>, u64)>,
+    /// Bytes served server-wide.
+    served: Arc<AtomicU64>,
+    /// Past this many server-wide bytes the body goes silent.
+    stall_after: Option<u64>,
 }
 
 impl GenBody {
-    fn new(pos: u64, end: u64, rate: Option<u64>) -> Self {
-        GenBody { pos, end, rate, started: Instant::now(), sent: 0, sleep: None, stall: None }
+    fn new(pos: u64, end: u64, rate: Option<u64>, served: Arc<AtomicU64>) -> Self {
+        GenBody { pos, end, rate, started: Instant::now(), sent: 0, sleep: None, served, stall_after: None }
     }
 }
 
@@ -301,14 +310,15 @@ impl Body for GenBody {
             n = ((rate / 20) as usize).clamp(1024, 64 * 1024);
         }
         let mut n = n.min((self.end - self.pos) as usize);
-        if let Some((served, limit)) = &self.stall {
-            let before = served.fetch_add(n as u64, Ordering::SeqCst);
-            if before >= *limit {
+        if let Some(limit) = self.stall_after {
+            let before = self.served.load(Ordering::SeqCst);
+            if before >= limit {
                 // Never woken: the connection stays open with no more bytes.
                 return Poll::Pending;
             }
-            n = n.min((*limit - before) as usize);
+            n = n.min((limit - before) as usize);
         }
+        self.served.fetch_add(n as u64, Ordering::SeqCst);
         let data = Bytes::from_static(slice(self.pos, n));
         self.pos += n as u64;
         self.sent += n as u64;

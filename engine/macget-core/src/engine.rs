@@ -23,7 +23,7 @@ use tokio::task::JoinHandle;
 
 use crate::net::{self, HttpMode, Link, Pool, Sender, Target};
 use crate::plan::{self, Span};
-use crate::session::{CapReason, Command, Event, FailureKind, PieceState, Probed, Progress, Session, Spec, Stats};
+use crate::session::{CapReason, Command, Event, FailureKind, PieceState, Probed, Progress, Resume, Session, Spec, Stats};
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -123,7 +123,9 @@ struct Ctx {
     links: Vec<Link>,
     pools: Vec<Pool>,
     file: std::fs::File,
-    etag: Option<String>,
+    /// Sent as `If-Range`: a strong ETag, else Last-Modified (`If-Range`
+    /// can't carry a weak ETag). From the resumed run when resuming.
+    validator: Option<String>,
     ranged: bool,
     write_buf: usize,
     max_attempts: u32,
@@ -225,6 +227,30 @@ pub struct ProbeResult {
     pub total: Option<u64>,
     pub ranges: bool,
     pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub content_disposition: Option<String>,
+    pub content_type: Option<String>,
+}
+
+impl ProbeResult {
+    fn from_headers(h: &hyper::HeaderMap, total: Option<u64>, ranges: bool) -> Self {
+        ProbeResult {
+            total,
+            ranges,
+            etag: header_str(h, header::ETAG),
+            last_modified: header_str(h, header::LAST_MODIFIED),
+            content_disposition: header_str(h, header::CONTENT_DISPOSITION),
+            content_type: header_str(h, header::CONTENT_TYPE),
+        }
+    }
+}
+
+/// The `If-Range` value for these validators.
+fn if_range_validator(etag: Option<&str>, last_modified: Option<&str>) -> Option<String> {
+    match etag {
+        Some(e) if !e.starts_with("W/") => Some(e.to_string()),
+        _ => last_modified.map(str::to_string),
+    }
 }
 
 fn header_str(h: &hyper::HeaderMap, name: header::HeaderName) -> Option<String> {
@@ -265,10 +291,10 @@ pub async fn probe(target: &Target, addrs: &[SocketAddr], link: &Link, pool: &Po
         let h = resp.headers();
         let total = header_str(h, header::CONTENT_LENGTH).and_then(|v| v.parse().ok());
         let ranges = header_str(h, header::ACCEPT_RANGES).map(|v| v.eq_ignore_ascii_case("bytes")).unwrap_or(false);
-        let etag = header_str(h, header::ETAG);
+        let r = ProbeResult::from_headers(h, total, ranges);
         drop(resp);
         pool.put(s);
-        Ok::<_, anyhow::Error>(ProbeResult { total, ranges, etag })
+        Ok::<_, anyhow::Error>(r)
     };
     match head.await {
         Ok(r) => return Ok(r),
@@ -289,13 +315,12 @@ pub async fn probe(target: &Target, addrs: &[SocketAddr], link: &Link, pool: &Po
         let resp = s.send_request(req).await?;
         let st = resp.status();
         let h = resp.headers();
-        let etag = header_str(h, header::ETAG);
         Ok::<_, anyhow::Error>(if st == StatusCode::PARTIAL_CONTENT {
             let total = header_str(h, header::CONTENT_RANGE).and_then(|cr| cr.rsplit('/').next().and_then(|t| t.parse().ok()));
-            Ok(ProbeResult { total, ranges: true, etag })
+            Ok(ProbeResult::from_headers(h, total, true))
         } else if st.is_success() {
             let total = header_str(h, header::CONTENT_LENGTH).and_then(|v| v.parse().ok());
-            Ok(ProbeResult { total, ranges: false, etag })
+            Ok(ProbeResult::from_headers(h, total, false))
         } else {
             Err(Fail::status(st.as_u16()))
         })
@@ -350,8 +375,8 @@ async fn exchange(ctx: &Ctx, link: usize, sender: &mut Sender, offset: u64, end:
     let mut rb = request(&ctx.target, &ctx.user_agent, Method::GET, sender.is_h2());
     if ctx.ranged {
         rb = rb.header(header::RANGE, format!("bytes={offset}-{end}"));
-        if let Some(etag) = &ctx.etag {
-            rb = rb.header(header::IF_RANGE, etag.as_str());
+        if let Some(v) = &ctx.validator {
+            rb = rb.header(header::IF_RANGE, v.as_str());
         }
     }
     let req = rb.body(Empty::<Bytes>::new()).map_err(|e| Fatal(Fail::new(FailureKind::Internal, format!("request: {e}"), None)))?;
@@ -364,7 +389,12 @@ async fn exchange(ctx: &Ctx, link: usize, sender: &mut Sender, offset: u64, end:
     let st = resp.status().as_u16();
     if ctx.ranged {
         if st == 200 {
-            return Err(Fatal(Fail::new(FailureKind::HttpStatus, "server refused Range (HTTP 200)", Some(200))));
+            // With If-Range, a full 200 means the validator no longer matches.
+            return Err(Fatal(if ctx.validator.is_some() {
+                Fail::new(FailureKind::ValidatorChanged, "the file changed on the server (If-Range answered 200)", Some(200))
+            } else {
+                Fail::new(FailureKind::HttpStatus, "server refused Range (HTTP 200)", Some(200))
+            }));
         }
         if st == 206 {
             let expected = format!("bytes {offset}-{end}/");
@@ -744,7 +774,7 @@ pub async fn download(opts: Options) -> anyhow::Result<Report> {
     let mut stalled = false;
     while let Some(ev) = session.next_event().await {
         match ev {
-            Event::Probed(_) => session.begin(&partial, None),
+            Event::Probed(_) => session.begin(&partial, None, None),
             Event::Stalled => stalled = true,
             Event::Done { bytes, stats } => {
                 std::fs::rename(&partial, &opts.output)?;
@@ -769,6 +799,30 @@ pub async fn download(opts: Options) -> anyhow::Result<Report> {
         }
     }
     bail!("session ended without a result")
+}
+
+/// A resume may only continue the same file, from a table that fits it.
+fn check_resume(r: &Resume, pr: &ProbeResult, total: u64) -> Result<(), Fail> {
+    let changed = |what: &str| Fail::new(FailureKind::ValidatorChanged, format!("the file changed on the server ({what})"), None);
+    if r.etag.is_some() && r.etag != pr.etag {
+        return Err(changed("ETag"));
+    }
+    if r.etag.is_none() && r.last_modified.is_some() && r.last_modified != pr.last_modified {
+        return Err(changed("Last-Modified"));
+    }
+    let mismatch = |m: String| Fail::new(FailureKind::PartialMismatch, m, None);
+    let Some(last) = r.pieces.last() else { return Err(mismatch("empty piece table".into())) };
+    if last.end + 1 != total {
+        return Err(changed(&format!("size {total}, resumed pieces cover {}", last.end + 1)));
+    }
+    let mut next = 0;
+    for p in &r.pieces {
+        if p.start != next || p.end < p.start || p.written > p.end - p.start + 1 {
+            return Err(mismatch(format!("piece {} ({}-{}, {} written) doesn't fit at offset {next}", p.id, p.start, p.end, p.written)));
+        }
+        next = p.end + 1;
+    }
+    Ok(())
 }
 
 /// How the transfer loop ended.
@@ -837,37 +891,92 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
         Err(_) => return failed(Fail::new(FailureKind::Network, format!("probe: no answer in {probe_deadline:?}"), None), Vec::new()),
     };
     let protocol = if pools[0].is_h2() { "h2" } else { "http/1.1" };
-    let _ = events.send(Event::Probed(Probed { total: pr.total, ranges: pr.ranges, etag: pr.etag.clone(), protocol }));
+    let _ = events.send(Event::Probed(Probed {
+        total: pr.total,
+        ranges: pr.ranges,
+        etag: pr.etag.clone(),
+        last_modified: pr.last_modified.clone(),
+        content_disposition: pr.content_disposition.clone(),
+        content_type: pr.content_type.clone(),
+        protocol,
+    }));
 
-    let (partial, initial_cap) = match cmds.recv().await {
-        Some(Command::Begin { partial_path, initial_cap }) => (partial_path, initial_cap),
+    let (partial, initial_cap, resume) = match cmds.recv().await {
+        Some(Command::Begin { partial_path, initial_cap, resume }) => (partial_path, initial_cap, resume),
         Some(Command::Cancel) | None => return Event::Stopped { pieces: Vec::new() },
     };
     let Some(total) = pr.total else {
         return failed(Fail::new(FailureKind::Unsupported, "server did not report a size", None), Vec::new());
     };
 
-    // ChunkPlanner.plan with the 8 MB target for range-capable downloads.
-    let mut next_id = 0u64;
-    let mut ids = || {
-        next_id += 1;
-        next_id
+    // A No-Range server can't continue from an offset: start over.
+    let resume = match resume {
+        Some(_) if !pr.ranges => {
+            debug(format_args!("resume ignored: the server doesn't support Range"));
+            None
+        }
+        r => r,
     };
-    let spans = if pr.ranges {
-        plan::plan(total, threads, Some(plan::TARGET_PIECE_BYTES), &mut ids)
-    } else {
-        plan::plan(total, 1, None, &mut ids)
+    if let Some(r) = &resume {
+        if let Err(f) = check_resume(r, &pr, total) {
+            return failed(f, Vec::new());
+        }
+    }
+
+    // Pieces: the resumed table, or ChunkPlanner.plan with the 8 MB target.
+    let mut next_id = 0u64;
+    let spans: Vec<Span> = match &resume {
+        Some(r) => {
+            next_id = r.pieces.iter().map(|p| p.id).max().unwrap_or(0);
+            r.pieces.iter().map(|p| Span { id: p.id, start: p.start, end: p.end, written: p.written }).collect()
+        }
+        None => {
+            let mut ids = || {
+                next_id += 1;
+                next_id
+            };
+            if pr.ranges {
+                plan::plan(total, threads, Some(plan::TARGET_PIECE_BYTES), &mut ids)
+            } else {
+                plan::plan(total, 1, None, &mut ids)
+            }
+        }
     };
 
-    // FileWriter: create the partial and size it (sparse on APFS).
+    // FileWriter: create the partial and size it (sparse on APFS), or open
+    // the resumed one as it is.
     let disk = |what: &str, e: std::io::Error| failed(Fail::new(FailureKind::Disk, format!("{what} {}: {e}", partial.display()), None), Vec::new());
-    let file = match std::fs::OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&partial) {
-        Ok(f) => f,
-        Err(e) => return disk("open", e),
+    let file = if resume.is_some() {
+        let file = match std::fs::OpenOptions::new().read(true).write(true).open(&partial) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return failed(Fail::new(FailureKind::PartialMismatch, format!("no partial at {}", partial.display()), None), Vec::new());
+            }
+            Err(e) => return disk("open", e),
+        };
+        match file.metadata() {
+            Ok(m) if m.len() == total => file,
+            Ok(m) => {
+                let msg = format!("partial is {} bytes, expected {total}", m.len());
+                return failed(Fail::new(FailureKind::PartialMismatch, msg, None), Vec::new());
+            }
+            Err(e) => return disk("stat", e),
+        }
+    } else {
+        let file = match std::fs::OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&partial) {
+            Ok(f) => f,
+            Err(e) => return disk("open", e),
+        };
+        if let Err(e) = file.set_len(total) {
+            return disk("size", e);
+        }
+        file
     };
-    if let Err(e) = file.set_len(total) {
-        return disk("size", e);
-    }
+    let validator = match &resume {
+        Some(r) => if_range_validator(r.etag.as_deref(), r.last_modified.as_deref()),
+        None => if_range_validator(pr.etag.as_deref(), pr.last_modified.as_deref()),
+    };
+    let already: u64 = spans.iter().map(|s| s.written).sum();
 
     let ctx = Arc::new(Ctx {
         target,
@@ -876,7 +985,7 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
         links,
         pools,
         file,
-        etag: pr.etag.clone(),
+        validator,
         ranged: pr.ranges,
         write_buf: spec.write_buf.max(16 * 1024),
         max_attempts: spec.max_attempts.max(1),
@@ -884,7 +993,7 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
         http: spec.http,
         header_timeout: spec.header_timeout,
         idle_timeout: spec.idle_timeout,
-        total_written: AtomicU64::new(0),
+        total_written: AtomicU64::new(already),
         retries: AtomicU64::new(0),
         throttled: AtomicU64::new(0),
         streaming: AtomicU64::new(0),
@@ -898,7 +1007,7 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
         ctx: ctx.clone(),
         pieces: spans
             .into_iter()
-            .map(|s| Piece { id: s.id, start: s.start, end: s.end, written: Arc::new(AtomicU64::new(0)), attempts: 0 })
+            .map(|s| Piece { id: s.id, start: s.start, end: s.end, written: Arc::new(AtomicU64::new(s.written)), attempts: 0 })
             .collect(),
         inflight: HashMap::new(),
         tx,
@@ -917,7 +1026,7 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut samples: VecDeque<(Instant, u64)> = VecDeque::new();
     let mut rapid_failures: VecDeque<Instant> = VecDeque::new();
-    let mut last_progress = (Instant::now(), 0u64);
+    let mut last_progress = (Instant::now(), already);
     let mut stall_restarts = 0u32;
     let mut ticks = 0u64;
 

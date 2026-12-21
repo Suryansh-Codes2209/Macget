@@ -238,7 +238,7 @@ where
     Ok(Conn::H2(sender))
 }
 
-const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Connections for one link.
 ///

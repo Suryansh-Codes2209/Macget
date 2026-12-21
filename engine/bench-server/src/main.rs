@@ -52,6 +52,9 @@ enum Cmd {
         /// What an extra connection gets: reject (429) or silent
         #[arg(long, default_value = "reject")]
         over_limit: String,
+        /// Go silent after this many body bytes in total (e.g. 4M)
+        #[arg(long, value_parser = parse_size)]
+        stall_after: Option<u64>,
     },
     /// Print the SHA-256 of the generated file of this size
     Sha256 {
@@ -66,7 +69,7 @@ fn main() -> anyhow::Result<()> {
             println!("{}", sha256_hex(size));
             Ok(())
         }
-        Cmd::Serve { bind, port, rate_per_conn, latency_ms, slow_conn, slow_rate, no_head, max_conns, over_limit } => {
+        Cmd::Serve { bind, port, rate_per_conn, latency_ms, slow_conn, slow_rate, no_head, max_conns, over_limit, stall_after } => {
             let over_limit = match over_limit.as_str() {
                 "reject" => OverLimit::Reject,
                 "silent" => OverLimit::Silent,
@@ -86,6 +89,7 @@ fn main() -> anyhow::Result<()> {
                     no_head,
                     max_conns,
                     over_limit,
+                    stall_after,
                 };
                 serve(listener, Arc::new(cfg)).await
             })

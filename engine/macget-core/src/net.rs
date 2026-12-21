@@ -181,25 +181,54 @@ pub enum Conn {
     H2(http2::SendRequest<Empty<Bytes>>),
 }
 
-/// Opens a connection over `link` (HTTP/2 when ALPN says so) and spawns its driver task.
-pub async fn connect(target: &Target, addrs: &[SocketAddr], link: &Link, mode: HttpMode) -> anyhow::Result<Conn> {
+/// How long one address gets before the next one is tried alongside it.
+pub const ADDRESS_STAGGER: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// TCP to the first of `addrs` that answers. Addresses start
+/// [`ADDRESS_STAGGER`] apart (sooner when one fails), and the attempts race,
+/// so one blackholed address (a dead IPv6 route, a stale DNS answer) costs a
+/// quarter second instead of the whole connect timeout. The caller bounds the
+/// total time.
+pub async fn connect_any(addrs: &[SocketAddr], link: &Link) -> anyhow::Result<tokio::net::TcpStream> {
+    let mut racing = tokio::task::JoinSet::new();
+    let mut next = 0;
     let mut last_err = None;
-    for addr in addrs {
-        match connect_tcp(*addr, link).await {
-            Ok(tcp) => {
-                if !target.tls {
-                    return handshake_h1(tcp).await;
-                }
-                let connector = tokio_rustls::TlsConnector::from(tls_config(mode)?);
-                let name = rustls::pki_types::ServerName::try_from(target.host.clone())?;
-                let tls = connector.connect(name, tcp).await?;
-                let h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
-                return if h2 { handshake_h2(tls).await } else { handshake_h1(tls).await };
-            }
-            Err(e) => last_err = Some(e),
+    loop {
+        if next < addrs.len() {
+            let (addr, link) = (addrs[next], link.clone());
+            racing.spawn(async move { connect_tcp(addr, &link).await });
+            next += 1;
+        }
+        if racing.is_empty() {
+            return Err(last_err.unwrap_or_else(|| anyhow!("no addresses")));
+        }
+        tokio::select! {
+            Some(r) = racing.join_next() => match r {
+                // Dropping the set aborts the attempts still racing.
+                Ok(Ok(tcp)) => return Ok(tcp),
+                Ok(Err(e)) => last_err = Some(e),
+                Err(e) => last_err = Some(anyhow!("connect task: {e}")),
+            },
+            _ = tokio::time::sleep(ADDRESS_STAGGER), if next < addrs.len() => {}
         }
     }
-    Err(last_err.unwrap_or_else(|| anyhow!("no addresses")))
+}
+
+/// Opens a connection over `link` (HTTP/2 when ALPN says so) and spawns its driver task.
+pub async fn connect(target: &Target, addrs: &[SocketAddr], link: &Link, mode: HttpMode) -> anyhow::Result<Conn> {
+    let tcp = connect_any(addrs, link).await?;
+    if !target.tls {
+        return handshake_h1(tcp).await;
+    }
+    let connector = tokio_rustls::TlsConnector::from(tls_config(mode)?);
+    let name = rustls::pki_types::ServerName::try_from(target.host.clone())?;
+    let tls = connector.connect(name, tcp).await?;
+    let h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
+    if h2 {
+        handshake_h2(tls).await
+    } else {
+        handshake_h1(tls).await
+    }
 }
 
 async fn handshake_h1<T>(io: T) -> anyhow::Result<Conn>

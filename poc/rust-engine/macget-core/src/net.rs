@@ -1,10 +1,13 @@
 //! Connections: DNS → TCP (optionally pinned to an interface with
 //! `IP_BOUND_IF` / `IPV6_BOUND_IF`) → optional TLS (rustls with the platform
-//! verifier, i.e. the macOS system trust store) → hyper HTTP/1.1.
+//! verifier, i.e. the macOS system trust store) → hyper HTTP/1.1 or HTTP/2.
 //!
-//! HTTP/1.1 only, on purpose: one worker = one TCP connection, the same model
-//! aria2 and curl use. (URLSession may multiplex workers over HTTP/2 or try
-//! HTTP/3 — see the benchmark README's fairness notes.)
+//! The protocol is picked by TLS ALPN ([`HttpMode::Auto`]). On HTTP/1.1 one
+//! worker is one TCP connection, as with aria2 and curl. On HTTP/2 workers are
+//! streams multiplexed over a few shared connections (see [`Pool`]), which is
+//! what URLSession does and what keeps hosts with a per-IP connection limit
+//! (proof.ovh.net answers 429 beyond ~4) happy. Plain `http://` is always
+//! HTTP/1.1: there is no h2c.
 
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
@@ -13,13 +16,57 @@ use std::sync::{Arc, Mutex, OnceLock};
 use anyhow::{anyhow, bail, Context as _};
 use bytes::Bytes;
 use http_body_util::Empty;
-use hyper::client::conn::http1::SendRequest;
-use hyper::Uri;
-use hyper_util::rt::TokioIo;
+use hyper::body::Incoming;
+use hyper::client::conn::{http1, http2};
+use hyper::{Request, Response, Uri};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpSocket;
 
-pub type Sender = SendRequest<Empty<Bytes>>;
+/// Which HTTP versions to offer in ALPN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpMode {
+    /// Offer `h2` and `http/1.1`; the server picks.
+    Auto,
+    /// Offer `http/1.1` only (the 2026-12-08 POC behaviour).
+    H1,
+}
+
+/// A ready-to-use request sender on one connection.
+///
+/// `H2` is a clone of a shared connection's sender plus a lease: the pool
+/// counts outstanding leases to know how many streams a connection carries.
+pub enum Sender {
+    H1(http1::SendRequest<Empty<Bytes>>),
+    H2 { tx: http2::SendRequest<Empty<Bytes>>, _lease: Arc<()> },
+}
+
+impl Sender {
+    pub fn is_h2(&self) -> bool {
+        matches!(self, Sender::H2 { .. })
+    }
+
+    pub fn is_closed(&self) -> bool {
+        match self {
+            Sender::H1(s) => s.is_closed(),
+            Sender::H2 { tx, .. } => tx.is_closed(),
+        }
+    }
+
+    pub async fn ready(&mut self) -> hyper::Result<()> {
+        match self {
+            Sender::H1(s) => s.ready().await,
+            Sender::H2 { tx, .. } => tx.ready().await,
+        }
+    }
+
+    pub async fn send_request(&mut self, req: Request<Empty<Bytes>>) -> hyper::Result<Response<Incoming>> {
+        match self {
+            Sender::H1(s) => s.send_request(req).await,
+            Sender::H2 { tx, .. } => tx.send_request(req).await,
+        }
+    }
+}
 
 /// A network link a connection may be pinned to.
 #[derive(Debug, Clone)]
@@ -69,24 +116,32 @@ impl Target {
         self.uri.authority().map(|a| a.to_string()).unwrap_or_else(|| self.host.clone())
     }
 
+    /// The full URI (HTTP/2 requests carry `:scheme` and `:authority`).
+    pub fn absolute(&self) -> String {
+        self.uri.to_string()
+    }
+
     pub fn path_and_query(&self) -> String {
         self.uri.path_and_query().map(|p| p.to_string()).unwrap_or_else(|| "/".into())
     }
 }
 
-fn tls_config() -> anyhow::Result<Arc<rustls::ClientConfig>> {
-    static CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    if let Some(c) = CFG.get() {
-        return Ok(c.clone());
+fn tls_config(mode: HttpMode) -> anyhow::Result<Arc<rustls::ClientConfig>> {
+    static CFG: OnceLock<[Arc<rustls::ClientConfig>; 2]> = OnceLock::new();
+    if CFG.get().is_none() {
+        // ring is deprecated in favour of aws-lc-rs in recent rustls; kept for a
+        // dependency-light build. Both use the ARMv8 AES/PMULL instructions.
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        use rustls_platform_verifier::ConfigVerifierExt;
+        let mut auto = rustls::ClientConfig::with_platform_verifier()?;
+        auto.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let mut h1 = rustls::ClientConfig::with_platform_verifier()?;
+        h1.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let _ = CFG.set([Arc::new(auto), Arc::new(h1)]);
     }
-    // ring is deprecated in favour of aws-lc-rs in recent rustls; kept for a
-    // dependency-light build. Both use the ARMv8 AES/PMULL instructions.
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    use rustls_platform_verifier::ConfigVerifierExt;
-    let mut cfg = rustls::ClientConfig::with_platform_verifier()?;
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(CFG.get_or_init(|| Arc::new(cfg)).clone())
+    let cfgs = CFG.get().unwrap();
+    Ok(cfgs[if mode == HttpMode::Auto { 0 } else { 1 }].clone())
 }
 
 /// Resolves the target, preferring IPv4 (matches what a v4-bound interface can reach).
@@ -120,20 +175,26 @@ pub async fn connect_tcp(addr: SocketAddr, link: &Link) -> anyhow::Result<tokio:
     Ok(stream)
 }
 
-/// Opens an HTTP/1.1 connection over `link` and spawns its driver task.
-pub async fn connect(target: &Target, addrs: &[SocketAddr], link: &Link) -> anyhow::Result<Sender> {
+/// A freshly opened connection.
+pub enum Conn {
+    H1(http1::SendRequest<Empty<Bytes>>),
+    H2(http2::SendRequest<Empty<Bytes>>),
+}
+
+/// Opens a connection over `link` (HTTP/2 when ALPN says so) and spawns its driver task.
+pub async fn connect(target: &Target, addrs: &[SocketAddr], link: &Link, mode: HttpMode) -> anyhow::Result<Conn> {
     let mut last_err = None;
     for addr in addrs {
         match connect_tcp(*addr, link).await {
             Ok(tcp) => {
-                return if target.tls {
-                    let connector = tokio_rustls::TlsConnector::from(tls_config()?);
-                    let name = rustls::pki_types::ServerName::try_from(target.host.clone())?;
-                    let tls = connector.connect(name, tcp).await?;
-                    handshake(tls).await
-                } else {
-                    handshake(tcp).await
-                };
+                if !target.tls {
+                    return handshake_h1(tcp).await;
+                }
+                let connector = tokio_rustls::TlsConnector::from(tls_config(mode)?);
+                let name = rustls::pki_types::ServerName::try_from(target.host.clone())?;
+                let tls = connector.connect(name, tcp).await?;
+                let h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
+                return if h2 { handshake_h2(tls).await } else { handshake_h1(tls).await };
             }
             Err(e) => last_err = Some(e),
         }
@@ -141,41 +202,165 @@ pub async fn connect(target: &Target, addrs: &[SocketAddr], link: &Link) -> anyh
     Err(last_err.unwrap_or_else(|| anyhow!("no addresses")))
 }
 
-async fn handshake<T>(io: T) -> anyhow::Result<Sender>
+async fn handshake_h1<T>(io: T) -> anyhow::Result<Conn>
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let (sender, conn) = hyper::client::conn::http1::Builder::new()
-        .max_buf_size(1 << 20)
+    let (sender, conn) = http1::Builder::new().max_buf_size(1 << 20).handshake(TokioIo::new(io)).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok(Conn::H1(sender))
+}
+
+/// Per-stream receive window. With up to 16 streams sharing a connection the
+/// connection window is the real limit; both are fixed and large rather than
+/// adaptive, because BDP probing starts at 64 KiB and needs several RTTs to
+/// open up — that's seconds at 250 ms RTT, a big share of a 100 MB download.
+const H2_STREAM_WINDOW: u32 = 8 << 20;
+const H2_CONN_WINDOW: u32 = 32 << 20;
+
+async fn handshake_h2<T>(io: T) -> anyhow::Result<Conn>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (sender, conn) = http2::Builder::new(TokioExecutor::new())
+        .timer(TokioTimer::new())
+        .initial_stream_window_size(H2_STREAM_WINDOW)
+        .initial_connection_window_size(H2_CONN_WINDOW)
+        // Larger DATA frames: fewer frame headers and wakeups per byte.
+        .max_frame_size(256 * 1024)
         .handshake(TokioIo::new(io))
         .await?;
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    Ok(sender)
+    Ok(Conn::H2(sender))
 }
 
-/// Keep-alive pool for one link. A connection goes back only after its
-/// response body was read to the end (hyper enforces framing).
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Connections for one link.
+///
+/// * HTTP/1.1: a keep-alive stack. A connection goes back only after its
+///   response body was read to the end (hyper enforces framing).
+/// * HTTP/2: up to `h2_conns` shared connections. [`Pool::take`] hands out the
+///   least-loaded one until each carries `streams_per_conn` streams, and only
+///   then asks the caller to open another. Cancelling a worker drops its
+///   response, which resets just that stream (RST_STREAM): splits and
+///   demotions cost no new TCP or TLS handshake.
 #[derive(Default)]
+struct Shared {
+    conns: Vec<(http2::SendRequest<Empty<Bytes>>, Arc<()>)>,
+    /// HTTP/2 connections being opened right now. Counted against `h2_conns`
+    /// so a burst of staggered workers doesn't each open one while the first
+    /// TLS handshake (≈1 s from India) is still in flight.
+    pending: usize,
+}
+
 pub struct Pool {
-    idle: Mutex<Vec<Sender>>,
+    idle: Mutex<Vec<http1::SendRequest<Empty<Bytes>>>>,
+    shared: Mutex<Shared>,
+    h2_conns: usize,
+    streams_per_conn: usize,
 }
 
 impl Pool {
+    pub fn new(h2_conns: usize, streams_per_conn: usize) -> Self {
+        Pool { idle: Mutex::default(), shared: Mutex::default(), h2_conns: h2_conns.max(1), streams_per_conn: streams_per_conn.max(1) }
+    }
+
     pub fn take(&self) -> Option<Sender> {
+        {
+            let mut shared = self.shared.lock().unwrap();
+            shared.conns.retain(|(tx, _)| !tx.is_closed());
+            let opened = shared.conns.len() + shared.pending;
+            // Leases held by workers = strong count minus the pool's own.
+            let best = shared.conns.iter().min_by_key(|(_, lease)| Arc::strong_count(lease));
+            if let Some((tx, lease)) = best {
+                let load = Arc::strong_count(lease) - 1;
+                if load < self.streams_per_conn || opened >= self.h2_conns {
+                    return Some(Sender::H2 { tx: tx.clone(), _lease: lease.clone() });
+                }
+                // Caller opens another; it must call `adopt` or `connect_failed`.
+                shared.pending += 1;
+                return None;
+            }
+        }
         let mut idle = self.idle.lock().unwrap();
         while let Some(s) = idle.pop() {
             if !s.is_closed() {
-                return Some(s);
+                return Some(Sender::H1(s));
             }
         }
         None
     }
 
-    pub fn put(&self, s: Sender) {
-        if !s.is_closed() {
-            self.idle.lock().unwrap().push(s);
+    /// Turns a new connection into a sender, registering HTTP/2 ones for sharing.
+    pub fn adopt(&self, conn: Conn) -> Sender {
+        match conn {
+            Conn::H1(s) => Sender::H1(s),
+            Conn::H2(tx) => {
+                let lease = Arc::new(());
+                let mut shared = self.shared.lock().unwrap();
+                shared.pending = shared.pending.saturating_sub(1);
+                shared.conns.push((tx.clone(), lease.clone()));
+                Sender::H2 { tx, _lease: lease }
+            }
         }
+    }
+
+    /// Stops handing out `s`'s connection after it timed out or broke. An
+    /// HTTP/2 connection can go silent while still open (proof.ovh.net does
+    /// this after a burst of 429s); without eviction every retry would land
+    /// on the same dead connection. In-flight streams on it keep their
+    /// clones and end on their own timeouts.
+    pub fn discard(&self, s: &Sender) {
+        if let Sender::H2 { _lease: lease, .. } = s {
+            self.shared.lock().unwrap().conns.retain(|(_, l)| !Arc::ptr_eq(l, lease));
+        }
+    }
+
+    /// Forgets every shared HTTP/2 connection (stall watchdog restart).
+    pub fn reset(&self) {
+        self.shared.lock().unwrap().conns.clear();
+        self.idle.lock().unwrap().clear();
+    }
+
+    pub fn connect_failed(&self) {
+        let mut shared = self.shared.lock().unwrap();
+        shared.pending = shared.pending.saturating_sub(1);
+    }
+
+    /// Opens a connection when [`Pool::take`] had none to give.
+    pub async fn connect(&self, target: &Target, addrs: &[SocketAddr], link: &Link, mode: HttpMode) -> anyhow::Result<Sender> {
+        // A TCP or TLS handshake that never completes would otherwise hold
+        // the worker until the 30 s stall watchdog.
+        match tokio::time::timeout(CONNECT_TIMEOUT, connect(target, addrs, link, mode)).await {
+            Ok(Ok(c)) => Ok(self.adopt(c)),
+            Ok(Err(e)) => {
+                self.connect_failed();
+                Err(e)
+            }
+            Err(_) => {
+                self.connect_failed();
+                Err(anyhow!("connect timed out after {CONNECT_TIMEOUT:?}"))
+            }
+        }
+    }
+
+    /// Returns a sender after a cleanly finished response. HTTP/2 senders just
+    /// drop their lease.
+    pub fn put(&self, s: Sender) {
+        if let Sender::H1(s) = s {
+            if !s.is_closed() {
+                self.idle.lock().unwrap().push(s);
+            }
+        }
+    }
+
+    /// Whether this link has spoken HTTP/2.
+    pub fn is_h2(&self) -> bool {
+        !self.shared.lock().unwrap().conns.is_empty()
     }
 }

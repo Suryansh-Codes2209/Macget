@@ -20,7 +20,7 @@ use hyper::{Method, Request, StatusCode};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::net::{self, Link, Pool, Sender, Target};
+use crate::net::{self, HttpMode, Link, Pool, Sender, Target};
 use crate::plan::{self, Span};
 
 #[derive(Debug, Clone)]
@@ -41,6 +41,19 @@ pub struct Options {
     /// No bytes for this long restarts every worker (`stallTimeout`, 30 s).
     pub stall_timeout: Duration,
     pub user_agent: String,
+    /// ALPN offer: `Auto` (h2 + http/1.1) or HTTP/1.1 only.
+    pub http: HttpMode,
+    /// Most HTTP/2 connections per link; workers are spread across them as
+    /// streams. URLSession uses one.
+    pub h2_conns: usize,
+    /// No response head within this long fails the attempt. Catches hosts
+    /// that accept a connection over their per-IP limit and never answer it.
+    pub header_timeout: Duration,
+    /// No body bytes for this long fails the attempt (per worker; the stall
+    /// watchdog only fires when *every* worker is silent).
+    pub idle_timeout: Duration,
+    /// Start at 2 workers and double as the host accepts them (see `Coordinator::ramp`).
+    pub ramp: bool,
 }
 
 impl Options {
@@ -55,6 +68,11 @@ impl Options {
             max_attempts: 5,
             stall_timeout: Duration::from_secs(30),
             user_agent: "macget-rs/0.1 (POC)".into(),
+            http: HttpMode::Auto,
+            h2_conns: 1,
+            header_timeout: Duration::from_secs(15),
+            idle_timeout: Duration::from_secs(20),
+            ramp: true,
         }
     }
 }
@@ -71,6 +89,10 @@ pub struct Report {
     /// (link name, bytes carried). One entry when not bonding.
     pub link_bytes: Vec<(String, u64)>,
     pub bonded: bool,
+    /// "h2" or "http/1.1" (the default link's protocol).
+    pub protocol: &'static str,
+    /// 429/503 answers received.
+    pub throttled: u64,
 }
 
 struct Ctx {
@@ -84,9 +106,26 @@ struct Ctx {
     write_buf: usize,
     max_attempts: u32,
     user_agent: String,
+    http: HttpMode,
+    header_timeout: Duration,
+    idle_timeout: Duration,
     total_written: AtomicU64,
     link_bytes: Vec<AtomicU64>,
     retries: AtomicU64,
+    throttled: AtomicU64,
+    /// Default-link workers that got a good response head and are reading its
+    /// body right now. The host's real connection allowance when it throttles.
+    streaming: AtomicU64,
+    /// Default-link responses with a good head, ever. Drives the ramp.
+    heads_ok: AtomicU64,
+}
+
+/// Counts a worker in `Ctx::streaming` until dropped (also on abort).
+struct Streaming<'a>(&'a AtomicU64);
+impl Drop for Streaming<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[derive(Debug)]
@@ -94,6 +133,8 @@ enum FetchErr {
     /// Never retried: the server can't serve this download correctly.
     Fatal(String),
     Retryable(String),
+    /// 429 / 503: the host wants fewer connections from us (`Retry-After`, if sent).
+    Throttled { status: u16, retry_after: Option<Duration> },
 }
 
 enum Outcome {
@@ -106,6 +147,8 @@ enum Ev {
     Done { id: u64, outcome: Outcome },
     /// An attempt on the default link failed having moved < 16 KiB.
     NoProgress,
+    /// A worker on the default link got 429/503.
+    Throttled,
 }
 
 struct Piece {
@@ -137,24 +180,33 @@ fn header_str(h: &hyper::HeaderMap, name: header::HeaderName) -> Option<String> 
     h.get(name).and_then(|v| v.to_str().ok()).map(str::to_string)
 }
 
-fn request(ctx_target: &Target, ua: &str, method: Method) -> hyper::http::request::Builder {
-    Request::builder()
-        .method(method)
-        .uri(ctx_target.path_and_query())
-        .header(header::HOST, ctx_target.authority())
-        .header(header::USER_AGENT, ua)
-        .header(header::ACCEPT, "*/*")
+fn request(target: &Target, ua: &str, method: Method, h2: bool) -> hyper::http::request::Builder {
+    // HTTP/2 takes the authority from the URI (`:authority`); HTTP/1.1 needs
+    // origin-form plus a Host header.
+    let b = if h2 {
+        Request::builder().uri(target.absolute())
+    } else {
+        Request::builder().uri(target.path_and_query()).header(header::HOST, target.authority())
+    };
+    b.method(method).header(header::USER_AGENT, ua).header(header::ACCEPT, "*/*")
+}
+
+/// `Retry-After` as delta-seconds (the HTTP-date form is ignored), capped at 5 min.
+fn retry_after(h: &hyper::HeaderMap) -> Option<Duration> {
+    let secs: u64 = h.get(header::RETRY_AFTER)?.to_str().ok()?.trim().parse().ok()?;
+    Some(Duration::from_secs(secs.min(300)))
 }
 
 /// `RangeProbe.probe`: HEAD first, then `GET Range: bytes=0-0`.
-pub async fn probe(target: &Target, addrs: &[SocketAddr], link: &Link, pool: &Pool, ua: &str) -> anyhow::Result<ProbeResult> {
+pub async fn probe(target: &Target, addrs: &[SocketAddr], link: &Link, pool: &Pool, ua: &str, mode: HttpMode) -> anyhow::Result<ProbeResult> {
     let head = async {
         let mut s = match pool.take() {
             Some(s) => s,
-            None => net::connect(target, addrs, link).await?,
+            None => pool.connect(target, addrs, link, mode).await?,
         };
         s.ready().await?;
-        let resp = s.send_request(request(target, ua, Method::HEAD).body(Empty::new())?).await?;
+        let h2 = s.is_h2();
+        let resp = s.send_request(request(target, ua, Method::HEAD, h2).body(Empty::new())?).await?;
         let st = resp.status();
         if st == StatusCode::UNAUTHORIZED || st == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
             bail!("auth required ({st})");
@@ -173,11 +225,16 @@ pub async fn probe(target: &Target, addrs: &[SocketAddr], link: &Link, pool: &Po
     if let Ok(r) = head.await {
         return Ok(r);
     }
-    // Fallback: tiny ranged GET. Only the head matters; the connection is
-    // dropped rather than draining a possibly-huge 200 body.
-    let mut s = net::connect(target, addrs, link).await?;
+    // Fallback: tiny ranged GET. Only the head matters. An HTTP/1.1
+    // connection is dropped rather than draining a possibly-huge 200 body; on
+    // HTTP/2 dropping the response resets just that stream.
+    let mut s = match pool.take() {
+        Some(s) => s,
+        None => pool.connect(target, addrs, link, mode).await?,
+    };
     s.ready().await?;
-    let req = request(target, ua, Method::GET).header(header::RANGE, "bytes=0-0").body(Empty::new())?;
+    let h2 = s.is_h2();
+    let req = request(target, ua, Method::GET, h2).header(header::RANGE, "bytes=0-0").body(Empty::new())?;
     let resp = s.send_request(req).await?;
     let st = resp.status();
     let h = resp.headers();
@@ -214,11 +271,30 @@ async fn fetch(ctx: &Ctx, link: usize, start: u64, end: u64, written: &AtomicU64
     let pool = &ctx.pools[link];
     let mut sender: Sender = match pool.take() {
         Some(s) => s,
-        None => net::connect(&ctx.target, &ctx.addrs, &ctx.links[link]).await.map_err(|e| Retryable(format!("connect: {e:#}")))?,
+        None => pool.connect(&ctx.target, &ctx.addrs, &ctx.links[link], ctx.http).await.map_err(|e| Retryable(format!("connect: {e:#}")))?,
     };
+    match exchange(ctx, link, &mut sender, offset, end, written).await {
+        Ok(true) => {
+            pool.put(sender);
+            Ok(())
+        }
+        Ok(false) => Ok(()),
+        Err(e) => {
+            if matches!(e, Retryable(_)) {
+                pool.discard(&sender);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Sends the request and streams the body into the file. `Ok(true)` = the
+/// connection is clean and can be reused.
+async fn exchange(ctx: &Ctx, link: usize, sender: &mut Sender, offset: u64, end: u64, written: &AtomicU64) -> Result<bool, FetchErr> {
+    use FetchErr::*;
     sender.ready().await.map_err(|e| Retryable(format!("conn not ready: {e}")))?;
 
-    let mut rb = request(&ctx.target, &ctx.user_agent, Method::GET);
+    let mut rb = request(&ctx.target, &ctx.user_agent, Method::GET, sender.is_h2());
     if ctx.ranged {
         rb = rb.header(header::RANGE, format!("bytes={offset}-{end}"));
         if let Some(etag) = &ctx.etag {
@@ -226,7 +302,10 @@ async fn fetch(ctx: &Ctx, link: usize, start: u64, end: u64, written: &AtomicU64
         }
     }
     let req = rb.body(Empty::<Bytes>::new()).map_err(|e| Fatal(e.to_string()))?;
-    let resp = sender.send_request(req).await.map_err(|e| Retryable(format!("send: {e}")))?;
+    let resp = match tokio::time::timeout(ctx.header_timeout, sender.send_request(req)).await {
+        Ok(r) => r.map_err(|e| Retryable(format!("send: {e}")))?,
+        Err(_) => return Err(Retryable(format!("no response head in {:?}", ctx.header_timeout))),
+    };
 
     // RangeResponseValidator.validate
     let st = resp.status().as_u16();
@@ -248,10 +327,16 @@ async fn fetch(ctx: &Ctx, link: usize, start: u64, end: u64, written: &AtomicU64
         // isTerminalHTTPStatus + auth; 429/503 and everything else retry.
         return Err(match st {
             401 | 403 | 404 | 407 | 410 | 451 => Fatal(format!("HTTP {st}")),
+            429 | 503 => Throttled { status: st, retry_after: retry_after(resp.headers()) },
             _ => Retryable(format!("HTTP {st}")),
         });
     }
 
+    let _streaming = (link == 0).then(|| {
+        ctx.heads_ok.fetch_add(1, Ordering::AcqRel);
+        ctx.streaming.fetch_add(1, Ordering::AcqRel);
+        Streaming(&ctx.streaming)
+    });
     let limit = end + 1;
     let mut pos = offset;
     let mut buf: Vec<u8> = Vec::with_capacity(ctx.write_buf);
@@ -274,7 +359,14 @@ async fn fetch(ctx: &Ctx, link: usize, start: u64, end: u64, written: &AtomicU64
     let mut last_flush = Instant::now();
     let clean_end;
     loop {
-        match body.frame().await {
+        let next = match tokio::time::timeout(ctx.idle_timeout, body.frame()).await {
+            Ok(n) => n,
+            Err(_) => {
+                flush(&mut buf, &mut pos)?;
+                return Err(Retryable(format!("no body bytes in {:?}", ctx.idle_timeout)));
+            }
+        };
+        match next {
             Some(Ok(frame)) => {
                 let Ok(data) = frame.into_data() else { continue };
                 let room = (limit - pos) as usize - buf.len();
@@ -310,11 +402,7 @@ async fn fetch(ctx: &Ctx, link: usize, start: u64, end: u64, written: &AtomicU64
     if pos < limit {
         return Err(Retryable(format!("short body: {} of {} bytes", pos - offset, limit - offset)));
     }
-    if clean_end {
-        drop(body);
-        pool.put(sender);
-    }
-    Ok(())
+    Ok(clean_end)
 }
 
 fn rand01(seed: u64) -> f64 {
@@ -342,8 +430,20 @@ async fn worker(ctx: Arc<Ctx>, id: u64, start: u64, end: u64, written: Arc<Atomi
                 let _ = tx.send(Ev::Done { id, outcome: Outcome::Fatal(m) });
                 return;
             }
-            Err(FetchErr::Retryable(m)) => {
-                debug(format_args!("piece {id} attempt {attempt}: {m}"));
+            Err(e @ (FetchErr::Retryable(_) | FetchErr::Throttled { .. })) => {
+                let mut floor = Duration::ZERO;
+                match e {
+                    FetchErr::Throttled { status, retry_after } => {
+                        debug(format_args!("piece {id} attempt {attempt}: HTTP {status}, Retry-After {retry_after:?}"));
+                        ctx.throttled.fetch_add(1, Ordering::Relaxed);
+                        floor = retry_after.unwrap_or_default();
+                        if link == 0 {
+                            let _ = tx.send(Ev::Throttled);
+                        }
+                    }
+                    FetchErr::Retryable(m) => debug(format_args!("piece {id} attempt {attempt}: {m}")),
+                    FetchErr::Fatal(_) => unreachable!(),
+                }
                 ctx.retries.fetch_add(1, Ordering::Relaxed);
                 if !ctx.ranged {
                     // No-Range streams restart from byte 0.
@@ -359,8 +459,8 @@ async fn worker(ctx: Arc<Ctx>, id: u64, start: u64, end: u64, written: Arc<Atomi
                     let _ = tx.send(Ev::Done { id, outcome: Outcome::Exhausted { attempts: attempt, progressed } });
                     return;
                 }
-                let delay = plan::retry_delay_secs(attempt, rand01(id));
-                tokio::time::sleep(Duration::from_secs_f64(delay)).await;
+                let delay = Duration::from_secs_f64(plan::retry_delay_secs(attempt, rand01(id))).max(floor);
+                tokio::time::sleep(delay).await;
             }
         }
     }
@@ -372,6 +472,17 @@ struct Coordinator {
     inflight: HashMap<u64, Running>,
     tx: mpsc::UnboundedSender<Ev>,
     cap: usize,
+    /// Slow start on concurrency: workers allowed before the host has shown
+    /// it accepts more (see `grow_ramp`; 2 → 4 → 8 → 16, about one round
+    /// trip per step). Counting responses as well as workers streaming *at
+    /// once* matters: with small pieces workers are often between requests,
+    /// and the instantaneous count alone stalled the ramp at 8 on loopback
+    /// scenario c. Unlike the
+    /// probe the Swift engine dropped, growth is never judged on throughput,
+    /// so a saturated link doesn't stop it; only a refusal does (`cap`).
+    ramp: usize,
+    /// `heads_ok` when `ramp` last grew.
+    ramp_mark: u64,
     quotas: Vec<plan::LinkQuota>,
     next_id: u64,
     splits: u64,
@@ -380,6 +491,25 @@ struct Coordinator {
 const MAX_CHUNK_ATTEMPTS_FACTOR: u32 = 5; // maxChunkAttempts = maxAttemptsPerChunk × 5
 
 impl Coordinator {
+    /// Workers allowed right now.
+    fn limit(&self) -> usize {
+        self.cap.min(self.ramp)
+    }
+
+    /// Doubles `ramp` once the host has accepted that many: `ramp` good
+    /// responses since the last step (short pieces) or `ramp` workers
+    /// streaming at once (long pieces). Returns true if it grew.
+    fn grow_ramp(&mut self, heads_ok: u64, streaming: u64) -> bool {
+        let accepted = heads_ok.saturating_sub(self.ramp_mark).max(streaming);
+        if self.ramp < self.cap && accepted >= self.ramp as u64 {
+            self.ramp = (self.ramp * 2).min(self.cap);
+            self.ramp_mark = heads_ok;
+            debug(format_args!("ramp -> {}", self.ramp));
+            return true;
+        }
+        false
+    }
+
     fn spans(&self) -> Vec<Span> {
         self.pieces.iter().map(Piece::span).collect()
     }
@@ -424,7 +554,7 @@ impl Coordinator {
                 &spans,
                 &|id| inflight.contains_key(&id),
                 inflight.len(),
-                self.cap,
+                self.limit(),
                 plan::MIN_SPLIT_BYTES,
                 plan::MAX_PIECES_AFTER_SPLIT,
             );
@@ -468,9 +598,32 @@ impl Coordinator {
         }
     }
 
+    /// Merges runs of adjacent pieces that are neither in flight nor started
+    /// into one piece each. Used once a host throttles: it then sees one long
+    /// request per worker instead of one per 8 MiB, the way curl downloads.
+    /// (proof.ovh.net answers 429 + `Retry-After: 10` to request *rate*, not
+    /// just concurrency, so per-piece requests cost ~10 s each.)
+    fn coalesce_unstarted(&mut self) -> usize {
+        self.pieces.sort_by_key(|p| p.start);
+        let before = self.pieces.len();
+        let mut merged: Vec<Piece> = Vec::with_capacity(before);
+        for p in self.pieces.drain(..) {
+            let fresh = |q: &Piece| !self.inflight.contains_key(&q.id) && q.written.load(Ordering::Acquire) == 0;
+            if let Some(last) = merged.last_mut() {
+                if fresh(last) && fresh(&p) && last.end + 1 == p.start {
+                    last.end = p.end;
+                    continue;
+                }
+            }
+            merged.push(p);
+        }
+        self.pieces = merged;
+        before - self.pieces.len()
+    }
+
     /// `cancelExcessWorkers`: drop the in-flight workers with the least progress.
     async fn cancel_excess(&mut self) {
-        if self.inflight.len() <= self.cap {
+        if self.inflight.len() <= self.limit() {
             return;
         }
         let mut by_progress: Vec<(u64, u64)> = self
@@ -479,7 +632,7 @@ impl Coordinator {
             .filter_map(|id| self.pieces.iter().find(|p| p.id == *id).map(|p| (p.written.load(Ordering::Acquire), *id)))
             .collect();
         by_progress.sort();
-        let excess = self.inflight.len() - self.cap;
+        let excess = self.inflight.len() - self.limit();
         for (_, id) in by_progress.into_iter().take(excess) {
             self.cancel(id).await;
         }
@@ -516,9 +669,11 @@ pub async fn download(opts: Options) -> anyhow::Result<Report> {
     } else {
         links.truncate(quotas.len());
     }
-    let pools: Vec<Pool> = links.iter().map(|_| Pool::default()).collect();
+    // HTTP/2: spread this link's workers over up to `h2_conns` connections.
+    let h2_conns = opts.h2_conns.clamp(1, plan::MAX_THREADS);
+    let pools: Vec<Pool> = links.iter().map(|_| Pool::new(h2_conns, threads.div_ceil(h2_conns))).collect();
 
-    let pr = probe(&target, &addrs, &links[0], &pools[0], &opts.user_agent).await?;
+    let pr = probe(&target, &addrs, &links[0], &pools[0], &opts.user_agent, opts.http).await?;
     let total = pr.total.ok_or_else(|| anyhow!("server did not report a size (unbounded streams are out of POC scope)"))?;
 
     // ChunkPlanner.plan with the 8 MB target for range-capable downloads.
@@ -555,8 +710,14 @@ pub async fn download(opts: Options) -> anyhow::Result<Report> {
         write_buf: opts.write_buf.max(16 * 1024),
         max_attempts: opts.max_attempts.max(1),
         user_agent: opts.user_agent.clone(),
+        http: opts.http,
+        header_timeout: opts.header_timeout,
+        idle_timeout: opts.idle_timeout,
         total_written: AtomicU64::new(0),
         retries: AtomicU64::new(0),
+        throttled: AtomicU64::new(0),
+        streaming: AtomicU64::new(0),
+        heads_ok: AtomicU64::new(0),
     });
 
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -570,6 +731,8 @@ pub async fn download(opts: Options) -> anyhow::Result<Report> {
         inflight: HashMap::new(),
         tx,
         cap: if pr.ranges { threads } else { 1 },
+        ramp: if opts.ramp { 2 } else { plan::MAX_THREADS },
+        ramp_mark: 0,
         quotas,
         next_id,
         splits: 0,
@@ -594,10 +757,13 @@ pub async fn download(opts: Options) -> anyhow::Result<Report> {
         tokio::select! {
             // `fillWorkersUpToTarget`: one spawn per stagger tick.
             _ = stagger.tick(), if staggering => {
+                co.grow_ramp(ctx.heads_ok.load(Ordering::Acquire), ctx.streaming.load(Ordering::Acquire));
                 let spans = co.spans();
                 let next = spans.iter().find(|s| !s.is_complete() && !co.inflight.contains_key(&s.id)).map(|s| s.id);
                 match next {
-                    Some(id) if co.inflight.len() < co.cap => co.spawn(id),
+                    Some(id) if co.inflight.len() < co.limit() => co.spawn(id),
+                    // Held back by the ramp: keep ticking until it opens up.
+                    Some(_) if co.inflight.len() < co.cap => {}
                     _ => staggering = false,
                 }
             }
@@ -639,6 +805,23 @@ pub async fn download(opts: Options) -> anyhow::Result<Report> {
                             co.cancel_excess().await;
                         }
                     }
+                    Ev::Throttled => {
+                        // The host limits connections per client. Keep only as
+                        // many workers as are actually receiving data (Swift's
+                        // HostCapStore learns the same cap, across downloads).
+                        // Never raised again within this download.
+                        let active = ctx.streaming.load(Ordering::Acquire) as usize;
+                        let new_cap = active.max(1);
+                        if new_cap < co.cap {
+                            debug(format_args!("throttled: cap {} -> {new_cap} ({active} workers receiving)", co.cap));
+                            co.cap = new_cap;
+                            co.cancel_excess().await;
+                        }
+                        let merged = co.coalesce_unstarted();
+                        if merged > 0 {
+                            debug(format_args!("throttled: merged {merged} unstarted pieces, {} left", co.pieces.len()));
+                        }
+                    }
                 }
             }
             _ = tick.tick() => {
@@ -646,8 +829,11 @@ pub async fn download(opts: Options) -> anyhow::Result<Report> {
                 let bytes = ctx.total_written.load(Ordering::Relaxed);
                 samples.push_back((now, bytes));
                 ticks += 1;
+                if !staggering && co.grow_ramp(ctx.heads_ok.load(Ordering::Acquire), ctx.streaming.load(Ordering::Acquire)) {
+                    co.fill_idle_slots().await;
+                }
                 if ticks % 20 == 0 {
-                    debug(format_args!("{:.0}s: {bytes} bytes, {} workers, cap {}", ticks as f64 / 4.0, co.inflight.len(), co.cap));
+                    debug(format_args!("{:.0}s: {bytes} bytes, {} workers, cap {}", ticks as f64 / 4.0, co.inflight.len(), co.limit()));
                 }
                 while samples.front().is_some_and(|(t, _)| now.duration_since(*t) > Duration::from_secs(3)) {
                     samples.pop_front();
@@ -669,6 +855,7 @@ pub async fn download(opts: Options) -> anyhow::Result<Report> {
                         let wait = [30u64, 60, 120, 300][(parks as usize - 1).min(3)];
                         debug(format_args!("stalled: parked, retrying in {wait}s"));
                         co.abort_all().await;
+                        ctx.pools.iter().for_each(Pool::reset);
                         tokio::time::sleep(Duration::from_secs(wait)).await;
                         stall_restarts = 0;
                         last_progress.0 = Instant::now();
@@ -679,13 +866,14 @@ pub async fn download(opts: Options) -> anyhow::Result<Report> {
                     debug(format_args!("stall restart {stall_restarts}: {} workers in flight", co.inflight.len()));
                     last_progress.0 = now;
                     co.abort_all().await;
+                    ctx.pools.iter().for_each(Pool::reset);
                     co.fill_idle_slots().await;
                 }
             }
         }
     };
 
-    let final_workers = co.cap;
+    let final_workers = co.limit();
     co.abort_all().await;
     result?;
 
@@ -705,6 +893,8 @@ pub async fn download(opts: Options) -> anyhow::Result<Report> {
         final_workers,
         link_bytes: ctx.links.iter().zip(&ctx.link_bytes).map(|(l, b)| (l.name.clone(), b.load(Ordering::Relaxed))).collect(),
         bonded,
+        protocol: if ctx.pools[0].is_h2() { "h2" } else { "http/1.1" },
+        throttled: ctx.throttled.load(Ordering::Relaxed),
     })
 }
 

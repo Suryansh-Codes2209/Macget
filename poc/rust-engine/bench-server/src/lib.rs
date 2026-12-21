@@ -82,22 +82,66 @@ pub struct ServerConfig {
     pub slow_rate: u64,
     /// Answer HEAD with 405 (exercises the ranged-GET probe fallback).
     pub no_head: bool,
+    /// Most connections open at once (per client; the server only sees
+    /// loopback). Beyond it a connection gets `over_limit`. Models
+    /// proof.ovh.net, which allows ~4 per IP.
+    pub max_conns: Option<usize>,
+    pub over_limit: OverLimit,
+}
+
+/// What a connection beyond `max_conns` gets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OverLimit {
+    /// Every request answered `429 Too Many Requests` with `Retry-After: 1`.
+    #[default]
+    Reject,
+    /// Accepted and never answered: the client must time it out.
+    Silent,
 }
 
 /// Accepts connections forever.
 pub async fn serve(listener: TcpListener, cfg: Arc<ServerConfig>) -> anyhow::Result<()> {
     let conn_counter = Arc::new(AtomicUsize::new(0));
+    let open = Arc::new(AtomicUsize::new(0));
     loop {
         let (stream, _) = listener.accept().await?;
         let _ = stream.set_nodelay(true);
         let idx = conn_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let rate = if cfg.slow_conn == Some(idx) { Some(cfg.slow_rate) } else { cfg.rate_per_conn };
         let cfg = cfg.clone();
+        let over = cfg.max_conns.is_some_and(|max| open.load(Ordering::SeqCst) >= max);
+        if over && cfg.over_limit == OverLimit::Silent {
+            // Hold the socket, never read or answer it, until the client hangs up.
+            tokio::spawn(async move {
+                let mut stream = stream;
+                let mut sink = [0u8; 4096];
+                use tokio::io::AsyncReadExt;
+                while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {}
+            });
+            continue;
+        }
+        if !over {
+            open.fetch_add(1, Ordering::SeqCst);
+        }
+        let open = open.clone();
         tokio::spawn(async move {
-            let svc = hyper::service::service_fn(move |req| handle(req, cfg.clone(), rate));
+            let svc = hyper::service::service_fn(move |req| {
+                let cfg = cfg.clone();
+                async move {
+                    if over {
+                        let mut r = status(StatusCode::TOO_MANY_REQUESTS);
+                        r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                        return Ok::<_, Infallible>(r);
+                    }
+                    handle(req, cfg, rate).await
+                }
+            });
             let _ = hyper::server::conn::http1::Builder::new()
                 .serve_connection(TokioIo::new(stream), svc)
                 .await;
+            if !over {
+                open.fetch_sub(1, Ordering::SeqCst);
+            }
         });
     }
 }

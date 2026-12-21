@@ -80,10 +80,13 @@ the cases from the Swift unit tests:
 ### Deliberate differences
 
 - **Write path.** Rust buffers 1 MiB per worker and calls `pwrite` directly from each worker: no shared file offset, no lock. Swift buffers 64 KiB and serializes every write through the `FileWriter` actor (seek + write). `--write-buf-kb 64` gives Rust the Swift buffer size.
-- **Protocol.** Rust speaks HTTP/1.1 only, so one worker is one TCP connection (like aria2). URLSession may multiplex workers over one HTTP/2 connection, or use HTTP/3, because the engine sets `assumesHTTP3Capable`. On loopback (plain `http://`) both engines use HTTP/1.1. Over HTTPS this is a real behavioural difference, not just an implementation one.
+- **Protocol.** Rust offers `h2` and `http/1.1` in ALPN (`--http 1.1` turns h2 off). On HTTP/2 the workers are streams spread over up to `--h2-conns` connections (default 1, like URLSession); cancelling a worker resets only its stream, so splits cost no new handshake. HTTP/1.1 keeps one TCP connection per worker, like aria2. URLSession may also try HTTP/3, because the engine sets `assumesHTTP3Capable`; Rust has no HTTP/3. Loopback (plain `http://`) is HTTP/1.1 for both engines.
+- **Throttled hosts.** A 429 or 503 lowers the worker cap to the number of workers currently reading a body, honours `Retry-After` (delta-seconds, capped at 5 min), and merges the unstarted pieces into one range per run, so the host sees a few long requests instead of one per 8 MiB. Swift learns a cap per host instead (`HostCapStore`) and keeps 8 MiB pieces.
+- **Ramp.** Rust starts at 2 workers and doubles (4, 8, 16) once the host has accepted that many: as many good response heads since the last step, or as many workers streaming at once (`--no-ramp` opens all at once). Either signal alone stalls: the instantaneous count with short pieces (scenario c stuck at 8), the response count with long slow ones. Growth is never judged on throughput, only stopped by a refusal, so it doesn't settle low on a saturated link the way Swift's removed upward probe did. It exists because 16 simultaneous requests to a per-IP-limited host draw a burst of 429s, after which proof.ovh.net went silent for minutes (two 625 s runs on 2026-12-21 before the ramp). The 100 ms stagger already spaced spawns over 1.5 s, so on a willing host the ramp costs about one round trip.
+- **Timeouts.** Per attempt: 10 s to connect (TCP + TLS), 15 s for the response head, 20 s without body bytes. A timed-out or broken HTTP/2 connection is evicted from the pool, and the stall watchdog's restart forgets every pooled connection. Swift relies on the 30 s stall watchdog plus URLSession's own timeouts.
 - **TLS.** rustls with the *ring* provider and `rustls-platform-verifier` (macOS trust store). Swift uses Secure Transport/Network.framework.
 - **Bonding.** Rust pins *every* bonded connection with `IP_BOUND_IF` (socket2 `bind_device_by_index_v4/v6`), including the default link. Swift leaves default-link workers on URLSession and pins only the others (`NWConnection.requiredInterface`). The binding is covered by `ip_bound_if_pins_the_socket_to_the_named_interface`, which reads the option back with `getsockopt`.
-- **Out of POC scope.** No redirects, proxies, auth, cookies or `Retry-After`; no persistence or resume; no `HostCapStore`; no disk-space checks; no per-link speed meters or link-failure strikes; no UI snapshots (the Swift engine publishes them every 250 ms). Servers with no Range support or no size are handled minimally.
+- **Out of POC scope.** No redirects, proxies, auth or cookies; no persistence or resume; no `HostCapStore`; no disk-space checks; no per-link speed meters or link-failure strikes; no UI snapshots (the Swift engine publishes them every 250 ms). Servers with no Range support or no size are handled minimally.
 
 ## Measurement caveats
 
@@ -94,8 +97,9 @@ the cases from the Swift unit tests:
 - **The page cache is not dropped** between runs (`purge` needs root). `bench.py` runs `sync` and waits 2 s after each download, and it interleaves engines within each run (swift, rust, curl, aria2, then repeat) to spread any drift.
 - **Loopback numbers measure engine overhead**, not network behaviour. The server, the client and the disk all share one machine.
 - **Internet numbers** describe the link at the time they were taken. See the pre-flight note in the results file.
-- **Per-IP connection limits matter more than the engine.** proof.ovh.net
-  answers 429 beyond ~4 concurrent connections from one IP and leaves extra
-  HTTP/1.1 connections open but silent. Engines that open 16 TCP connections
-  (Rust, aria2) are exposed to that; URLSession can carry all workers over one
-  HTTP/2 connection. See `results/2026-12-08-d-rerun.md`.
+- **Per-IP limits matter more than the engine.** proof.ovh.net limits both
+  concurrent requests (~3) and request *rate* per IP, even on one HTTP/2
+  connection: extra requests get 429 with `Retry-After: 10`, and after a burst
+  of them a connection can go silent. See `results/2026-12-08-d-rerun.md` and
+  `results/2026-12-21-d.md`. `bench-server --max-conns N --over-limit reject|silent`
+  reproduces the concurrency part on loopback.

@@ -27,6 +27,17 @@ jobs:
           swift --version
           sw_vers
 
+      # bench-server for EngineParityTests (skipped without it).
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+
+      - name: Build bench-server
+        working-directory: engine
+        run: cargo build --release --locked -p bench-server
+
       - name: Build (Debug)
         run: |
           set -o pipefail
@@ -38,6 +49,8 @@ jobs:
             build
 
       - name: Run unit tests
+        env:
+          TEST_RUNNER_MACGET_PARITY_SERVER: ${{ github.workspace }}/engine/target/release/bench-server
         run: |
           set -o pipefail
           xcodebuild test \

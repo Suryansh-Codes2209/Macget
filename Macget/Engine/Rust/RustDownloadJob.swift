@@ -339,6 +339,10 @@ actor RustDownloadJob: HTTPDownloadJob {
 
     private func response(to failure: RustEvent.Failure) -> Ending {
         let error = RustEngineError(failure: failure)
+        // The engine asks the server about the file at every start; the Swift
+        // engine skips that on a resume. A server that is busy or out of reach
+        // for a moment must not fail a download that was already under way.
+        if isTemporary(failure), download.totalBytes != nil, !download.chunks.isEmpty { return .stalled }
         switch failure.kind {
         case .unsupported, .internal:
             return .fallBack(error)
@@ -350,6 +354,17 @@ actor RustDownloadJob: HTTPDownloadJob {
             return .pause(DownloadFiles.runningOutOfSpace(download)?.errorDescription ?? error.errorDescription)
         case .authRequired, .httpStatus, .wrongContentRange, .tlsCertificate, .truncated, .badURL, .network, .attemptsExhausted:
             return .fail(error)
+        }
+    }
+
+    private func isTemporary(_ failure: RustEvent.Failure) -> Bool {
+        switch failure.kind {
+        case .network: true
+        // A server error, or one of the 4xx that mean "try later". Unlike in
+        // the Swift engine's workers, any other 4xx here is the answer to a
+        // plain question about the file and won't change by waiting.
+        case .httpStatus: failure.httpStatus.map { $0 >= 500 || $0 == 408 || $0 == 429 } ?? false
+        default: false
         }
     }
 

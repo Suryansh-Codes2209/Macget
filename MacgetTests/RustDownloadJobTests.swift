@@ -480,6 +480,35 @@ final class RustDownloadJobTests: XCTestCase {
         }
     }
 
+    /// A server that is briefly full or out of reach when a download resumes:
+    /// wait and retry, with the progress kept, instead of failing it.
+    func test_temporaryFailureOnResumeWaitsToRetry() async throws {
+        let failures: [(RustEvent.FailureKind, Int?)] = [(.httpStatus, 429), (.httpStatus, 503), (.httpStatus, 502), (.network, nil)]
+        for (kind, status) in failures {
+            let session = ScriptedSession()
+            let resumed = download(chunks: [Chunk(startByte: 0, endByte: 99, bytesWritten: 40)], total: 100)
+            let job = job(resumed, session)
+            await job.start()
+            session.emit(.failed(.init(kind: kind, message: "x", httpStatus: status, pieces: [])))
+            try await eventually("\(kind) \(status ?? 0)") { await job.currentDownload.status == .paused }
+            let parked = await job.currentDownload
+            XCTAssertEqual(parked.error, HTTPDownloadJobMessages.waitingToRetry)
+            XCTAssertEqual(parked.bytesDownloaded, 40)
+        }
+        let asked = await log.asked
+        XCTAssertEqual(asked, Array(repeating: "stalled", count: failures.count))
+    }
+
+    /// The server's final word about the file still fails a resumed download.
+    func test_missingFileOnResumeFails() async throws {
+        let session = ScriptedSession()
+        let job = job(download(chunks: [Chunk(startByte: 0, endByte: 99, bytesWritten: 40)], total: 100), session)
+        await job.start()
+        session.emit(.failed(.init(kind: .httpStatus, message: "HTTP 404", httpStatus: 404, pieces: [])))
+        let failed = try await state(.failed)
+        XCTAssertEqual(failed.bytesDownloaded, 40)
+    }
+
     // MARK: Starting over, disk errors, learned limits
 
     func test_changedFileStartsOverOnceThenFails() async throws {

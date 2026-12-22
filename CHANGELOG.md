@@ -4,6 +4,9 @@ All notable changes to Macget. Format follows [Keep a Changelog](https://keepach
 
 ## [Unreleased]
 
+### Fixed
+- **A crash no longer loses your progress.** MacGet now saves how far each download has got every few seconds. Before, a crash, force-quit or power cut meant starting the download again from where it last started or was paused.
+
 ## [1.7.0] — 2026-12-22
 
 Updates now come from MacGet's own website.

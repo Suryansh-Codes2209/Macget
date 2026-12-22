@@ -80,6 +80,7 @@ final class RustDownloadJobTests: XCTestCase {
         func adjustThreadCount(_ target: Int) { calls.append("threads \(target)") }
         func diagnosticsReport() -> String { "swift" }
         func engineRun() -> EngineRun { EngineRun(engine: .swift, splits: 2) }
+        func currentRecord() -> Download { download! }
         func inspectionSnapshot() -> DownloadInspection {
             DownloadInspection(id: UUID(), totalBytes: nil, bytesDownloaded: 0, supportsRange: false, segments: [],
                                activeWorkers: 0, effectiveThreads: 1, requestedThreads: 1, perHostCap: nil,

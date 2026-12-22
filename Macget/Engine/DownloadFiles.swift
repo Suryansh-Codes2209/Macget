@@ -74,6 +74,22 @@ enum DownloadFiles {
         return .usable
     }
 
+    /// Waits until everything written to the partial so far is on the disk, so
+    /// records taken before this call never claim bytes a power cut can lose.
+    /// Uses its own descriptor and a background queue, so the engine's writes
+    /// carry on meanwhile. False when the partial isn't there (any more).
+    static func flushPartial(_ download: Download) async -> Bool {
+        let path = download.partialFileURL.path
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                let fd = open(path, O_RDONLY)
+                guard fd >= 0 else { return continuation.resume(returning: false) }
+                defer { close(fd) }
+                continuation.resume(returning: fsync(fd) == 0)
+            }
+        }
+    }
+
     static func fileSize(at url: URL) -> Int64? {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               let size = attrs[.size] as? NSNumber else { return nil }

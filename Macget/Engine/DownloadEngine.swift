@@ -72,6 +72,10 @@ actor DownloadEngine {
     /// The last run of each download, so its diagnostics still name the engine
     /// once the job is gone.
     private var lastRuns: [UUID: EngineRun] = [:]
+    /// How often running HTTP downloads write their progress to the queue file:
+    /// the most a crash or force-quit can lose.
+    private let progressSaveInterval: Duration
+    private var progressSaveTask: Task<Void, Never>?
     /// Seconds without bytes before a coordinator restarts its workers.
     private let stallTimeout: TimeInterval
     /// Wait before each automatic retry of a download whose link went silent
@@ -101,8 +105,10 @@ actor DownloadEngine {
         stallTimeout: TimeInterval = 30,
         stallRetryDelays: [TimeInterval] = DownloadEngine.defaultStallRetryDelays,
         preferredEngine: @escaping @Sendable () -> HTTPEngine = { HTTPEngine.preferred },
-        statsLog: EngineStatsLog? = nil
+        statsLog: EngineStatsLog? = nil,
+        progressSaveInterval: Duration = .seconds(5)
     ) {
+        self.progressSaveInterval = progressSaveInterval
         self.statsLog = statsLog
         self.preferredEngine = preferredEngine
         self.stallTimeout = stallTimeout
@@ -503,6 +509,8 @@ actor DownloadEngine {
     /// Called from AppDelegate on app termination.
     func suspendAllForShutdown() async {
         isShuttingDown = true
+        progressSaveTask?.cancel()
+        progressSaveTask = nil
         linkMonitorTask?.cancel()
         linkMonitorTask = nil
         scheduleTimer?.cancel()
@@ -943,9 +951,53 @@ actor DownloadEngine {
         coordinators[id] = coord
         runStarts[id] = (.now, download.bytesDownloaded)
         updateActivityState()
+        startSavingProgress()
         Task {
             await coord.start()
         }
+    }
+
+    // MARK: - Saving progress
+
+    /// Jobs report a state only when it changes, which for a long download can
+    /// be hours apart. Without this, a crash or force-quit in between lost
+    /// everything since the start. Runs while any HTTP download does.
+    private func startSavingProgress() {
+        guard progressSaveTask == nil else { return }
+        progressSaveTask = Task { [weak self, progressSaveInterval] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: progressSaveInterval)
+                guard let self, await self.saveProgressOfRunning() else { return }
+            }
+        }
+    }
+
+    /// False once nothing is running, which ends the loop.
+    private func saveProgressOfRunning() async -> Bool {
+        guard !coordinators.isEmpty, !isShuttingDown else {
+            progressSaveTask = nil
+            return false
+        }
+        for (id, job) in coordinators { await saveProgress(id, of: job) }
+        return true
+    }
+
+    private func saveProgress(_ id: UUID, of job: any HTTPDownloadJob) async {
+        let record = await job.currentRecord()
+        // Without Range support a resume starts over, so there's nothing to keep.
+        guard record.status == .downloading, record.supportsRange, record.totalBytes != nil,
+              record.bytesDownloaded > (downloads[id]?.bytesDownloaded ?? 0),
+              await DownloadFiles.flushPartial(record) else { return }
+        // Started over while flushing (the file changed on the server): the
+        // record describes a partial that is gone. New pieces have new ids.
+        let now = await job.currentRecord()
+        guard Set(record.chunks.map(\.id)).isSubset(of: now.chunks.map(\.id)) else { return }
+        // No suspension from here to the assignment: a pause, cancel or finish
+        // that got in first wins.
+        guard downloads[id]?.status == .downloading, coordinators[id] === job else { return }
+        downloads[id]?.chunks = record.chunks
+        guard let updated = downloads[id] else { return }
+        await store.saveProgress(updated)
     }
 
     private func makeJob(for download: Download) -> any HTTPDownloadJob {

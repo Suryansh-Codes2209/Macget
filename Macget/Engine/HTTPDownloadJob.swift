@@ -28,6 +28,8 @@ protocol HTTPDownloadJob: Actor {
     func diagnosticsReport() async -> String
     /// Live per-piece state for the inspector's segment map.
     func inspectionSnapshot() async -> DownloadInspection
+    /// The download as it stands now, for saving progress while it runs.
+    func currentRecord() async -> Download
     /// Which engine is running this download, and how it has gone so far.
     func engineRun() async -> EngineRun
 }

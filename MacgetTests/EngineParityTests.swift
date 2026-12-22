@@ -50,10 +50,13 @@ final class EngineParityTests: XCTestCase {
     /// Every connection is refused at first, then the server has room again.
     /// It keeps refusing a connection it has refused once, so retries must move
     /// to a new one. `URLSession` keeps the refused connection and reuses it,
-    /// which left the Swift engine retrying forever. Swift only: the Rust engine
-    /// closes refused connections itself, and probes first, so it ends up here
-    /// failing on the probe's 429 instead.
+    /// which left the Swift engine retrying forever.
+    /// The Rust engine gets the refusals on its probe, which it must repeat.
     func test_refusedConnectionsAreNotReused() async throws {
+        for engine in ParityEngine.allCases { try await getPastRefusals(engine) }
+    }
+
+    private func getPastRefusals(_ engine: ParityEngine) async throws {
         let bench = try BenchServer(binary: requireServer(), args: ["--max-conns", "4", "--over-limit", "reject"])
         defer { bench.stop() }
         let dir = try scratchDirectory()
@@ -71,17 +74,17 @@ final class EngineParityTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(10))
         }
 
-        // Already planned, so the refusals hit the pieces and not the probe.
+        // Already planned, as on a resume, so Swift skips its probe.
         var download = newDownload(bench, dir: dir)
         download.totalBytes = Self.size
         download.supportsRange = true
         download.chunks = ChunkPlanner.plan(totalBytes: Self.size, requestedThreads: 8)
         let recorder = Recorder()
-        let job = makeJob(.swift, download: download, dir: dir, recorder: recorder)
+        let job = makeJob(engine, download: download, dir: dir, recorder: recorder)
         await job.start()
         try await Task.sleep(for: .milliseconds(1_500))
         let early = await recorder.bytes
-        XCTAssertEqual(early, 0, "the server wasn't full")
+        XCTAssertEqual(early, 0, "\(engine): the server wasn't full")
         others.forEach { $0.cancel() }
 
         let final: Download
@@ -89,11 +92,11 @@ final class EngineParityTests: XCTestCase {
             final = try await recorder.waitForTerminal(deadline: .seconds(20))
         } catch {
             let report = await job.diagnosticsReport()
-            XCTFail("never got past the refusals.\n\(report)")
+            XCTFail("\(engine) never got past the refusals.\n\(report)")
             await job.cancelAndDiscard()
             throw error
         }
-        try assertCompleted(final, engine: .swift, expectedSHA: bench.expectedSHA(Self.size))
+        try assertCompleted(final, engine: engine, expectedSHA: bench.expectedSHA(Self.size))
     }
 
     /// At most 4 connections; extra ones are accepted and never answered.

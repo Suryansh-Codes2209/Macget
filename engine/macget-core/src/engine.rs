@@ -175,11 +175,13 @@ pub struct Fail {
     pub kind: FailureKind,
     pub message: String,
     pub http_status: Option<u16>,
+    /// The answer's `Retry-After` (429/503 to a probe).
+    retry_after: Option<Duration>,
 }
 
 impl Fail {
     fn new(kind: FailureKind, message: impl Into<String>, http_status: Option<u16>) -> Self {
-        Fail { kind, message: message.into(), http_status }
+        Fail { kind, message: message.into(), http_status, retry_after: None }
     }
 
     /// A status the download can't get past.
@@ -371,7 +373,12 @@ fn probe_status(t: &Target, policy: &Policy, st: StatusCode, h: &hyper::HeaderMa
             Challenge::AuthRequired => Err(Fail::status(401)),
         };
     }
-    Err(Fail::status(st.as_u16()))
+    Err(Fail { retry_after: retry_after(h), ..Fail::status(st.as_u16()) })
+}
+
+/// The host is full or overloaded for now. Says nothing about the file.
+fn is_busy(st: u16) -> bool {
+    matches!(st, 429 | 503)
 }
 
 /// One hop: HEAD, then `GET Range: bytes=0-0` if HEAD fails or isn't allowed.
@@ -388,7 +395,11 @@ async fn probe_hop(t: &Target, addrs: &[SocketAddr], link: &Link, pool: &Pool, p
         let st = resp.status();
         let h = resp.headers().clone();
         drop(resp);
-        pool.put(s);
+        // A host that limits connections can go on refusing this one after it
+        // has room again, so the next request needs a new one.
+        if !is_busy(st.as_u16()) {
+            pool.put(s);
+        }
         Ok::<_, anyhow::Error>((st, h))
     };
     match head.await {
@@ -456,6 +467,33 @@ async fn probe(start: &Target, link: &Link, pool: &Pool, policy: &Policy, mode: 
                 t = next;
             }
         }
+    }
+}
+
+/// `probe`, asking again while the host answers 429/503, as workers do: up to
+/// `max_attempts` times, waiting at least `Retry-After`. Gives up rather than
+/// wait past `stall_timeout` in all; coming back later is the caller's call.
+async fn patient_probe(start: &Target, link: &Link, pool: &Pool, policy: &Policy, spec: &Spec, deadline: Duration) -> Result<(ProbeResult, Dest, bool), Fail> {
+    let began = Instant::now();
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let fail = match tokio::time::timeout(deadline, probe(start, link, pool, policy, spec.http)).await {
+            Ok(Ok(p)) => return Ok(p),
+            Ok(Err(f)) => f,
+            Err(_) => return Err(Fail::new(FailureKind::Network, format!("probe: no answer in {deadline:?}"), None)),
+        };
+        if !fail.http_status.is_some_and(is_busy) || attempt >= spec.max_attempts {
+            return Err(fail);
+        }
+        let delay = Duration::from_secs_f64(plan::retry_delay_secs(attempt, rand01(attempt.into()))).max(fail.retry_after.unwrap_or_default());
+        if began.elapsed() + delay > spec.stall_timeout {
+            return Err(fail);
+        }
+        debug(format_args!("probe attempt {attempt}: {}, asking again in {delay:?}", fail.message));
+        tokio::time::sleep(delay).await;
+        // The next try starts from the original URL, maybe on another origin.
+        pool.reset();
     }
 }
 
@@ -1132,11 +1170,11 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
     let h2_conns = spec.h2_conns.clamp(1, plan::MAX_THREADS);
     let pools: Vec<Pool> = links.iter().map(|_| Pool::new(h2_conns, threads.div_ceil(h2_conns))).collect();
 
-    // Probe, cancellable. Connect (10 s) plus two request heads bounds it.
+    // Probe, cancellable. Connect (10 s) plus two request heads bounds one try.
     let probe_deadline = net::CONNECT_TIMEOUT + spec.header_timeout * 2;
     let mut pending_connections = None;
     let probed = {
-        let probing = tokio::time::timeout(probe_deadline, probe(&target, &links[0], &pools[0], &policy, spec.http));
+        let probing = patient_probe(&target, &links[0], &pools[0], &policy, &spec, probe_deadline);
         tokio::pin!(probing);
         loop {
             tokio::select! {
@@ -1150,9 +1188,8 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
         }
     };
     let (pr, dest, redirected) = match probed {
-        Ok(Ok(p)) => p,
-        Ok(Err(f)) => return failed(f, Vec::new()),
-        Err(_) => return failed(Fail::new(FailureKind::Network, format!("probe: no answer in {probe_deadline:?}"), None), Vec::new()),
+        Ok(p) => p,
+        Err(f) => return failed(f, Vec::new()),
     };
     let protocol = if pools[0].is_h2() { "h2" } else { "http/1.1" };
     let _ = events.send(Event::Probed(Probed {

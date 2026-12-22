@@ -152,6 +152,61 @@ async fn missing_file_fails_with_its_http_status() {
     assert_eq!(http_status, Some(404));
 }
 
+/// A full server answers the probe with 429. That is "come back in a second",
+/// not an answer about the file, so the session waits and asks again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_refused_by_a_full_server_is_retried() {
+    let size = 3_000_000u64;
+    let addr = start(ServerConfig { max_conns: Some(4), ..Default::default() }).await;
+    let mut others = Vec::new();
+    for _ in 0..4 {
+        others.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        drop(others);
+    });
+    let path = partial("busy-probe");
+    let s = Session::start(spec(format!("http://{addr}/gen/{size}.bin")));
+    let (_, terminal) = drain(s, |ev, s| {
+        if matches!(ev, Event::Probed(_)) {
+            s.begin(&path, None, None);
+        }
+    })
+    .await;
+    assert!(matches!(terminal, Event::Done { bytes, .. } if bytes == size), "{terminal:?}");
+}
+
+/// Always full: the session gives up with the status, so the app can decide
+/// what to do. It doesn't sleep through a wait longer than `stall_timeout`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_refused_every_time_fails_with_the_status() {
+    let addr = start(ServerConfig { max_conns: Some(0), ..Default::default() }).await;
+    for (attempts, patience, at_least, at_most) in [(2, 30_000, 900, 5_000), (5, 300, 0, 900)] {
+        let mut sp = spec(format!("http://{addr}/gen/1000.bin"));
+        sp.max_attempts = attempts;
+        sp.stall_timeout = Duration::from_millis(patience);
+        let began = std::time::Instant::now();
+        let (_, terminal) = drain(Session::start(sp), |_, _| {}).await;
+        let took = began.elapsed().as_millis();
+        assert!(matches!(terminal, Event::Failed { kind: FailureKind::HttpStatus, http_status: Some(429), .. }), "{terminal:?}");
+        assert!((at_least..at_most).contains(&took), "took {took} ms");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_works_while_waiting_for_a_full_server() {
+    let addr = start(ServerConfig { max_conns: Some(0), ..Default::default() }).await;
+    let s = Session::start(spec(format!("http://{addr}/gen/1000.bin")));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let began = std::time::Instant::now();
+    s.cancel();
+    let (_, terminal) = drain(s, |_, _| {}).await;
+    assert!(matches!(terminal, Event::Stopped { .. }), "{terminal:?}");
+    assert!(began.elapsed() < Duration::from_millis(500), "cancel waited {:?}", began.elapsed());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn bad_url_fails_as_bad_url() {
     let s = Session::start(spec("ftp://example.invalid/x".into()));

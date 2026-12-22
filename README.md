@@ -108,7 +108,7 @@ cd Macget
 open Macget.xcodeproj
 ```
 
-Then in Xcode: **⌘R** to run, **⌘U** to test. The `.xcodeproj` is committed and Sparkle is gated behind `#if canImport(Sparkle)`, so the app builds and runs without any extra setup.
+Then in Xcode: **⌘R** to run, **⌘U** to test. The `.xcodeproj` is committed and Sparkle is gated behind `#if canImport(Sparkle)`, so the app builds without it. You need Rust from [rustup.rs](https://rustup.rs) installed: Xcode builds the engine in `engine/` as part of the app.
 
 To enable auto-updates (optional): **File → Add Package Dependencies… →** `https://github.com/sparkle-project/Sparkle` (≥ 2.6.0).
 

@@ -33,8 +33,8 @@ pub struct Spec {
     pub url: String,
     /// Worker count, clamped to 1...16 like `Download.threadCount`.
     pub connections: usize,
-    /// Interfaces to bond across (BSD names, preference order).
-    pub bond: Vec<String>,
+    /// The network links to combine, preferred first. See [`Command::SetLinks`].
+    pub links: Vec<LinkRef>,
     /// Delay between initial worker spawns (`spawnStaggerNanos`, 100 ms).
     pub stagger: Duration,
     /// Bytes buffered per worker before a positional write.
@@ -50,7 +50,7 @@ pub struct Spec {
     pub headers: Headers,
     /// Basic: sent up front over https, and over http once the server asks.
     pub credential: Option<Credential>,
-    /// The proxy to go through, if any. Not combined with `bond`.
+    /// The proxy to go through, if any. `links` are then ignored.
     pub route: Route,
     pub http: HttpMode,
     /// Most HTTP/2 connections per link.
@@ -68,7 +68,7 @@ impl Spec {
         Spec {
             url: url.into(),
             connections: 8,
-            bond: Vec::new(),
+            links: Vec::new(),
             stagger: Duration::from_millis(100),
             write_buf: 1 << 20,
             max_attempts: 5,
@@ -86,6 +86,16 @@ impl Spec {
     }
 }
 
+/// A network link the caller offers for combining.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkRef {
+    /// The interface's BSD name, e.g. `en0`.
+    pub id: String,
+    /// The default route uses this one. Its connections are left to the
+    /// routing table (a VPN keeps working); the others are pinned.
+    pub default: bool,
+}
+
 /// What the caller tells a running session.
 #[derive(Debug, Clone)]
 pub enum Command {
@@ -97,6 +107,12 @@ pub enum Command {
     /// Change the worker count mid-download (`adjustThreadCount`), 1...16.
     /// Learned, demoted and throttled caps still apply on top.
     SetConnections(usize),
+    /// The links that can be used now, preferred first: every one the user
+    /// allows and that is up. Fewer than two means the default route only, as
+    /// does a proxy or a server without Range. A link that is missing loses
+    /// its connections at once; one that comes back gets another chance unless
+    /// the server refused it.
+    SetLinks(Vec<LinkRef>),
     /// Stop as soon as possible; the session ends with `Stopped`.
     Cancel,
 }
@@ -155,6 +171,29 @@ pub struct Progress {
     /// What holds the worker count where it is.
     pub limited_by: LimitedBy,
     pub protocol: &'static str,
+    /// Per link, while links are combined or one dropped out. Else empty.
+    pub links: Vec<LinkProgress>,
+}
+
+/// One link's share of the download.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkProgress {
+    pub id: String,
+    /// Bytes carried this session.
+    pub bytes: u64,
+    /// Workers on it right now.
+    pub connections: usize,
+    pub status: LinkStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkStatus {
+    Active,
+    /// The server refused it (an address-bound URL, another CDN edge, ...).
+    /// Out for the rest of the session.
+    Rejected,
+    /// It went away or kept failing. Back in once it disappears and returns.
+    Down,
 }
 
 /// Swift's `ThreadLimitReason`, plus `Throttled`.
@@ -225,6 +264,7 @@ pub struct Stats {
     pub final_workers: usize,
     /// (link name, bytes carried). One entry when not bonding.
     pub link_bytes: Vec<(String, u64)>,
+    /// An extra link was used at some point.
     pub bonded: bool,
     pub protocol: &'static str,
     /// 429/503 answers received.
@@ -286,6 +326,11 @@ impl Session {
     /// Sends `Command::SetConnections`. Takes effect once transferring.
     pub fn set_connections(&self, n: usize) {
         let _ = self.commands.send(Command::SetConnections(n));
+    }
+
+    /// Sends `Command::SetLinks`.
+    pub fn set_links(&self, links: Vec<LinkRef>) {
+        let _ = self.commands.send(Command::SetLinks(links));
     }
 
     pub fn cancel(&self) {

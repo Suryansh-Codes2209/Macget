@@ -24,7 +24,7 @@ use tokio::task::JoinHandle;
 use crate::net::{self, HttpMode, Link, Pool, Sender, Target};
 use crate::plan::{self, Span};
 use crate::request::{self, Challenge, Policy};
-use crate::session::{CapReason, Command, Event, FailureKind, LimitedBy, PieceState, Probed, Progress, Resume, Session, Spec, Stats};
+use crate::session::{CapReason, Command, Event, FailureKind, LimitedBy, LinkProgress, LinkRef, LinkStatus, PieceState, Probed, Progress, Resume, Session, Spec, Stats};
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -32,8 +32,8 @@ pub struct Options {
     pub output: PathBuf,
     /// Worker count, clamped to 1...16 like `Download.threadCount`.
     pub connections: usize,
-    /// Interfaces to bond across (BSD names, preference order). Fewer than two
-    /// usable links, or too few threads for >= 2 slots each, means no bonding.
+    /// Interfaces to combine (BSD names), the default route's first. Fewer than
+    /// two, or too few threads for >= 2 slots each, means no bonding.
     pub bond: Vec<String>,
     /// Delay between initial worker spawns (`spawnStaggerNanos`, 100 ms).
     pub stagger: Duration,
@@ -85,7 +85,7 @@ impl Options {
         Spec {
             url: self.url.clone(),
             connections: self.connections,
-            bond: self.bond.clone(),
+            links: self.bond.iter().enumerate().map(|(i, id)| LinkRef { id: id.clone(), default: i == 0 }).collect(),
             stagger: self.stagger,
             write_buf: self.write_buf,
             max_attempts: self.max_attempts,
@@ -134,9 +134,11 @@ struct Ctx {
     /// The probe followed a redirect, so a 401/403/404 on the final URL may
     /// be an expired signed URL rather than a real refusal.
     redirected: AtomicBool,
-    policy: Policy,
-    links: Vec<Link>,
-    pools: Vec<Pool>,
+    /// Where the download starts, before redirects.
+    start: Target,
+    total: u64,
+    etag: Option<String>,
+    probe_deadline: Duration,
     file: Arc<std::fs::File>,
     /// A write took longer than [`SLOW_WRITE`]: from then on writes run on
     /// the blocking pool so a slow disk can't stall the async workers (and
@@ -152,14 +154,90 @@ struct Ctx {
     header_timeout: Duration,
     idle_timeout: Duration,
     total_written: AtomicU64,
-    link_bytes: Vec<AtomicU64>,
     retries: AtomicU64,
     throttled: AtomicU64,
     /// Default-link workers that got a good response head and are reading its
     /// body right now. The host's real connection allowance when it throttles.
     streaming: AtomicU64,
-    /// Default-link responses with a good head, ever. Drives the ramp.
+    /// The same over every link.
+    receiving: AtomicU64,
+    /// Responses with a good head, ever. Drives the ramp.
     heads_ok: AtomicU64,
+}
+
+/// What a worker needs to use one link.
+struct LinkState {
+    link: Link,
+    /// An extra link, bound to its interface. Its failures are the link's
+    /// problem and never the download's.
+    pinned: bool,
+    pool: Pool,
+    policy: Arc<Policy>,
+    bytes: Arc<AtomicU64>,
+    /// Follow the redirects over this link instead of using the default
+    /// link's answer: signed URLs are often tied to the address that asked.
+    resolve: bool,
+    own: tokio::sync::Mutex<Option<Arc<Dest>>>,
+}
+
+impl LinkState {
+    /// This link again, with no connections and nothing resolved.
+    fn fresh(&self, link: Link, resolve: bool) -> Arc<LinkState> {
+        Arc::new(LinkState {
+            link,
+            pinned: self.pinned,
+            pool: self.pool.empty(),
+            policy: self.policy.clone(),
+            bytes: self.bytes.clone(),
+            resolve,
+            own: Default::default(),
+        })
+    }
+
+    /// Where this link's workers send requests.
+    async fn dest(&self, ctx: &Ctx) -> Result<Arc<Dest>, FetchErr> {
+        if !self.resolve {
+            return Ok(ctx.dest.read().unwrap().clone());
+        }
+        let mut own = self.own.lock().await;
+        if let Some(d) = own.as_ref() {
+            return Ok(d.clone());
+        }
+        let probing = probe(&ctx.start, &self.link, &self.pool, &self.policy, ctx.http);
+        let (pr, dest, _) = match tokio::time::timeout(ctx.probe_deadline, probing).await {
+            Ok(Ok(p)) => p,
+            Ok(Err(f)) => {
+                return Err(match f.http_status {
+                    Some(status) if is_busy(status) => FetchErr::Throttled { status, retry_after: f.retry_after },
+                    Some(st) if st >= 500 => FetchErr::Again(f.message),
+                    _ if f.kind == FailureKind::Network => FetchErr::Retryable(f.message),
+                    _ => FetchErr::Fatal(f),
+                })
+            }
+            Err(_) => return Err(FetchErr::Retryable(format!("probe: no answer in {:?}", ctx.probe_deadline))),
+        };
+        if pr.total != Some(ctx.total) || !pr.ranges || (ctx.etag.is_some() && pr.etag != ctx.etag) {
+            return Err(FetchErr::Fatal(Fail::new(FailureKind::ValidatorChanged, "another file over this link", None)));
+        }
+        let dest = Arc::new(dest);
+        *own = Some(dest.clone());
+        Ok(dest)
+    }
+}
+
+/// Why a worker gave a piece on an extra link back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkTrouble {
+    /// The server won't serve this file over it.
+    Rejected,
+    /// It can't be used (bad certificate, busy through every attempt).
+    Unusable,
+    /// A connection failed.
+    Lost,
+    /// A connection failed that another worker already reported.
+    LostToo,
+    /// Its URL stopped working, as a signed one does when it expires.
+    Moved,
 }
 
 /// Counts a worker in `Ctx::streaming` until dropped (also on abort).
@@ -205,7 +283,12 @@ enum FetchErr {
     /// The URL moved under us (a 3xx on a worker request, or 401/403/404
     /// after the probe followed a redirect): re-resolve, or fail with this.
     Moved(Fail),
+    /// The connection failed.
     Retryable(String),
+    /// As `Retryable`, but another worker sharing the connection reported it.
+    LostToo(String),
+    /// The server answered and may do better next time.
+    Again(String),
     /// 429 / 503: the host wants fewer connections from us (`Retry-After`, if sent).
     Throttled { status: u16, retry_after: Option<Duration> },
 }
@@ -219,6 +302,8 @@ enum Outcome {
     /// cap that fails the download (the Swift engine had this bug; #38).
     /// `truncated`: the last attempt delivered some bytes but not all.
     Exhausted { attempts: u32, progressed: bool, truncated: bool },
+    /// Something about the extra link it ran on; says nothing about the piece.
+    Link(LinkTrouble),
 }
 
 enum Ev {
@@ -575,7 +660,7 @@ fn pwrite(file: &std::fs::File, buf: &[u8], at: u64) -> std::io::Result<()> {
 }
 
 /// Writes `buf` at `pos` and counts it. Empties `buf`.
-async fn write_out(ctx: &Ctx, link: usize, buf: &mut Vec<u8>, pos: &mut u64, written: &AtomicU64) -> Result<(), FetchErr> {
+async fn write_out(ctx: &Ctx, link: &LinkState, buf: &mut Vec<u8>, pos: &mut u64, written: &AtomicU64) -> Result<(), FetchErr> {
     if buf.is_empty() {
         return Ok(());
     }
@@ -601,22 +686,22 @@ async fn write_out(ctx: &Ctx, link: usize, buf: &mut Vec<u8>, pos: &mut u64, wri
     *pos += n;
     written.fetch_add(n, Ordering::AcqRel);
     ctx.total_written.fetch_add(n, Ordering::Relaxed);
-    ctx.link_bytes[link].fetch_add(n, Ordering::Relaxed);
+    link.bytes.fetch_add(n, Ordering::Relaxed);
     buf.clear();
     Ok(())
 }
 
-async fn fetch(ctx: &Ctx, link: usize, start: u64, end: u64, written: &AtomicU64) -> Result<(), FetchErr> {
+async fn fetch(ctx: &Ctx, link: &LinkState, start: u64, end: u64, written: &AtomicU64) -> Result<(), FetchErr> {
     use FetchErr::*;
     let offset = start + written.load(Ordering::Acquire);
     if offset > end {
         return Ok(());
     }
-    let pool = &ctx.pools[link];
-    let dest = ctx.dest.read().unwrap().clone();
+    let pool = &link.pool;
+    let dest = link.dest(ctx).await?;
     let mut sender: Sender = match pool.take() {
         Some(s) => s,
-        None => pool.connect(&dest.target, &dest.addrs, &ctx.links[link], ctx.http).await.map_err(|e| {
+        None => pool.connect(&dest.target, &dest.addrs, &link.link, ctx.http).await.map_err(|e| {
             if is_final_connect_error(&e) {
                 Fatal(connect_fail("connect", e))
             } else {
@@ -631,10 +716,14 @@ async fn fetch(ctx: &Ctx, link: usize, start: u64, end: u64, written: &AtomicU64
         }
         Ok(false) => Ok(()),
         Err(e) => {
-            if matches!(e, Retryable(_)) {
-                pool.discard(&sender);
-            }
-            Err(e)
+            Err(match e {
+                Retryable(m) if !pool.discard(&sender) => LostToo(m),
+                Again(m) => {
+                    pool.discard(&sender);
+                    Again(m)
+                }
+                e => e,
+            })
         }
     }
 }
@@ -642,11 +731,11 @@ async fn fetch(ctx: &Ctx, link: usize, start: u64, end: u64, written: &AtomicU64
 /// Sends the request and streams the body into the file. `Ok(true)` = the
 /// connection is clean and can be reused.
 #[allow(clippy::too_many_arguments)]
-async fn exchange(ctx: &Ctx, target: &Target, link: usize, sender: &mut Sender, offset: u64, end: u64, written: &AtomicU64) -> Result<bool, FetchErr> {
+async fn exchange(ctx: &Ctx, target: &Target, link: &LinkState, sender: &mut Sender, offset: u64, end: u64, written: &AtomicU64) -> Result<bool, FetchErr> {
     use FetchErr::*;
     sender.ready().await.map_err(|e| Retryable(format!("conn not ready: {e}")))?;
 
-    let mut rb = request(target, &ctx.policy, Method::GET, sender.is_h2());
+    let mut rb = request(target, &link.policy, Method::GET, sender.is_h2());
     if ctx.ranged {
         rb = rb.header(header::RANGE, format!("bytes={offset}-{end}"));
         if let Some(v) = &ctx.validator {
@@ -659,15 +748,15 @@ async fn exchange(ctx: &Ctx, target: &Target, link: usize, sender: &mut Sender, 
         Err(_) => return Err(Retryable(format!("no response head in {:?}", ctx.header_timeout))),
     };
 
-    ctx.policy.store_cookies(target, resp.headers());
+    link.policy.store_cookies(target, resp.headers());
     // RangeResponseValidator.validate
     let st = resp.status().as_u16();
     if status_is_redirect(resp.status()) {
         return Err(Moved(Fail::new(FailureKind::HttpStatus, format!("HTTP {st}: the URL moved"), Some(st))));
     }
     if st == 401 {
-        return Err(match ctx.policy.on_unauthorized(target, resp.headers()) {
-            Challenge::Retry => Retryable("HTTP 401: answering the Basic challenge".into()),
+        return Err(match link.policy.on_unauthorized(target, resp.headers()) {
+            Challenge::Retry => Again("HTTP 401: answering the Basic challenge".into()),
             Challenge::Unsupported => Fatal(Fail::new(FailureKind::Unsupported, "authentication scheme other than Basic", Some(401))),
             Challenge::AuthRequired if ctx.redirected.load(Ordering::Acquire) => Moved(Fail::status(401)),
             Challenge::AuthRequired => Fatal(Fail::status(401)),
@@ -705,12 +794,16 @@ async fn exchange(ctx: &Ctx, target: &Target, link: usize, sender: &mut Sender, 
             407 if target.route.proxy.is_some() => Fatal(proxy_auth()),
             401 | 403 | 404 | 407 | 410 | 451 => Fatal(Fail::status(st)),
             429 | 503 => Throttled { status: st, retry_after: retry_after(resp.headers()) },
-            _ => Retryable(format!("HTTP {st}")),
+            // Over an extra link any other refusal is about the link.
+            300..=499 if link.pinned => Fatal(Fail::status(st)),
+            _ => Again(format!("HTTP {st}")),
         });
     }
 
-    let _streaming = (link == 0).then(|| {
-        ctx.heads_ok.fetch_add(1, Ordering::AcqRel);
+    ctx.heads_ok.fetch_add(1, Ordering::AcqRel);
+    ctx.receiving.fetch_add(1, Ordering::AcqRel);
+    let _receiving = Streaming(&ctx.receiving);
+    let _streaming = (!link.pinned).then(|| {
         ctx.streaming.fetch_add(1, Ordering::AcqRel);
         Streaming(&ctx.streaming)
     });
@@ -780,8 +873,24 @@ fn rand01(seed: u64) -> f64 {
     (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
 }
 
+/// What a failure on an extra link says about the link. `None`: not the
+/// link's doing (a disk error), or worth another try in place.
+fn link_trouble(e: &FetchErr) -> Option<LinkTrouble> {
+    match e {
+        FetchErr::Fatal(f) => match f.kind {
+            FailureKind::Disk | FailureKind::Internal => None,
+            FailureKind::TlsCertificate => Some(LinkTrouble::Unusable),
+            _ => Some(LinkTrouble::Rejected),
+        },
+        FetchErr::Moved(_) => Some(LinkTrouble::Moved),
+        FetchErr::Retryable(_) => Some(LinkTrouble::Lost),
+        FetchErr::LostToo(_) => Some(LinkTrouble::LostToo),
+        FetchErr::Again(_) | FetchErr::Throttled { .. } => None,
+    }
+}
+
 /// `processChunkWithRetries`.
-async fn worker(ctx: Arc<Ctx>, id: u64, start: u64, end: u64, written: Arc<AtomicU64>, link: usize, tx: mpsc::UnboundedSender<Ev>) {
+async fn worker(ctx: Arc<Ctx>, id: u64, start: u64, end: u64, written: Arc<AtomicU64>, link: Arc<LinkState>, tx: mpsc::UnboundedSender<Ev>) {
     let at_spawn = written.load(Ordering::Acquire);
     let mut attempt = 0u32;
     // Attempts that count toward the piece's cap (not 429/503).
@@ -789,9 +898,17 @@ async fn worker(ctx: Arc<Ctx>, id: u64, start: u64, end: u64, written: Arc<Atomi
     loop {
         attempt += 1;
         let before = written.load(Ordering::Acquire);
-        match fetch(&ctx, link, start, end, &written).await {
+        match fetch(&ctx, &link, start, end, &written).await {
             Ok(()) => {
                 let _ = tx.send(Ev::Done { id, outcome: Outcome::Ok });
+                return;
+            }
+            // An extra link's failure gives the piece back at once; the
+            // coordinator decides about the link.
+            Err(e) if link.pinned && link_trouble(&e).is_some() => {
+                debug(format_args!("piece {id} over {}: {e:?}", link.link.name));
+                ctx.retries.fetch_add(1, Ordering::Relaxed);
+                let _ = tx.send(Ev::Done { id, outcome: Outcome::Link(link_trouble(&e).unwrap()) });
                 return;
             }
             Err(FetchErr::Fatal(m)) => {
@@ -802,18 +919,18 @@ async fn worker(ctx: Arc<Ctx>, id: u64, start: u64, end: u64, written: Arc<Atomi
                 let _ = tx.send(Ev::Done { id, outcome: Outcome::Moved(m) });
                 return;
             }
-            Err(e @ (FetchErr::Retryable(_) | FetchErr::Throttled { .. })) => {
+            Err(e @ (FetchErr::Retryable(_) | FetchErr::LostToo(_) | FetchErr::Again(_) | FetchErr::Throttled { .. })) => {
                 let mut floor = Duration::ZERO;
                 match e {
                     FetchErr::Throttled { status, retry_after } => {
                         debug(format_args!("piece {id} attempt {attempt}: HTTP {status}, Retry-After {retry_after:?}"));
                         ctx.throttled.fetch_add(1, Ordering::Relaxed);
                         floor = retry_after.unwrap_or_default();
-                        if link == 0 {
+                        if !link.pinned {
                             let _ = tx.send(Ev::Throttled);
                         }
                     }
-                    FetchErr::Retryable(m) => {
+                    FetchErr::Retryable(m) | FetchErr::LostToo(m) | FetchErr::Again(m) => {
                         counted += 1;
                         debug(format_args!("piece {id} attempt {attempt}: {m}"));
                     }
@@ -827,8 +944,12 @@ async fn worker(ctx: Arc<Ctx>, id: u64, start: u64, end: u64, written: Arc<Atomi
                     ctx.total_written.fetch_sub(w, Ordering::Relaxed);
                 }
                 // Only default-link workers feed demotion (pinned links say nothing about the host).
-                if link == 0 && got < plan::PROGRESS_CUTOFF {
+                if !link.pinned && got < plan::PROGRESS_CUTOFF {
                     let _ = tx.send(Ev::NoProgress);
+                }
+                if attempt >= ctx.max_attempts && link.pinned {
+                    let _ = tx.send(Ev::Done { id, outcome: Outcome::Link(LinkTrouble::Unusable) });
+                    return;
                 }
                 if attempt >= ctx.max_attempts {
                     let progressed = written.load(Ordering::Acquire) > at_spawn;
@@ -879,8 +1000,28 @@ impl Caps {
     }
 }
 
+/// A link this session knows, now or earlier.
+struct LinkSlot {
+    /// Interface name; `default` until the caller says which one it is.
+    id: String,
+    state: Arc<LinkState>,
+    status: LinkStatus,
+    /// When connections over it failed (`LinkStrikes`).
+    strikes: VecDeque<Instant>,
+    /// It resolved the URL again already.
+    moved: bool,
+}
+
 struct Coordinator {
     ctx: Arc<Ctx>,
+    /// Only ever grows, so `Running::link` stays valid.
+    links: Vec<LinkSlot>,
+    /// The unpinned slot, for the default route.
+    default: usize,
+    /// The slots the caller offers now, preferred first.
+    offered: Vec<usize>,
+    /// An extra link was used.
+    bonded: bool,
     pieces: Vec<Piece>,
     inflight: HashMap<u64, Running>,
     tx: mpsc::UnboundedSender<Ev>,
@@ -898,9 +1039,14 @@ struct Coordinator {
     ramp: usize,
     /// `heads_ok` when `ramp` last grew.
     ramp_mark: u64,
-    quotas: Vec<plan::LinkQuota>,
     next_id: u64,
     splits: u64,
+}
+
+impl LinkSlot {
+    fn new(id: &str, state: Arc<LinkState>) -> Self {
+        LinkSlot { id: id.into(), state, status: LinkStatus::Active, strikes: VecDeque::new(), moved: false }
+    }
 }
 
 const MAX_CHUNK_ATTEMPTS_FACTOR: u32 = 5; // maxChunkAttempts = maxAttemptsPerChunk × 5
@@ -950,22 +1096,206 @@ impl Coordinator {
         self.pieces.iter().all(|p| p.span().is_complete())
     }
 
-    /// `pickRoute`: the link with the most free slots.
-    fn pick_link(&self) -> usize {
-        if self.quotas.is_empty() {
-            return 0;
+    /// The worker budget split over the usable links; empty = default only.
+    fn quotas(&self) -> Vec<plan::LinkQuota> {
+        let usable: Vec<usize> = self.offered.iter().copied().filter(|&i| self.links[i].status == LinkStatus::Active).collect();
+        let mut quotas = plan::link_quotas(usable.len(), self.cap);
+        quotas.iter_mut().for_each(|q| q.link = usable[q.link]);
+        quotas
+    }
+
+    /// `pickRoute`: the link with the most free slots. A piece the default
+    /// route `failed` to move goes to an extra link even if that is full, or a
+    /// dead Wi-Fi would fail a download the phone could finish.
+    fn pick_link(&self, failed: bool) -> usize {
+        let (quotas, taken) = (self.quotas(), self.connections_per_link());
+        if failed {
+            if let Some(q) = quotas.iter().filter(|q| q.link != self.default).min_by_key(|q| taken[q.link]) {
+                return q.link;
+            }
         }
-        let mut occupied = vec![0usize; self.ctx.links.len()];
-        for r in self.inflight.values() {
-            occupied[r.link] += 1;
+        plan::next_link(&quotas, &taken).unwrap_or(self.default)
+    }
+
+    fn connections_per_link(&self) -> Vec<usize> {
+        let mut n = vec![0usize; self.links.len()];
+        self.inflight.values().for_each(|r| n[r.link] += 1);
+        n
+    }
+
+    fn pinned_inflight(&self) -> usize {
+        self.inflight.values().filter(|r| self.links[r.link].state.pinned).count()
+    }
+
+    /// Bytes the default route carried. Alone it judges the host: total speed
+    /// would hide a dead default link behind a healthy phone.
+    fn default_bytes(&self) -> u64 {
+        self.links.iter().filter(|l| !l.state.pinned).map(|l| l.state.bytes.load(Ordering::Relaxed)).sum()
+    }
+
+    /// Every link's share, one entry per interface.
+    fn link_progress(&self) -> Vec<LinkProgress> {
+        let connections = self.connections_per_link();
+        let mut out: Vec<LinkProgress> = Vec::new();
+        for (i, l) in self.links.iter().enumerate() {
+            let bytes = l.state.bytes.load(Ordering::Relaxed);
+            // An interface has two slots when it became, or was, the default
+            // route: the one in use says how it is.
+            let current = i == self.default || self.offered.contains(&i);
+            match out.iter_mut().find(|o| o.id == l.id) {
+                Some(o) => {
+                    o.bytes += bytes;
+                    o.connections += connections[i];
+                    if current {
+                        o.status = l.status;
+                    }
+                }
+                None => out.push(LinkProgress { id: l.id.clone(), bytes, connections: connections[i], status: l.status }),
+            }
         }
-        plan::next_link(&self.quotas, &occupied).unwrap_or(0)
+        out
+    }
+
+    /// `link_progress` while there is a split to show.
+    fn shown_links(&self) -> Vec<LinkProgress> {
+        let involved = !self.quotas().is_empty() || self.pinned_inflight() > 0 || self.links.iter().any(|l| l.status != LinkStatus::Active);
+        if involved { self.link_progress() } else { Vec::new() }
+    }
+
+    async fn cancel_link(&mut self, link: usize) -> bool {
+        let ids: Vec<u64> = self.inflight.iter().filter(|(_, r)| r.link == link).map(|(id, _)| *id).collect();
+        for id in &ids {
+            self.cancel(*id).await;
+        }
+        !ids.is_empty()
+    }
+
+    /// `excludeLink`: its other workers would only fail too.
+    async fn exclude(&mut self, link: usize, status: LinkStatus) {
+        debug(format_args!("link {}: {status:?}", self.links[link].id));
+        self.links[link].status = status;
+        self.cancel_link(link).await;
+    }
+
+    async fn link_failed(&mut self, link: usize, trouble: LinkTrouble) {
+        if self.links[link].status != LinkStatus::Active {
+            return;
+        }
+        match trouble {
+            LinkTrouble::Rejected => self.exclude(link, LinkStatus::Rejected).await,
+            LinkTrouble::Unusable => self.exclude(link, LinkStatus::Down).await,
+            LinkTrouble::LostToo => {}
+            LinkTrouble::Lost => {
+                let now = Instant::now();
+                let strikes = &mut self.links[link].strikes;
+                strikes.retain(|t| now.duration_since(*t) <= plan::STRIKE_WINDOW);
+                strikes.push_back(now);
+                if strikes.len() >= plan::MAX_STRIKES {
+                    self.exclude(link, LinkStatus::Down).await;
+                }
+            }
+            LinkTrouble::Moved if self.links[link].moved => self.exclude(link, LinkStatus::Rejected).await,
+            LinkTrouble::Moved => {
+                // Start over from the original URL, over this link. Its other
+                // workers hold connections to the old address.
+                self.cancel_link(link).await;
+                let slot = &mut self.links[link];
+                slot.moved = true;
+                slot.state = slot.state.fresh(slot.state.link.clone(), true);
+            }
+        }
+    }
+
+    /// `refreshLinks` / `updateBonding`: the links that can be used now.
+    async fn set_links(&mut self, refs: &[LinkRef]) {
+        // A proxy must not be bypassed, and one stream can't be shared out.
+        if self.caps.single || self.ctx.start.route.proxy.is_some() {
+            return;
+        }
+        if let Some(d) = refs.iter().find(|r| r.default) {
+            if self.links[self.default].id == Link::default_route().name {
+                self.links[self.default].id = d.id.clone();
+            } else if self.links[self.default].id != d.id {
+                // The default route moved to another interface. New
+                // connections must not reuse the old one's.
+                let state = self.links[self.default].state.clone();
+                let state = LinkState { bytes: Arc::default(), ..Arc::into_inner(state.fresh(Link::default_route(), false)).unwrap() };
+                self.default = self.links.len();
+                self.links.push(LinkSlot::new(&d.id, Arc::new(state)));
+            }
+        }
+        let resolve = self.ctx.redirected.load(Ordering::Acquire);
+        let mut offered = Vec::new();
+        for r in refs {
+            if r.default {
+                offered.push(self.default);
+                continue;
+            }
+            let known = self.links.iter().position(|l| l.state.pinned && l.id == r.id);
+            if let Some(i) = known.filter(|i| self.offered.contains(i)) {
+                offered.push(i);
+                continue;
+            }
+            // New, or back: a replugged phone can have another index.
+            let link = match Link::named(&r.id) {
+                Ok(l) => l,
+                Err(e) => {
+                    debug(format_args!("link {}: {e:#}", r.id));
+                    continue;
+                }
+            };
+            match known {
+                Some(i) => {
+                    self.cancel_link(i).await;
+                    let slot = &mut self.links[i];
+                    slot.state = slot.state.fresh(link, slot.state.resolve || resolve);
+                    // A refusal is about the link's address, so that one stays.
+                    if slot.status == LinkStatus::Down {
+                        slot.status = LinkStatus::Active;
+                        slot.strikes.clear();
+                    }
+                    offered.push(i);
+                }
+                None => {
+                    let base = &self.links[self.default].state;
+                    let state = LinkState {
+                        link,
+                        pinned: true,
+                        pool: base.pool.empty(),
+                        policy: Arc::new(base.policy.fork()),
+                        bytes: Arc::default(),
+                        resolve,
+                        own: Default::default(),
+                    };
+                    offered.push(self.links.len());
+                    self.links.push(LinkSlot::new(&r.id, Arc::new(state)));
+                }
+            }
+        }
+        self.offered = offered;
+        // Workers on a link that is gone would only notice at a timeout.
+        for i in 0..self.links.len() {
+            let gone = !refs.iter().any(|r| r.id == self.links[i].id);
+            let pinned = self.links[i].state.pinned;
+            // The default route's own are left alone unless it moved away.
+            if gone && (pinned || i != self.default) && self.cancel_link(i).await && pinned && self.links[i].status == LinkStatus::Active {
+                self.links[i].status = LinkStatus::Down;
+            }
+        }
+        debug(format_args!("links: {:?}", self.offered.iter().map(|&i| &self.links[i].id).collect::<Vec<_>>()));
+    }
+
+    /// Forgets every connection. No worker may be running.
+    fn reset_links(&self) {
+        self.links.iter().for_each(|l| l.state.pool.reset());
     }
 
     fn spawn(&mut self, id: u64) {
         let Some(p) = self.pieces.iter().find(|p| p.id == id) else { return };
-        let link = self.pick_link();
-        let handle = tokio::spawn(worker(self.ctx.clone(), p.id, p.start, p.end, p.written.clone(), link, self.tx.clone()));
+        let link = self.pick_link(p.attempts > 0);
+        let state = self.links[link].state.clone();
+        self.bonded |= state.pinned;
+        let handle = tokio::spawn(worker(self.ctx.clone(), p.id, p.start, p.end, p.written.clone(), state, self.tx.clone()));
         self.inflight.insert(id, Running { handle, link });
     }
 
@@ -1171,36 +1501,27 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
         Ok(t) => t.via(spec.route.clone()),
         Err(e) => return failed(Fail::new(FailureKind::BadUrl, format!("{e:#}"), None), Vec::new()),
     };
-    if spec.route.proxy.is_some() && !spec.bond.is_empty() {
-        return failed(Fail::new(FailureKind::Unsupported, "a proxy with combined connections", None), Vec::new());
-    }
     let policy = Policy::new(&target, &spec.user_agent, &spec.headers, spec.credential.clone());
     let threads = spec.connections.clamp(1, plan::MAX_THREADS);
 
-    // Links: bonding only when >= 2 links fit at >= 2 slots each, else the default route.
-    let mut links = Vec::new();
-    for name in &spec.bond {
-        match Link::named(name) {
-            Ok(l) => links.push(l),
-            Err(e) => return failed(Fail::new(FailureKind::Unsupported, format!("{e:#}"), None), Vec::new()),
-        }
-    }
-    let quotas = plan::link_quotas(links.len(), threads);
-    let bonded = !quotas.is_empty();
-    if !bonded {
-        links = vec![Link::default_route()];
-    } else {
-        links.truncate(quotas.len());
-    }
-    // HTTP/2: spread this link's workers over up to `h2_conns` connections.
+    // HTTP/2: spread a link's workers over up to `h2_conns` connections.
     let h2_conns = spec.h2_conns.clamp(1, plan::MAX_THREADS);
-    let pools: Vec<Pool> = links.iter().map(|_| Pool::new(h2_conns, threads.div_ceil(h2_conns))).collect();
+    let base = LinkState {
+        link: Link::default_route(),
+        pinned: false,
+        pool: Pool::new(h2_conns, threads.div_ceil(h2_conns)),
+        policy: Arc::new(policy),
+        bytes: Arc::default(),
+        resolve: false,
+        own: Default::default(),
+    };
+    let mut links = spec.links.clone();
 
     // Probe, cancellable. Connect (10 s) plus two request heads bounds one try.
     let probe_deadline = net::CONNECT_TIMEOUT + spec.header_timeout * 2;
     let mut pending_connections = None;
     let probed = {
-        let probing = patient_probe(&target, &links[0], &pools[0], &policy, &spec, probe_deadline);
+        let probing = patient_probe(&target, &base.link, &base.pool, &base.policy, &spec, probe_deadline);
         tokio::pin!(probing);
         loop {
             tokio::select! {
@@ -1209,6 +1530,7 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
                     Some(Command::Cancel) | None => return Event::Stopped { pieces: Vec::new() },
                     Some(Command::Begin { .. }) => debug(format_args!("Begin before Probed: ignored")),
                     Some(Command::SetConnections(n)) => pending_connections = Some(n),
+                    Some(Command::SetLinks(l)) => links = l,
                 },
             }
         }
@@ -1217,7 +1539,7 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
         Ok(p) => p,
         Err(f) => return failed(f, Vec::new()),
     };
-    let protocol = if pools[0].is_h2() { "h2" } else { "http/1.1" };
+    let protocol = if base.pool.is_h2() { "h2" } else { "http/1.1" };
     let _ = events.send(Event::Probed(Probed {
         total: pr.total,
         ranges: pr.ranges,
@@ -1233,6 +1555,7 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
         match cmds.recv().await {
             Some(Command::Begin { partial_path, initial_cap, resume }) => break (partial_path, initial_cap, resume),
             Some(Command::SetConnections(n)) => threads = n.clamp(1, plan::MAX_THREADS),
+            Some(Command::SetLinks(l)) => links = l,
             Some(Command::Cancel) | None => return Event::Stopped { pieces: Vec::new() },
         }
     };
@@ -1312,10 +1635,10 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
     let ctx = Arc::new(Ctx {
         dest: std::sync::RwLock::new(Arc::new(dest)),
         redirected: AtomicBool::new(redirected),
-        policy,
-        link_bytes: links.iter().map(|_| AtomicU64::new(0)).collect(),
-        links,
-        pools,
+        start: target.clone(),
+        total,
+        etag: pr.etag.clone(),
+        probe_deadline,
         file: Arc::new(file),
         slow_disk: AtomicBool::new(false),
         validator,
@@ -1329,6 +1652,7 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
         retries: AtomicU64::new(0),
         throttled: AtomicU64::new(0),
         streaming: AtomicU64::new(0),
+        receiving: AtomicU64::new(0),
         heads_ok: AtomicU64::new(0),
     });
 
@@ -1338,6 +1662,10 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
     let cap = caps.effective();
     let mut co = Coordinator {
         ctx: ctx.clone(),
+        links: vec![LinkSlot::new(&Link::default_route().name, Arc::new(base))],
+        default: 0,
+        offered: Vec::new(),
+        bonded: false,
         pieces: spans
             .into_iter()
             .map(|s| Piece { id: s.id, start: s.start, end: s.end, written: Arc::new(AtomicU64::new(s.written)), attempts: 0 })
@@ -1348,10 +1676,10 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
         cap,
         ramp: if spec.ramp { 2 } else { plan::MAX_THREADS },
         ramp_mark: 0,
-        quotas,
         next_id,
         splits: 0,
     };
+    co.set_links(&links).await;
 
     let total_attempt_cap = spec.max_attempts.max(1) * MAX_CHUNK_ATTEMPTS_FACTOR;
     let mut staggering = true;
@@ -1389,10 +1717,14 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
                         co.fill_idle_slots().await;
                     }
                 }
+                Some(Command::SetLinks(l)) => {
+                    co.set_links(&l).await;
+                    co.fill_idle_slots().await;
+                }
             },
             // `fillWorkersUpToTarget`: one spawn per stagger tick.
             _ = stagger.tick(), if staggering => {
-                co.grow_ramp(ctx.heads_ok.load(Ordering::Acquire), ctx.streaming.load(Ordering::Acquire));
+                co.grow_ramp(ctx.heads_ok.load(Ordering::Acquire), ctx.receiving.load(Ordering::Acquire));
                 let spans = co.spans();
                 let next = spans.iter().find(|s| !s.is_complete() && !co.inflight.contains_key(&s.id)).map(|s| s.id);
                 match next {
@@ -1406,11 +1738,12 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
                 let Some(ev) = ev else { break End::Fail(Fail::new(FailureKind::Internal, "worker channel closed", None)) };
                 match ev {
                     Ev::Done { id, outcome } => {
-                        if co.inflight.remove(&id).is_none() {
+                        let Some(Running { link, .. }) = co.inflight.remove(&id) else {
                             continue; // a worker we already cancelled (split/demotion)
-                        }
+                        };
                         match outcome {
                             Outcome::Ok => {}
+                            Outcome::Link(trouble) => co.link_failed(link, trouble).await,
                             Outcome::Fatal(f) => break End::Fail(f),
                             Outcome::Moved(f) => {
                                 if re_resolves == 0 {
@@ -1422,15 +1755,17 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
                                 // origin; the probe must not reuse them for
                                 // the original one.
                                 co.abort_all().await;
-                                ctx.pools.iter().for_each(Pool::reset);
-                                let again = tokio::time::timeout(probe_deadline, probe(&target, &ctx.links[0], &ctx.pools[0], &ctx.policy, spec.http)).await;
+                                co.reset_links();
+                                let main = co.links[co.default].state.clone();
+                                let again = tokio::time::timeout(probe_deadline, probe(&target, &main.link, &main.pool, &main.policy, spec.http)).await;
                                 match again {
                                     Ok(Ok((p2, d2, r2))) => {
                                         if p2.total != Some(total) || (pr.etag.is_some() && p2.etag != pr.etag) {
                                             break End::Fail(Fail::new(FailureKind::ValidatorChanged, "the file changed on the server (re-resolve)", None));
                                         }
-                                        // pools[0] now holds the new final origin's connections.
-                                        ctx.pools.iter().skip(1).for_each(Pool::reset);
+                                        for l in co.links.iter_mut().filter(|l| l.state.pinned) {
+                                            l.state = l.state.fresh(l.state.link.clone(), r2);
+                                        }
                                         *ctx.dest.write().unwrap() = Arc::new(d2);
                                         ctx.redirected.store(r2, Ordering::Release);
                                     }
@@ -1487,12 +1822,16 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
                         // HostCapStore learns the same cap, across downloads).
                         // Never raised again within this download.
                         let active = ctx.streaming.load(Ordering::Acquire) as usize;
-                        let new_cap = active.max(1);
+                        // With extra links only the default route's share is
+                        // too big, and splitting the smaller budget again
+                        // shrinks it: this converges over a few answers.
+                        let own_cap = active.max(1);
+                        let new_cap = own_cap + co.pinned_inflight();
                         if new_cap < co.cap {
                             debug(format_args!("throttled: cap {} -> {new_cap} ({active} workers receiving)", co.cap));
                             co.caps.throttled = Some(new_cap);
                             co.cap = co.caps.effective();
-                            let _ = events.send(Event::CapLearned { cap: co.cap, reason: CapReason::Throttled });
+                            let _ = events.send(Event::CapLearned { cap: co.cap.min(own_cap), reason: CapReason::Throttled });
                             co.cancel_excess().await;
                         }
                         let merged = co.coalesce_unstarted();
@@ -1505,9 +1844,9 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
             _ = tick.tick() => {
                 let now = Instant::now();
                 let bytes = ctx.total_written.load(Ordering::Relaxed);
-                samples.push_back((now, bytes));
+                samples.push_back((now, co.default_bytes()));
                 ticks += 1;
-                if !staggering && co.grow_ramp(ctx.heads_ok.load(Ordering::Acquire), ctx.streaming.load(Ordering::Acquire)) {
+                if !staggering && co.grow_ramp(ctx.heads_ok.load(Ordering::Acquire), ctx.receiving.load(Ordering::Acquire)) {
                     co.fill_idle_slots().await;
                 }
                 if ticks % 20 == 0 {
@@ -1521,6 +1860,7 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
                     cap: co.limit(),
                     limited_by: co.caps.limited_by(),
                     protocol,
+                    links: co.shown_links(),
                 }));
                 while samples.front().is_some_and(|(t, _)| now.duration_since(*t) > Duration::from_secs(3)) {
                     samples.pop_front();
@@ -1550,7 +1890,7 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
                     }
                     last_progress.0 = now;
                     co.abort_all().await;
-                    ctx.pools.iter().for_each(Pool::reset);
+                    co.reset_links();
                     co.fill_idle_slots().await;
                 }
             }
@@ -1576,9 +1916,9 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
                     splits: co.splits,
                     retries: ctx.retries.load(Ordering::Relaxed),
                     final_workers,
-                    link_bytes: ctx.links.iter().zip(&ctx.link_bytes).map(|(l, b)| (l.name.clone(), b.load(Ordering::Relaxed))).collect(),
-                    bonded,
-                    protocol: if ctx.pools[0].is_h2() { "h2" } else { "http/1.1" },
+                    link_bytes: co.link_progress().into_iter().map(|l| (l.id, l.bytes)).collect(),
+                    bonded: co.bonded,
+                    protocol: if co.links[co.default].state.pool.is_h2() { "h2" } else { "http/1.1" },
                     throttled: ctx.throttled.load(Ordering::Relaxed),
                 },
             }

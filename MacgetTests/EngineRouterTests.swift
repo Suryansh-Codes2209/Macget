@@ -4,12 +4,10 @@ import XCTest
 final class EngineRouterTests: XCTestCase {
 
     private func choose(preferred: HTTPEngine = .rust, url: String = "https://example.com/f.bin", kind: DownloadKind = .httpFile,
-                        proxy: ProxyRoute = .direct(perAddress: false), bonding: Bool = false) -> HTTPEngine {
+                        proxy: ProxyRoute = .direct(perAddress: false)) -> HTTPEngine {
         var download = Download(url: URL(string: url)!, destinationFolder: URL(fileURLWithPath: "/tmp"), filename: "f.bin")
         download.kind = kind
-        var settings = AppSettings()
-        settings.bonding.enabled = bonding
-        return EngineRouter.choose(preferred: preferred, download: download, settings: settings, proxy: proxy)
+        return EngineRouter.choose(preferred: preferred, download: download, proxy: proxy)
     }
 
     func test_swiftUnlessAskedForRust() {
@@ -26,7 +24,6 @@ final class EngineRouterTests: XCTestCase {
 
     func test_whatRustCannotDoStaysOnSwift() {
         XCTAssertEqual(choose(proxy: .other), .swift)
-        XCTAssertEqual(choose(bonding: true), .swift)
         XCTAssertEqual(choose(url: "ftp://example.com/f.bin"), .swift)
         XCTAssertEqual(choose(kind: .media), .swift)
         XCTAssertEqual(choose(kind: .torrent), .swift)

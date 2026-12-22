@@ -19,7 +19,9 @@ final class RustEngineMessagesTests: XCTestCase {
             .progress(.init(bytes: 600, total: 1000,
                             pieces: [.init(id: 1, start: 0, end: 499, written: 500, active: false),
                                      .init(id: 2, start: 500, end: 999, written: 100, active: true)],
-                            workers: 1, cap: 4, limitedBy: .learnedHostCap, protocol: "http/1.1")),
+                            workers: 1, cap: 4, limitedBy: .learnedHostCap, protocol: "http/1.1",
+                            links: [.init(id: "en0", bytes: 500, connections: 1, status: .active),
+                                    .init(id: "en7", bytes: 100, connections: 0, status: .rejected)])),
             .capLearned(cap: 2, reason: .throttled),
             .stalled,
             .done(bytes: 1000, stats: .init(splits: 1, retries: 0)),
@@ -37,6 +39,7 @@ final class RustEngineMessagesTests: XCTestCase {
                    resume: .init(pieces: [.init(id: 1, start: 0, end: 499, written: 500),
                                           .init(id: 2, start: 500, end: 999, written: 0)], etag: "\"abc\"")),
             .setConnections(8),
+            .setLinks([.init(id: "en0", default: true), .init(id: "en7")]),
             .cancel,
         ]
         XCTAssertEqual(try commands.map { try object(JSONEncoder().encode($0)) }, try fixture("commands.jsonl").map(object))
@@ -46,7 +49,7 @@ final class RustEngineMessagesTests: XCTestCase {
         let full = RustSpec(url: "https://example.com/f.bin", connections: 8, maxAttempts: 5,
                             userAgent: "Macget/1.8 (macOS 26.4)",
                             headers: [["Cookie", "sid=1"], ["Referer", "https://example.com/"]],
-                            credential: .init(user: "u", password: "p"), bond: ["en0", "en7"], idleTimeoutMs: 20000)
+                            credential: .init(user: "u", password: "p"), links: [.init(id: "en0", default: true), .init(id: "en7")], idleTimeoutMs: 20000)
         let lines = try fixture("specs.jsonl").map(object)
         XCTAssertEqual(try object(JSONEncoder().encode(RustSpec(url: "https://example.com/f.bin"))), lines[0])
         // The app leaves these at the engine's defaults.

@@ -74,19 +74,33 @@ pub struct Link {
     pub name: String,
     /// `None` = let the routing table decide (default route).
     pub ifindex: Option<NonZeroU32>,
+    /// Test links only: every connection goes here, whatever was asked for.
+    pub to: Option<SocketAddr>,
+}
+
+static TEST_LINKS: Mutex<Vec<(String, SocketAddr)>> = Mutex::new(Vec::new());
+
+/// Makes `name` a link that reaches only `to`, so tests can give an extra
+/// link a server of its own without a second network. Process-wide.
+#[doc(hidden)]
+pub fn set_test_link(name: &str, to: SocketAddr) {
+    TEST_LINKS.lock().unwrap().push((name.into(), to));
 }
 
 impl Link {
     pub fn default_route() -> Self {
-        Link { name: "default".into(), ifindex: None }
+        Link { name: "default".into(), ifindex: None, to: None }
     }
 
     /// Resolves a BSD interface name (`en0`) to its index.
     pub fn named(name: &str) -> anyhow::Result<Self> {
+        if let Some((_, to)) = TEST_LINKS.lock().unwrap().iter().rev().find(|(n, _)| n == name) {
+            return Ok(Link { name: name.into(), ifindex: None, to: Some(*to) });
+        }
         let c = std::ffi::CString::new(name)?;
         let idx = unsafe { libc::if_nametoindex(c.as_ptr()) };
         let ifindex = NonZeroU32::new(idx).ok_or_else(|| anyhow!("no such interface: {name}"))?;
-        Ok(Link { name: name.into(), ifindex: Some(ifindex) })
+        Ok(Link { name: name.into(), ifindex: Some(ifindex), to: None })
     }
 }
 
@@ -239,6 +253,7 @@ pub const ADDRESS_STAGGER: std::time::Duration = std::time::Duration::from_milli
 /// quarter second instead of the whole connect timeout. The caller bounds the
 /// total time.
 pub async fn connect_any(addrs: &[SocketAddr], link: &Link) -> anyhow::Result<tokio::net::TcpStream> {
+    let addrs = link.to.as_ref().map_or(addrs, std::slice::from_ref);
     let mut racing = tokio::task::JoinSet::new();
     let mut next = 0;
     let mut last_err = None;
@@ -376,6 +391,11 @@ impl Pool {
         Pool { idle: Mutex::default(), shared: Mutex::default(), h2_conns: h2_conns.max(1), streams_per_conn: streams_per_conn.max(1) }
     }
 
+    /// A pool of the same shape with nothing in it.
+    pub fn empty(&self) -> Pool {
+        Pool::new(self.h2_conns, self.streams_per_conn)
+    }
+
     pub fn take(&self) -> Option<Sender> {
         {
             let mut shared = self.shared.lock().unwrap();
@@ -421,10 +441,15 @@ impl Pool {
     /// this after a burst of 429s); without eviction every retry would land
     /// on the same dead connection. In-flight streams on it keep their
     /// clones and end on their own timeouts.
-    pub fn discard(&self, s: &Sender) {
-        if let Sender::H2 { _lease: lease, .. } = s {
-            self.shared.lock().unwrap().conns.retain(|(_, l)| !Arc::ptr_eq(l, lease));
-        }
+    ///
+    /// False when another stream already reported this connection, so one lost
+    /// connection counts as one failure however many workers shared it.
+    pub fn discard(&self, s: &Sender) -> bool {
+        let Sender::H2 { _lease: lease, .. } = s else { return true };
+        let mut shared = self.shared.lock().unwrap();
+        let before = shared.conns.len();
+        shared.conns.retain(|(_, l)| !Arc::ptr_eq(l, lease));
+        shared.conns.len() < before
     }
 
     /// Forgets every shared HTTP/2 connection (stall watchdog restart).

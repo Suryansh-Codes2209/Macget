@@ -275,6 +275,7 @@ One PR at a time: PR, merge, pull main, next. Until PR 17 the Swift engine is th
 **PR 16. Bonding.** (3 to 4 d plus a hardware session)
 - Scope: `set_links`, link strikes and rejection, re-admission, per-link connections and status, demotion on the default link's own throughput; adapter feeds `LinkStatBuilder`; router stops excluding bonded downloads.
 - Tests: `BondingCoordinatorTests` equivalents against a fake bridge; Rust tests with two loopback aliases where possible; manual Wi-Fi + iPhone run, recorded as benchmark scenario e.
+- As built: the default link stays unpinned (a pinned one would bypass a VPN), unlike the POC. `links` replaces `bond` in the spec. The Wi-Fi + iPhone run is still to do.
 
 **PR 17. Unknown-size streams, then default flip (1.9.0).** (1 to 2 d)
 - Scope: unbounded single stream in Rust; app default becomes Rust; the toggle becomes "Use the classic download engine". Fallback stays.

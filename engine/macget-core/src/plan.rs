@@ -22,6 +22,8 @@ pub const DEMOTE_THRESHOLD: usize = 4; // DemotionPolicy.threshold
 pub const DEMOTE_WINDOW_SECS: f64 = 10.0; // DemotionPolicy.windowSeconds
 pub const PROGRESS_CUTOFF: u64 = 16 * 1024; // DemotionPolicy.progressCutoff
 pub const HEALTHY_THROUGHPUT: f64 = 16.0 * 1024.0; // DemotionPolicy.healthyThroughputBytesPerSecond
+pub const MAX_STRIKES: usize = 3; // LinkStrikes.threshold
+pub const STRIKE_WINDOW: std::time::Duration = std::time::Duration::from_secs(30); // LinkStrikes.window
 pub const MIN_SLOTS_PER_LINK: usize = 2; // BondingPolicy.minimumSlotsPerLink
 
 /// A byte range `[start, end]` (inclusive, like Swift's `Chunk`) plus how many

@@ -2,7 +2,7 @@
 //! files). Regenerate with `UPDATE_FIXTURES=1 cargo test -p macget-ffi --test fixtures`
 //! and review the diff: a change here is a protocol change.
 
-use macget_core::session::{CapReason, Event, FailureKind, LimitedBy, PieceState, Probed, Progress, Resume, Stats};
+use macget_core::session::{CapReason, Event, FailureKind, LimitedBy, LinkProgress, LinkRef, LinkStatus, PieceState, Probed, Progress, Resume, Stats};
 use macget_ffi::wire::{command_from_json, event_to_json, spec_from_json, WireCommand};
 use serde_json::Value;
 
@@ -29,6 +29,10 @@ fn events() -> Vec<Event> {
             cap: 4,
             limited_by: LimitedBy::LearnedHostCap,
             protocol: "http/1.1",
+            links: vec![
+                LinkProgress { id: "en0".into(), bytes: 500, connections: 1, status: LinkStatus::Active },
+                LinkProgress { id: "en7".into(), bytes: 100, connections: 0, status: LinkStatus::Rejected },
+            ],
         }),
         Event::CapLearned { cap: 2, reason: CapReason::Throttled },
         Event::Stalled,
@@ -85,6 +89,7 @@ fn commands_and_specs_in_the_fixture_parse() {
                 resume: Some(Resume { pieces: vec![piece(1, 0, 499, 500, false), piece(2, 500, 999, 0, false)], etag: Some("\"abc\"".into()), last_modified: None }),
             },
             WireCommand::SetConnections(8),
+            WireCommand::SetLinks(vec![LinkRef { id: "en0".into(), default: true }, LinkRef { id: "en7".into(), default: false }]),
             WireCommand::Cancel,
         ]
     );

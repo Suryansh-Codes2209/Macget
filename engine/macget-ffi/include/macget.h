@@ -33,7 +33,7 @@ const char *mg_version(void);
  * `user` must stay valid until the terminal event. */
 uint64_t mg_start(const char *spec_json, mg_event_callback callback, void *user);
 
-/* Sends {"type":"begin"|"set_connections"|"cancel", ...}. MG_OK, or one of
+/* Sends {"type":"begin"|"set_connections"|"set_links"|"cancel", ...}. MG_OK, or one of
  * MG_UNKNOWN_HANDLE (finished or never started), MG_BAD_JSON, MG_INTERNAL. */
 int mg_send(uint64_t handle, const char *command_json);
 

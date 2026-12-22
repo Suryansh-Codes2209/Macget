@@ -90,6 +90,9 @@ pub enum Command {
     /// the piece table says are there. `initial_cap` limits workers from the
     /// start, e.g. a cap the app learned for this host earlier.
     Begin { partial_path: PathBuf, initial_cap: Option<usize>, resume: Option<Resume> },
+    /// Change the worker count mid-download (`adjustThreadCount`), 1...16.
+    /// Learned, demoted and throttled caps still apply on top.
+    SetConnections(usize),
     /// Stop as soon as possible; the session ends with `Stopped`.
     Cancel,
 }
@@ -145,7 +148,22 @@ pub struct Progress {
     pub workers: usize,
     /// Workers allowed right now (ramp and learned cap).
     pub cap: usize,
+    /// What holds the worker count where it is.
+    pub limited_by: LimitedBy,
     pub protocol: &'static str,
+}
+
+/// Swift's `ThreadLimitReason`, plus `Throttled`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitedBy {
+    /// Running at the user's setting.
+    UserSetting,
+    /// A cap the app learned for this host earlier (`initial_cap`).
+    LearnedHostCap,
+    /// This download halved itself after rapid failures.
+    Demoted,
+    /// The host answered 429/503 and the cap fell to the workers still receiving.
+    Throttled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +187,9 @@ pub enum FailureKind {
     WrongContentRange,
     /// The server's TLS certificate was rejected.
     TlsCertificate,
+    /// A download without Range support kept ending early (every attempt
+    /// restarts from byte 0).
+    Truncated,
     /// The file on the server is not the one the resumed bytes came from
     /// (ETag, Last-Modified or size differ, or `If-Range` got a full 200).
     /// Start over without the partial.
@@ -256,6 +277,11 @@ impl Session {
     /// Sends `Command::Begin`. Ignored unless the session is waiting after `Probed`.
     pub fn begin(&self, partial_path: impl Into<PathBuf>, initial_cap: Option<usize>, resume: Option<Resume>) {
         let _ = self.commands.send(Command::Begin { partial_path: partial_path.into(), initial_cap, resume });
+    }
+
+    /// Sends `Command::SetConnections`. Takes effect once transferring.
+    pub fn set_connections(&self, n: usize) {
+        let _ = self.commands.send(Command::SetConnections(n));
     }
 
     pub fn cancel(&self) {

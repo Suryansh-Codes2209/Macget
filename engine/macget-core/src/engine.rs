@@ -24,7 +24,7 @@ use tokio::task::JoinHandle;
 use crate::net::{self, HttpMode, Link, Pool, Sender, Target};
 use crate::plan::{self, Span};
 use crate::request::{self, Challenge, Policy};
-use crate::session::{CapReason, Command, Event, FailureKind, PieceState, Probed, Progress, Resume, Session, Spec, Stats};
+use crate::session::{CapReason, Command, Event, FailureKind, LimitedBy, PieceState, Probed, Progress, Resume, Session, Spec, Stats};
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -210,7 +210,8 @@ enum Outcome {
     /// `attempts` counts only real failures: 429/503 are the host asking us
     /// to wait, not a broken piece, so they never move a piece toward the
     /// cap that fails the download (the Swift engine had this bug; #38).
-    Exhausted { attempts: u32, progressed: bool },
+    /// `truncated`: the last attempt delivered some bytes but not all.
+    Exhausted { attempts: u32, progressed: bool, truncated: bool },
 }
 
 enum Ev {
@@ -286,9 +287,43 @@ fn request(target: &Target, policy: &Policy, method: Method, h2: bool) -> hyper:
 }
 
 /// `Retry-After` as delta-seconds (the HTTP-date form is ignored), capped at 5 min.
+/// Longest `Retry-After` honoured (Swift's `RetryAfter` cap).
+const RETRY_AFTER_CAP: Duration = Duration::from_secs(120);
+
+/// `Retry-After` in delta-seconds or as an HTTP-date (RFC 9110 §10.2.3),
+/// capped at 120 s.
 fn retry_after(h: &hyper::HeaderMap) -> Option<Duration> {
-    let secs: u64 = h.get(header::RETRY_AFTER)?.to_str().ok()?.trim().parse().ok()?;
-    Some(Duration::from_secs(secs.min(300)))
+    let v = h.get(header::RETRY_AFTER)?.to_str().ok()?.trim();
+    let wait = match v.parse::<u64>() {
+        Ok(secs) => Duration::from_secs(secs),
+        Err(_) => {
+            let at = http_date(v)?;
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+            Duration::from_secs(at.saturating_sub(now))
+        }
+    };
+    Some(wait.min(RETRY_AFTER_CAP))
+}
+
+/// Seconds since 1970 for an IMF-fixdate, `Sun, 06 Nov 1994 08:49:37 GMT`
+/// (the only form senders may generate).
+fn http_date(v: &str) -> Option<u64> {
+    let parts: Vec<&str> = v.split_whitespace().collect();
+    let [_, day, mon, year, time, "GMT"] = parts.as_slice() else { return None };
+    let day: i64 = day.parse().ok()?;
+    let year: i64 = year.parse().ok()?;
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let mon = MONTHS.iter().position(|m| m == mon)? as i64 + 1;
+    let hms: Vec<i64> = time.split(':').map(|x| x.parse().ok()).collect::<Option<_>>()?;
+    let [h, m, sec] = hms.as_slice() else { return None };
+    // Days from civil (Howard Hinnant).
+    let y = if mon <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (mon + if mon > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    u64::try_from(days * 86400 + h * 3600 + m * 60 + sec).ok()
 }
 
 const MAX_REDIRECTS: usize = 5;
@@ -574,6 +609,9 @@ async fn exchange(ctx: &Ctx, target: &Target, link: usize, sender: &mut Sender, 
                 let room = (limit - pos) as usize - buf.len();
                 let usable = data.len().min(room);
                 buf.extend_from_slice(&data[..usable]);
+                // The shared speed limit, charged per frame so pacing is
+                // smooth (Swift charges per 64 KB write).
+                crate::rate::consume(usable as u64).await;
                 // Flush when the buffer is full *or* has aged 250 ms. Without
                 // the age bound a slow connection (e.g. 40 KB/s) holds a 1 MiB
                 // buffer for ~25 s: progress is invisible to the 30 s stall
@@ -656,18 +694,19 @@ async fn worker(ctx: Arc<Ctx>, id: u64, start: u64, end: u64, written: Arc<Atomi
                     FetchErr::Fatal(_) | FetchErr::Moved(_) => unreachable!(),
                 }
                 ctx.retries.fetch_add(1, Ordering::Relaxed);
+                let got = written.load(Ordering::Acquire).saturating_sub(before);
                 if !ctx.ranged {
                     // No-Range streams restart from byte 0.
                     let w = written.swap(0, Ordering::AcqRel);
                     ctx.total_written.fetch_sub(w, Ordering::Relaxed);
                 }
                 // Only default-link workers feed demotion (pinned links say nothing about the host).
-                if link == 0 && written.load(Ordering::Acquire).saturating_sub(before) < plan::PROGRESS_CUTOFF {
+                if link == 0 && got < plan::PROGRESS_CUTOFF {
                     let _ = tx.send(Ev::NoProgress);
                 }
                 if attempt >= ctx.max_attempts {
                     let progressed = written.load(Ordering::Acquire) > at_spawn;
-                    let _ = tx.send(Ev::Done { id, outcome: Outcome::Exhausted { attempts: counted, progressed } });
+                    let _ = tx.send(Ev::Done { id, outcome: Outcome::Exhausted { attempts: counted, progressed, truncated: got > 0 } });
                     return;
                 }
                 let delay = Duration::from_secs_f64(plan::retry_delay_secs(attempt, rand01(id))).max(floor);
@@ -677,11 +716,50 @@ async fn worker(ctx: Arc<Ctx>, id: u64, start: u64, end: u64, written: Arc<Atomi
     }
 }
 
+/// Everything that limits the worker count; the smallest one binds.
+#[derive(Debug, Clone, Copy)]
+struct Caps {
+    /// The user's setting (`set_connections`), 1...16.
+    user: usize,
+    /// A cap the app learned for this host before (`HostCapStore`).
+    host: Option<usize>,
+    /// Halved after rapid failures while bytes still flowed.
+    demoted: Option<usize>,
+    /// The workers still receiving when the host answered 429/503.
+    throttled: Option<usize>,
+    /// No Range support: always one stream.
+    single: bool,
+}
+
+impl Caps {
+    fn effective(&self) -> usize {
+        if self.single {
+            return 1;
+        }
+        [Some(self.user), self.host, self.demoted, self.throttled].into_iter().flatten().min().unwrap_or(1).max(1)
+    }
+
+    fn limited_by(&self) -> LimitedBy {
+        let e = self.effective();
+        if self.single || self.user == e {
+            LimitedBy::UserSetting
+        } else if self.demoted == Some(e) {
+            LimitedBy::Demoted
+        } else if self.throttled == Some(e) {
+            LimitedBy::Throttled
+        } else {
+            LimitedBy::LearnedHostCap
+        }
+    }
+}
+
 struct Coordinator {
     ctx: Arc<Ctx>,
     pieces: Vec<Piece>,
     inflight: HashMap<u64, Running>,
     tx: mpsc::UnboundedSender<Ev>,
+    caps: Caps,
+    /// `caps.effective()`, cached.
     cap: usize,
     /// Slow start on concurrency: workers allowed before the host has shown
     /// it accepts more (see `grow_ramp`; 2 → 4 → 8 → 16, about one round
@@ -988,6 +1066,7 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
 
     // Probe, cancellable. Connect (10 s) plus two request heads bounds it.
     let probe_deadline = net::CONNECT_TIMEOUT + spec.header_timeout * 2;
+    let mut pending_connections = None;
     let probed = {
         let probing = tokio::time::timeout(probe_deadline, probe(&target, &links[0], &pools[0], &policy, spec.http));
         tokio::pin!(probing);
@@ -997,6 +1076,7 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
                 cmd = cmds.recv() => match cmd {
                     Some(Command::Cancel) | None => return Event::Stopped { pieces: Vec::new() },
                     Some(Command::Begin { .. }) => debug(format_args!("Begin before Probed: ignored")),
+                    Some(Command::SetConnections(n)) => pending_connections = Some(n),
                 },
             }
         }
@@ -1017,9 +1097,13 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
         protocol,
     }));
 
-    let (partial, initial_cap, resume) = match cmds.recv().await {
-        Some(Command::Begin { partial_path, initial_cap, resume }) => (partial_path, initial_cap, resume),
-        Some(Command::Cancel) | None => return Event::Stopped { pieces: Vec::new() },
+    let mut threads = pending_connections.map_or(threads, |n: usize| n.clamp(1, plan::MAX_THREADS));
+    let (partial, initial_cap, resume) = loop {
+        match cmds.recv().await {
+            Some(Command::Begin { partial_path, initial_cap, resume }) => break (partial_path, initial_cap, resume),
+            Some(Command::SetConnections(n)) => threads = n.clamp(1, plan::MAX_THREADS),
+            Some(Command::Cancel) | None => return Event::Stopped { pieces: Vec::new() },
+        }
     };
     let Some(total) = pr.total else {
         return failed(Fail::new(FailureKind::Unsupported, "server did not report a size", None), Vec::new());
@@ -1118,7 +1202,8 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let pieces_planned = spans.len();
-    let cap = if pr.ranges { initial_cap.map_or(threads, |c| c.clamp(1, threads)) } else { 1 };
+    let caps = Caps { user: threads, host: initial_cap.map(|c| c.clamp(1, plan::MAX_THREADS)), demoted: None, throttled: None, single: !pr.ranges };
+    let cap = caps.effective();
     let mut co = Coordinator {
         ctx: ctx.clone(),
         pieces: spans
@@ -1127,6 +1212,7 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
             .collect(),
         inflight: HashMap::new(),
         tx,
+        caps,
         cap,
         ramp: if spec.ramp { 2 } else { plan::MAX_THREADS },
         ramp_mark: 0,
@@ -1158,6 +1244,19 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
             cmd = cmds.recv() => match cmd {
                 Some(Command::Cancel) | None => break End::Cancelled,
                 Some(Command::Begin { .. }) => debug(format_args!("second Begin: ignored")),
+                Some(Command::SetConnections(n)) => {
+                    // `adjustThreadCount`: learned and demoted caps still apply.
+                    co.caps.user = n.clamp(1, plan::MAX_THREADS);
+                    let before = co.cap;
+                    co.cap = co.caps.effective();
+                    debug(format_args!("connections set to {n}: cap {before} -> {}", co.cap));
+                    if co.cap < before {
+                        co.cancel_excess().await;
+                    } else if co.cap > before {
+                        staggering = false;
+                        co.fill_idle_slots().await;
+                    }
+                }
             },
             // `fillWorkersUpToTarget`: one spawn per stagger tick.
             _ = stagger.tick(), if staggering => {
@@ -1207,7 +1306,16 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
                                     Err(_) => break End::Fail(f),
                                 }
                             }
-                            Outcome::Exhausted { attempts, progressed } => {
+                            Outcome::Exhausted { truncated, .. } if !ctx.ranged => {
+                                // A single stream gets `max_attempts` from byte 0
+                                // (`runSingleStream`), not a fresh spawn.
+                                break End::Fail(if truncated {
+                                    Fail::new(FailureKind::Truncated, "the server kept ending the file early", None)
+                                } else {
+                                    Fail::new(FailureKind::AttemptsExhausted, format!("failed {} times", spec.max_attempts.max(1)), None)
+                                });
+                            }
+                            Outcome::Exhausted { attempts, progressed, .. } => {
                                 if let Some(p) = co.pieces.iter_mut().find(|p| p.id == id) {
                                     p.attempts = if progressed { attempts } else { p.attempts + attempts };
                                     if p.attempts >= total_attempt_cap {
@@ -1233,7 +1341,8 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
                         rapid_failures.push_back(now);
                         let speed = speed_of(&samples);
                         if plan::should_demote(rapid_failures.len(), speed) && co.cap > 1 {
-                            co.cap = (co.cap / 2).max(1);
+                            co.caps.demoted = Some((co.cap / 2).max(1));
+                            co.cap = co.caps.effective();
                             debug(format_args!("demoted to {} workers", co.cap));
                             let _ = events.send(Event::CapLearned { cap: co.cap, reason: CapReason::Demoted });
                             rapid_failures.clear();
@@ -1249,7 +1358,8 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
                         let new_cap = active.max(1);
                         if new_cap < co.cap {
                             debug(format_args!("throttled: cap {} -> {new_cap} ({active} workers receiving)", co.cap));
-                            co.cap = new_cap;
+                            co.caps.throttled = Some(new_cap);
+                            co.cap = co.caps.effective();
                             let _ = events.send(Event::CapLearned { cap: co.cap, reason: CapReason::Throttled });
                             co.cancel_excess().await;
                         }
@@ -1277,6 +1387,7 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
                     pieces: co.piece_states(),
                     workers: co.inflight.len(),
                     cap: co.limit(),
+                    limited_by: co.caps.limited_by(),
                     protocol,
                 }));
                 while samples.front().is_some_and(|(t, _)| now.duration_since(*t) > Duration::from_secs(3)) {
@@ -1351,6 +1462,22 @@ mod tests {
         let mut h = hyper::HeaderMap::new();
         h.insert(header::LOCATION, v.parse().unwrap());
         h
+    }
+
+    #[test]
+    fn retry_after_reads_seconds_and_http_dates() {
+        assert_eq!(http_date("Sun, 06 Nov 1994 08:49:37 GMT"), Some(784111777));
+        assert_eq!(http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(http_date("Sunday, 06-Nov-94 08:49:37 GMT"), None);
+        let mut h = hyper::HeaderMap::new();
+        h.insert(header::RETRY_AFTER, "7".parse().unwrap());
+        assert_eq!(retry_after(&h), Some(Duration::from_secs(7)));
+        h.insert(header::RETRY_AFTER, "86400".parse().unwrap());
+        assert_eq!(retry_after(&h), Some(RETRY_AFTER_CAP));
+        h.insert(header::RETRY_AFTER, "Sun, 06 Nov 1994 08:49:37 GMT".parse().unwrap());
+        assert_eq!(retry_after(&h), Some(Duration::ZERO), "a date in the past means now");
+        h.insert(header::RETRY_AFTER, "Fri, 01 Jan 2100 00:00:00 GMT".parse().unwrap());
+        assert_eq!(retry_after(&h), Some(RETRY_AFTER_CAP));
     }
 
     #[test]

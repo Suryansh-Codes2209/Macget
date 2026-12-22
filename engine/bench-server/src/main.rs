@@ -58,6 +58,15 @@ enum Cmd {
         /// Change the ETag after this many GET requests
         #[arg(long)]
         etag_change_after: Option<usize>,
+        /// Ignore Range and send no Accept-Ranges
+        #[arg(long)]
+        no_ranges: bool,
+        /// Cut every body after this many bytes (e.g. 1M)
+        #[arg(long, value_parser = parse_size)]
+        drop_after: Option<u64>,
+        /// Send no Content-Length
+        #[arg(long)]
+        no_length: bool,
     },
     /// Print the SHA-256 of the generated file of this size
     Sha256 {
@@ -72,7 +81,7 @@ fn main() -> anyhow::Result<()> {
             println!("{}", sha256_hex(size));
             Ok(())
         }
-        Cmd::Serve { bind, port, rate_per_conn, latency_ms, slow_conn, slow_rate, no_head, max_conns, over_limit, stall_after, etag_change_after } => {
+        Cmd::Serve { bind, port, rate_per_conn, latency_ms, slow_conn, slow_rate, no_head, max_conns, over_limit, stall_after, etag_change_after, no_ranges, drop_after, no_length } => {
             let over_limit = match over_limit.as_str() {
                 "reject" => OverLimit::Reject,
                 "silent" => OverLimit::Silent,
@@ -94,6 +103,9 @@ fn main() -> anyhow::Result<()> {
                     over_limit,
                     stall_after,
                     etag_change_after,
+                    no_ranges,
+                    drop_after,
+                    no_length,
                     ..Default::default()
                 };
                 serve(listener, Arc::new(cfg)).await

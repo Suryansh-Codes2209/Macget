@@ -117,6 +117,14 @@ pub struct ServerConfig {
     pub token_uses: Option<usize>,
     /// Tokens issued so far.
     pub tokens_issued: Arc<AtomicUsize>,
+    /// Ignore `Range` and send no `Accept-Ranges` (a server without range
+    /// support).
+    pub no_ranges: bool,
+    /// Every body ends after this many bytes, short of its Content-Length
+    /// (the connection is cut mid-transfer).
+    pub drop_after: Option<u64>,
+    /// Send no Content-Length (the size is unknown until the body ends).
+    pub no_length: bool,
     /// Every request's method, path and query, and selected headers.
     pub seen: Arc<std::sync::Mutex<Vec<Seen>>>,
 }
@@ -306,7 +314,7 @@ async fn handle(req: Request<Incoming>, cfg: Arc<ServerConfig>, rate: Option<u64
         .get(header::IF_RANGE)
         .map(|v| v.to_str().map(|s| s == etag).unwrap_or(false))
         .unwrap_or(true);
-    let range = if if_range_ok {
+    let range = if if_range_ok && !cfg.no_ranges {
         req.headers().get(header::RANGE).and_then(|v| v.to_str().ok()).and_then(|h| parse_range(h, total))
     } else {
         None
@@ -327,13 +335,19 @@ async fn handle(req: Request<Incoming>, cfg: Arc<ServerConfig>, rate: Option<u64
     } else {
         let mut b = GenBody::new(start, end_excl, rate, cfg.served_bytes.clone());
         b.stall_after = cfg.stall_after;
+        b.drop_at = cfg.drop_after.map(|n| start + n);
+        b.hide_len = cfg.no_length;
         b.boxed()
     };
     let mut resp = Response::new(body);
     *resp.status_mut() = code;
     let h = resp.headers_mut();
-    h.insert(header::CONTENT_LENGTH, HeaderValue::from(end_excl - start));
-    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if !cfg.no_length {
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from(end_excl - start));
+    }
+    if !cfg.no_ranges {
+        h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    }
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
     h.insert(header::ETAG, HeaderValue::from_str(&etag).unwrap());
     h.insert(header::LAST_MODIFIED, HeaderValue::from_static("Mon, 07 Dec 2026 00:00:00 GMT"));
@@ -358,11 +372,15 @@ struct GenBody {
     served: Arc<AtomicU64>,
     /// Past this many server-wide bytes the body goes silent.
     stall_after: Option<u64>,
+    /// The body ends (early) at this offset.
+    drop_at: Option<u64>,
+    /// Report no exact size, so hyper sends no Content-Length.
+    hide_len: bool,
 }
 
 impl GenBody {
     fn new(pos: u64, end: u64, rate: Option<u64>, served: Arc<AtomicU64>) -> Self {
-        GenBody { pos, end, rate, started: Instant::now(), sent: 0, sleep: None, served, stall_after: None }
+        GenBody { pos, end, rate, started: Instant::now(), sent: 0, sleep: None, served, stall_after: None, drop_at: None, hide_len: false }
     }
 }
 
@@ -371,7 +389,7 @@ impl Body for GenBody {
     type Error = Infallible;
 
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-        if self.pos >= self.end {
+        if self.pos >= self.end || self.drop_at.is_some_and(|d| self.pos >= d) {
             return Poll::Ready(None);
         }
         let mut n = MAX_SLICE;
@@ -396,6 +414,9 @@ impl Body for GenBody {
             n = ((rate / 20) as usize).clamp(1024, 64 * 1024);
         }
         let mut n = n.min((self.end - self.pos) as usize);
+        if let Some(d) = self.drop_at {
+            n = n.min((d - self.pos) as usize);
+        }
         if let Some(limit) = self.stall_after {
             let before = self.served.load(Ordering::SeqCst);
             if before >= limit {
@@ -416,6 +437,9 @@ impl Body for GenBody {
     }
 
     fn size_hint(&self) -> SizeHint {
+        if self.hide_len {
+            return SizeHint::default();
+        }
         SizeHint::with_exact(self.end - self.pos)
     }
 }

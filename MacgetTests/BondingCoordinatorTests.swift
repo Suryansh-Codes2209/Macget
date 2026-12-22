@@ -322,7 +322,11 @@ final class BondingCoordinatorTests: XCTestCase {
             onSnapshot: { _ in }
         )
         await coordinator.start()
-        await fulfillment(of: [done], timeout: 30)
+        // Many endgame splits, so this is where a run that ends without a final
+        // state shows up. Say what the download was doing.
+        if await XCTWaiter().fulfillment(of: [done], timeout: 30) != .completed {
+            XCTFail("download didn't finish:\n" + (await coordinator.diagnosticsReport()))
+        }
         XCTAssertEqual(transport.requestCount, 0)
     }
 }

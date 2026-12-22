@@ -70,7 +70,7 @@ actor RustDownloadJob: HTTPDownloadJob {
     private var ending: Ending?
     /// The job that took over, once this one gave up. At most one per run.
     private var fallback: (any HTTPDownloadJob)?
-    /// The file changed on the server: `run` starts it over, once.
+    /// The file changed on the server: `runToEnd` starts it over, once.
     private var restartRequested = false
     private var didRestart = false
     private enum Ending {
@@ -86,6 +86,7 @@ actor RustDownloadJob: HTTPDownloadJob {
     }
 
     private var latest: RustEvent.Progress?
+    private var run = EngineRun(engine: .rust)
     private var perHostCap: Int?
     /// Engine piece numbers to the stable ids `Chunk` needs.
     private var chunkIDs: [UInt64: UUID] = [:]
@@ -124,7 +125,7 @@ actor RustDownloadJob: HTTPDownloadJob {
 
     func start() {
         guard runTask == nil, !stopRequested, !download.status.isTerminal else { return }
-        runTask = Task { await self.run() }
+        runTask = Task { await self.runToEnd() }
     }
 
     func pause() async {
@@ -167,14 +168,26 @@ actor RustDownloadJob: HTTPDownloadJob {
     }
 
     func diagnosticsReport() async -> String {
-        if let fallback { return await fallback.diagnosticsReport() }
+        if let fallback {
+            let note = run.fallback.map { "\nRust engine handed over: \($0.kind), \($0.detail)" } ?? ""
+            return await fallback.diagnosticsReport() + note
+        }
         return DownloadDiagnostics.report(
             for: download,
             activeWorkers: latest?.workers ?? 0,
             effectiveThreads: effectiveThreads,
             perHostCap: perHostCap,
-            limitedBy: limitedBy
+            limitedBy: limitedBy,
+            splitCount: run.splits,
+            run: run
         )
+    }
+
+    func engineRun() async -> EngineRun {
+        guard let fallback else { return run }
+        var theirs = await fallback.engineRun()
+        theirs.fallback = run.fallback
+        return theirs
     }
 
     func inspectionSnapshot() async -> DownloadInspection {
@@ -190,9 +203,9 @@ actor RustDownloadJob: HTTPDownloadJob {
             effectiveThreads: effectiveThreads,
             requestedThreads: download.threadCount,
             perHostCap: perHostCap,
-            demotedTo: limitedBy == .demoted ? latest?.cap : nil,
+            demotedTo: limitedBy == .demoted || limitedBy == .throttled ? latest?.cap : nil,
             limitedBy: limitedBy,
-            splitCount: 0,
+            splitCount: run.splits ?? 0,
             isLive: download.status == .downloading
         )
     }
@@ -205,7 +218,8 @@ actor RustDownloadJob: HTTPDownloadJob {
         switch latest?.limitedBy {
         case .userSetting, nil: .userSetting
         case .learnedHostCap: .learnedHostCap
-        case .demoted, .throttled: .demoted
+        case .demoted: .demoted
+        case .throttled: .throttled
         }
     }
 
@@ -226,7 +240,7 @@ actor RustDownloadJob: HTTPDownloadJob {
         return fallback
     }
 
-    private func run() async {
+    private func runToEnd() async {
         repeat {
             restartRequested = false
             await runSession()
@@ -274,6 +288,7 @@ actor RustDownloadJob: HTTPDownloadJob {
     private func handle(_ event: RustEvent) async {
         switch event {
         case .probed(let probed):
+            run.transport = probed.protocol
             await begin(probed)
         case .progress(let progress):
             await apply(progress)
@@ -287,7 +302,9 @@ actor RustDownloadJob: HTTPDownloadJob {
             }
         case .stalled:
             ending = .stalled
-        case .done(let bytes):
+        case .done(let bytes, let stats):
+            run.splits = stats.splits
+            run.retries = stats.retries
             let total = download.totalBytes ?? bytes
             download.chunks = total > 0 ? [Chunk(startByte: 0, endByte: total - 1, bytesWritten: total)] : []
             // Stopped in the same instant: every byte is on disk, so the next
@@ -446,6 +463,7 @@ actor RustDownloadJob: HTTPDownloadJob {
         case .fail(let error):
             download.status = .failed
             download.error = error.localizedDescription
+            run.failureKind = EngineRun.failureKind(of: error)
             if (error as? RustEngineError)?.failure.kind == .authRequired { await onAuthRequired?() }
         case .startOver:
             Log.engine.warning("\(self.download.filename) changed on the server. Starting over.")
@@ -466,8 +484,11 @@ actor RustDownloadJob: HTTPDownloadJob {
                 await finish(.fail(error))
                 return
             }
-            let reason = (error as? RustEngineError).map { "\($0.failure.kind.rawValue): \($0.failure.message)" } ?? error.localizedDescription
-            Log.engine.warning("Download \(self.download.id, privacy: .public) falls back to the Swift engine: \(reason)")
+            let reason = EngineRun.Fallback(
+                kind: EngineRun.failureKind(of: error),
+                detail: (error as? RustEngineError)?.failure.message ?? error.localizedDescription)
+            run.fallback = reason
+            Log.engine.warning("Download \(self.download.id, privacy: .public) falls back to the Swift engine: \(reason.kind, privacy: .public), \(reason.detail)")
             let job = makeFallback(download)
             fallback = job
             await job.start()

@@ -13,13 +13,16 @@ enum DownloadDiagnostics {
         demotedTo: Int? = nil,
         perHostCap: Int? = nil,
         limitedBy: ThreadLimitReason? = nil,
-        splitCount: Int? = nil
+        splitCount: Int? = nil,
+        run: EngineRun? = nil
     ) -> String {
         var lines: [String] = []
         lines.append("Macget download diagnostics")
         lines.append("File: \(d.filename)")
         lines.append("URL: \(d.url.absoluteString)")
         lines.append("Status: \(d.status)")
+        if let run { lines.append("Engine: \(run.summary)") }
+        if let retries = run?.retries { lines.append("Retries: \(retries)") }
         if let total = d.totalBytes {
             lines.append("Size: \(d.bytesDownloaded) / \(total) bytes (\(percent(d.fractionComplete)))")
         } else {

@@ -28,7 +28,7 @@ final class AppEnvironment {
         let initialSettings = SettingsStore.load()
         self.store = store
         self.settings = initialSettings
-        let engine = DownloadEngine(store: store, settings: initialSettings)
+        let engine = DownloadEngine(store: store, settings: initialSettings, statsLog: .shared)
         self.engine = engine
         self.updater = UpdaterController()
         self.clipboardWatcher = ClipboardWatcher()

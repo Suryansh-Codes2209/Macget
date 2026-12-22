@@ -137,6 +137,12 @@ enum RustEvent: Equatable, Sendable {
         case demoted, throttled
     }
 
+    /// The counters of a finished download that the app shows or logs.
+    struct Stats: Decodable, Equatable, Sendable {
+        var splits = 0
+        var retries = 0
+    }
+
     struct Failure: Decodable, Equatable, Sendable {
         var kind: FailureKind
         var message: String
@@ -170,7 +176,7 @@ enum RustEvent: Equatable, Sendable {
     case capLearned(cap: Int, reason: CapReason)
     /// No data after three restarts. `stopped` follows.
     case stalled
-    case done(bytes: Int64)
+    case done(bytes: Int64, stats: Stats = Stats())
     case stopped(pieces: [RustPiece])
     case failed(Failure)
 
@@ -184,7 +190,7 @@ enum RustEvent: Equatable, Sendable {
 
 extension RustEvent: Decodable {
     private enum CodingKeys: String, CodingKey {
-        case type, cap, reason, bytes, pieces
+        case type, cap, reason, bytes, pieces, stats
     }
 
     init(from decoder: Decoder) throws {
@@ -195,7 +201,8 @@ extension RustEvent: Decodable {
         case "cap_learned":
             self = .capLearned(cap: try c.decode(Int.self, forKey: .cap), reason: try c.decode(CapReason.self, forKey: .reason))
         case "stalled": self = .stalled
-        case "done": self = .done(bytes: try c.decode(Int64.self, forKey: .bytes))
+        case "done": self = .done(bytes: try c.decode(Int64.self, forKey: .bytes),
+                                  stats: try c.decode(Stats.self, forKey: .stats))
         case "stopped": self = .stopped(pieces: try c.decode([RustPiece].self, forKey: .pieces))
         case "failed": self = .failed(try Failure(from: decoder))
         case let other:

@@ -65,6 +65,13 @@ actor DownloadEngine {
 
     private let linkProvider: LinkProvider
     private let preferredEngine: @Sendable () -> HTTPEngine
+    /// Nil in tests, so they never write to the user's own file.
+    private let statsLog: EngineStatsLog?
+    /// When each running HTTP download started, and the bytes it already had.
+    private var runStarts: [UUID: (at: ContinuousClock.Instant, bytes: Int64)] = [:]
+    /// The last run of each download, so its diagnostics still name the engine
+    /// once the job is gone.
+    private var lastRuns: [UUID: EngineRun] = [:]
     /// Seconds without bytes before a coordinator restarts its workers.
     private let stallTimeout: TimeInterval
     /// Wait before each automatic retry of a download whose link went silent
@@ -93,8 +100,10 @@ actor DownloadEngine {
         pinnedTransport: any PinnedTransport = NWPinnedTransport.shared,
         stallTimeout: TimeInterval = 30,
         stallRetryDelays: [TimeInterval] = DownloadEngine.defaultStallRetryDelays,
-        preferredEngine: @escaping @Sendable () -> HTTPEngine = { HTTPEngine.preferred }
+        preferredEngine: @escaping @Sendable () -> HTTPEngine = { HTTPEngine.preferred },
+        statsLog: EngineStatsLog? = nil
     ) {
+        self.statsLog = statsLog
         self.preferredEngine = preferredEngine
         self.stallTimeout = stallTimeout
         self.stallRetryDelays = stallRetryDelays.isEmpty ? Self.defaultStallRetryDelays : stallRetryDelays
@@ -436,6 +445,8 @@ actor DownloadEngine {
         }
         downloads.removeValue(forKey: id)
         insertionOrder.removeAll { $0 == id }
+        lastRuns.removeValue(forKey: id)
+        runStarts.removeValue(forKey: id)
         coordinators.removeValue(forKey: id)
         extractors.removeValue(forKey: id)
         torrents.removeValue(forKey: id)
@@ -765,7 +776,7 @@ actor DownloadEngine {
             return await coord.diagnosticsReport()
         }
         guard let d = downloads[id] else { return nil }
-        return DownloadDiagnostics.report(for: d)
+        return DownloadDiagnostics.report(for: d, run: lastRuns[id])
     }
 
     /// Per-piece progress and concurrency state for one download, for the
@@ -930,6 +941,7 @@ actor DownloadEngine {
         }
         let coord = makeJob(for: download)
         coordinators[id] = coord
+        runStarts[id] = (.now, download.bytesDownloaded)
         updateActivityState()
         Task {
             await coord.start()
@@ -1029,6 +1041,7 @@ actor DownloadEngine {
     private func handleStateChange(_ updated: Download) async {
         Log.engine.info("DIAG handleStateChange: id=\(updated.id, privacy: .public) status=\(String(describing: updated.status), privacy: .public) kind=\(String(describing: updated.kind), privacy: .public) bytes=\(updated.bytesDownloaded) err=\(updated.error ?? "nil", privacy: .public)")
         let wasCompleted = downloads[updated.id]?.status == .completed
+        let job = coordinators[updated.id]
         downloads[updated.id] = updated
         await store.upsert(updated)
         eventsContinuation.yield(.stateChanged(updated))
@@ -1052,8 +1065,34 @@ actor DownloadEngine {
                 torrents.removeValue(forKey: updated.id)
             }
             updateActivityState()
+            if let job, let start = runStarts.removeValue(forKey: updated.id) {
+                await recordRun(of: updated, by: job, since: start)
+            }
             await scheduleNextDownloads()
         }
+    }
+
+    /// Remembers how a run ended, and logs it when it finished or failed.
+    private func recordRun(of download: Download, by job: any HTTPDownloadJob, since start: (at: ContinuousClock.Instant, bytes: Int64)) async {
+        let run = await job.engineRun()
+        // Removed meanwhile: keep nothing about it.
+        if downloads[download.id] != nil { lastRuns[download.id] = run }
+        guard let statsLog, download.status == .completed || download.status == .failed else { return }
+        let seconds = (ContinuousClock.now - start.at) / .seconds(1)
+        await statsLog.append(EngineStat(
+            date: Date(),
+            app: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?",
+            engine: run.engine.rawValue,
+            result: download.status == .completed ? "completed" : "failed",
+            // A run that started over can end with less than it began with.
+            bytes: max(0, download.bytesDownloaded - start.bytes),
+            seconds: (seconds * 100).rounded() / 100,
+            resumed: start.bytes > 0,
+            protocol: run.transport,
+            retries: run.retries,
+            fallback: run.fallback?.kind,
+            failure: download.status == .failed ? run.failureKind : nil
+        ))
     }
 
     /// Begin a `ProcessInfo` activity while any coordinator is running so

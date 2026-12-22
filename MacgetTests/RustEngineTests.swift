@@ -22,7 +22,7 @@ final class RustEngineMessagesTests: XCTestCase {
                             workers: 1, cap: 4, limitedBy: .learnedHostCap, protocol: "http/1.1")),
             .capLearned(cap: 2, reason: .throttled),
             .stalled,
-            .done(bytes: 1000),
+            .done(bytes: 1000, stats: .init(splits: 1, retries: 0)),
             .stopped(pieces: [.init(id: 1, start: 0, end: 999, written: 10, active: false)]),
             .failed(.init(kind: .validatorChanged, message: "the file changed", httpStatus: 200, pieces: [])),
         ])

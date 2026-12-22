@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["macget-core", "macget-rs", "bench-server"]
+members = ["macget-core", "macget-ffi", "macget-rs", "bench-server"]
 
 [workspace.dependencies]
 anyhow = "1"

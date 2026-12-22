@@ -1,0 +1,196 @@
+//! The JSON the app and the engine exchange (plan §4.2). One object per
+//! message; `type` names it, everything else is snake_case. The same
+//! messages cross the C ABI and `macget-rs run --jsonl`.
+//!
+//! Inbound: a start spec, then commands. Outbound: events. Unknown fields
+//! are ignored, so either side can add one without breaking the other.
+
+use std::time::Duration;
+
+use macget_core::net::HttpMode;
+use macget_core::session::{CapReason, Credential, Event, FailureKind, Headers, LimitedBy, PieceState, Resume, Spec};
+use serde_json::{json, Map, Value};
+
+/// A command for a running session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WireCommand {
+    Begin { partial_path: String, initial_cap: Option<usize>, resume: Option<Resume> },
+    SetConnections(usize),
+    Cancel,
+}
+
+fn str_field(o: &Map<String, Value>, k: &str) -> Result<Option<String>, String> {
+    match o.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!("`{k}` must be a string")),
+    }
+}
+
+fn u64_field(o: &Map<String, Value>, k: &str) -> Result<Option<u64>, String> {
+    match o.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| format!("`{k}` must be a non-negative integer")),
+    }
+}
+
+fn ms_field(o: &Map<String, Value>, k: &str) -> Result<Option<Duration>, String> {
+    Ok(u64_field(o, k)?.map(Duration::from_millis))
+}
+
+/// The start spec:
+/// `{url, connections?, max_attempts?, user_agent?, headers?: [[name, value]],
+///   credential?: {user, password}, bond?: [interface], http?: "auto"|"1.1",
+///   stall_timeout_ms?, header_timeout_ms?, idle_timeout_ms?}`.
+pub fn spec_from_json(v: &Value) -> Result<Spec, String> {
+    let o = v.as_object().ok_or("the spec must be an object")?;
+    let url = str_field(o, "url")?.ok_or("`url` is required")?;
+    let mut s = Spec::new(url);
+    if let Some(n) = u64_field(o, "connections")? {
+        s.connections = n as usize;
+    }
+    if let Some(n) = u64_field(o, "max_attempts")? {
+        s.max_attempts = n.clamp(1, 100) as u32;
+    }
+    if let Some(ua) = str_field(o, "user_agent")? {
+        s.user_agent = ua;
+    }
+    if let Some(h) = o.get("headers").filter(|h| !h.is_null()) {
+        let pairs = h.as_array().ok_or("`headers` must be an array of [name, value]")?;
+        let mut list = Vec::new();
+        for p in pairs {
+            match p.as_array().map(|a| a.as_slice()) {
+                Some([Value::String(n), Value::String(v)]) => list.push((n.clone(), v.clone())),
+                _ => return Err("`headers` must be an array of [name, value]".into()),
+            }
+        }
+        s.headers = Headers(list);
+    }
+    if let Some(c) = o.get("credential").filter(|c| !c.is_null()) {
+        let c = c.as_object().ok_or("`credential` must be an object")?;
+        s.credential = Some(Credential {
+            user: str_field(c, "user")?.ok_or("`credential.user` is required")?,
+            password: str_field(c, "password")?.unwrap_or_default(),
+        });
+    }
+    if let Some(b) = o.get("bond").filter(|b| !b.is_null()) {
+        s.bond = b.as_array().ok_or("`bond` must be an array")?.iter().map(|x| x.as_str().map(str::to_string).ok_or("`bond` entries must be strings")).collect::<Result<_, _>>()?;
+    }
+    if let Some(h) = str_field(o, "http")? {
+        s.http = match h.as_str() {
+            "auto" => HttpMode::Auto,
+            "1.1" => HttpMode::H1,
+            other => return Err(format!("`http` must be \"auto\" or \"1.1\", not {other:?}")),
+        };
+    }
+    if let Some(d) = ms_field(o, "stall_timeout_ms")? {
+        s.stall_timeout = d;
+    }
+    if let Some(d) = ms_field(o, "header_timeout_ms")? {
+        s.header_timeout = d;
+    }
+    if let Some(d) = ms_field(o, "idle_timeout_ms")? {
+        s.idle_timeout = d;
+    }
+    Ok(s)
+}
+
+fn piece_from_json(v: &Value) -> Result<PieceState, String> {
+    let o = v.as_object().ok_or("a piece must be an object")?;
+    let get = |k: &str| u64_field(o, k)?.ok_or_else(|| format!("piece `{k}` is required"));
+    Ok(PieceState { id: get("id")?, start: get("start")?, end: get("end")?, written: get("written")?, active: false })
+}
+
+/// `{type: "begin", partial_path, initial_cap?, resume?: {pieces, etag?, last_modified?}}`,
+/// `{type: "set_connections", n}` or `{type: "cancel"}`.
+pub fn command_from_json(v: &Value) -> Result<WireCommand, String> {
+    let o = v.as_object().ok_or("a command must be an object")?;
+    match str_field(o, "type")?.as_deref() {
+        Some("begin") => {
+            let resume = match o.get("resume").filter(|r| !r.is_null()) {
+                None => None,
+                Some(r) => {
+                    let r = r.as_object().ok_or("`resume` must be an object")?;
+                    let pieces = r.get("pieces").and_then(Value::as_array).ok_or("`resume.pieces` is required")?;
+                    Some(Resume {
+                        pieces: pieces.iter().map(piece_from_json).collect::<Result<_, _>>()?,
+                        etag: str_field(r, "etag")?,
+                        last_modified: str_field(r, "last_modified")?,
+                    })
+                }
+            };
+            Ok(WireCommand::Begin {
+                partial_path: str_field(o, "partial_path")?.ok_or("`partial_path` is required")?,
+                initial_cap: u64_field(o, "initial_cap")?.map(|n| n as usize),
+                resume,
+            })
+        }
+        Some("set_connections") => Ok(WireCommand::SetConnections(u64_field(o, "n")?.ok_or("`n` is required")? as usize)),
+        Some("cancel") => Ok(WireCommand::Cancel),
+        Some(other) => Err(format!("unknown command {other:?}")),
+        None => Err("`type` is required".into()),
+    }
+}
+
+pub fn failure_kind_name(k: FailureKind) -> &'static str {
+    match k {
+        FailureKind::AuthRequired => "auth_required",
+        FailureKind::HttpStatus => "http_status",
+        FailureKind::WrongContentRange => "wrong_content_range",
+        FailureKind::TlsCertificate => "tls_certificate",
+        FailureKind::Truncated => "truncated",
+        FailureKind::ValidatorChanged => "validator_changed",
+        FailureKind::PartialMismatch => "partial_mismatch",
+        FailureKind::BadUrl => "bad_url",
+        FailureKind::Network => "network",
+        FailureKind::Disk => "disk",
+        FailureKind::AttemptsExhausted => "attempts_exhausted",
+        FailureKind::Unsupported => "unsupported",
+        FailureKind::Internal => "internal",
+    }
+}
+
+fn limited_by_name(l: LimitedBy) -> &'static str {
+    match l {
+        LimitedBy::UserSetting => "user_setting",
+        LimitedBy::LearnedHostCap => "learned_host_cap",
+        LimitedBy::Demoted => "demoted",
+        LimitedBy::Throttled => "throttled",
+    }
+}
+
+fn pieces_json(p: &[PieceState]) -> Value {
+    Value::Array(p.iter().map(|p| json!({"id": p.id, "start": p.start, "end": p.end, "written": p.written, "active": p.active})).collect())
+}
+
+/// One event as its wire object.
+pub fn event_to_json(e: &Event) -> Value {
+    match e {
+        Event::Probed(p) => json!({
+            "type": "probed", "total": p.total, "ranges": p.ranges, "etag": p.etag, "last_modified": p.last_modified,
+            "content_disposition": p.content_disposition, "content_type": p.content_type, "protocol": p.protocol,
+        }),
+        Event::Progress(p) => json!({
+            "type": "progress", "bytes": p.bytes, "total": p.total, "pieces": pieces_json(&p.pieces), "workers": p.workers,
+            "cap": p.cap, "limited_by": limited_by_name(p.limited_by), "protocol": p.protocol,
+        }),
+        Event::CapLearned { cap, reason } => json!({
+            "type": "cap_learned", "cap": cap,
+            "reason": match reason { CapReason::Demoted => "demoted", CapReason::Throttled => "throttled" },
+        }),
+        Event::Stalled => json!({"type": "stalled"}),
+        Event::Done { bytes, stats } => json!({
+            "type": "done", "bytes": bytes,
+            "stats": {
+                "supports_range": stats.supports_range, "pieces_planned": stats.pieces_planned, "pieces_final": stats.pieces_final,
+                "splits": stats.splits, "retries": stats.retries, "final_workers": stats.final_workers, "bonded": stats.bonded,
+                "protocol": stats.protocol, "throttled": stats.throttled,
+                "link_bytes": stats.link_bytes.iter().map(|(l, b)| json!({"link": l, "bytes": b})).collect::<Vec<_>>(),
+            },
+        }),
+        Event::Stopped { pieces } => json!({"type": "stopped", "pieces": pieces_json(pieces)}),
+        Event::Failed { kind, message, http_status, pieces } => json!({
+            "type": "failed", "kind": failure_kind_name(*kind), "message": message, "http_status": http_status, "pieces": pieces_json(pieces),
+        }),
+    }
+}

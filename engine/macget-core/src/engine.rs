@@ -459,13 +459,33 @@ async fn probe(start: &Target, link: &Link, pool: &Pool, policy: &Policy, mode: 
     }
 }
 
-/// `MACGET_RS_DEBUG=1` prints engine decisions to stderr.
+type LogSink = Box<dyn Fn(&str) + Send + Sync>;
+static LOG_SINK: std::sync::RwLock<Option<LogSink>> = std::sync::RwLock::new(None);
+
+/// Sends engine decisions to `sink` instead of stderr; `None` restores
+/// stderr. Lines never contain header values or credentials.
+pub fn set_log_sink(sink: Option<LogSink>) {
+    *LOG_SINK.write().unwrap() = sink;
+}
+
+/// Engine decisions go to the log sink when one is set, else to stderr when
+/// `MACGET_RS_DEBUG=1`.
 fn debug(args: std::fmt::Arguments) {
+    if let Some(sink) = LOG_SINK.read().unwrap().as_ref() {
+        sink(&args.to_string());
+        return;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ON.get_or_init(|| std::env::var_os("MACGET_RS_DEBUG").is_some()) {
         eprintln!("[macget-rs] {args}");
     }
 }
+
+/// A URL that makes the session panic, so callers can test that a panic
+/// becomes `Failed { kind: Internal }`. No real URL has this scheme (it
+/// would otherwise fail as `BadUrl`).
+#[doc(hidden)]
+pub const TEST_PANIC_URL: &str = "macget-test:panic";
 
 /// Longest a worker holds received bytes before writing them.
 const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
@@ -1083,6 +1103,9 @@ fn failed(f: Fail, pieces: Vec<PieceState>) -> Event {
 /// sends it). Non-terminal events go to `events`. A closed command channel
 /// counts as `Cancel`.
 pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>, events: &mpsc::UnboundedSender<Event>) -> Event {
+    if spec.url == TEST_PANIC_URL {
+        panic!("test panic requested");
+    }
     let target = match Target::parse(&spec.url) {
         Ok(t) => t,
         Err(e) => return failed(Fail::new(FailureKind::BadUrl, format!("{e:#}"), None), Vec::new()),

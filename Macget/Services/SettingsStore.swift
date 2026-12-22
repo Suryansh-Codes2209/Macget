@@ -7,18 +7,7 @@ import OSLog
 enum SettingsStore {
     private static let log = Logger(subsystem: "com.macget", category: "SettingsStore")
 
-    static var fileURL: URL = {
-        let fm = FileManager.default
-        let appSupport = (try? fm.url(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: true
-        )) ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
-        let dir = appSupport.appendingPathComponent("Macget", isDirectory: true)
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("settings.json")
-    }()
+    static var fileURL = AppSupport.directory.appendingPathComponent("settings.json")
 
     static func load() -> AppSettings {
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return AppSettings() }

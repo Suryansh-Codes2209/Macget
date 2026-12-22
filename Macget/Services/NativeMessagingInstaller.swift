@@ -53,9 +53,7 @@ enum NativeMessagingInstaller {
 
     static let firefoxBrowserFolder = "Mozilla"
 
-    private static var defaultAppSupport: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
-    }
+    private static var defaultAppSupport: URL { AppSupport.root }
 
     private static func hostsDirectory(_ folder: String, in appSupport: URL) -> URL {
         appSupport.appendingPathComponent(folder).appendingPathComponent("NativeMessagingHosts")

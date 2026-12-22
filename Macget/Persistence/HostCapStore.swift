@@ -44,16 +44,7 @@ actor HostCapStore {
         if let fileURL {
             self.fileURL = fileURL
         } else {
-            let fm = FileManager.default
-            let appSupport = (try? fm.url(
-                for: .applicationSupportDirectory,
-                in: .userDomainMask,
-                appropriateFor: nil,
-                create: true
-            )) ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
-            let dir = appSupport.appendingPathComponent("Macget", isDirectory: true)
-            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            self.fileURL = dir.appendingPathComponent("host_caps.json")
+            self.fileURL = AppSupport.directory.appendingPathComponent("host_caps.json")
         }
     }
 

@@ -291,6 +291,8 @@ final class EngineParityTests: XCTestCase {
             do {
                 final = try await recorder.waitForTerminal(deadline: deadline)
             } catch {
+                let report = await job.diagnosticsReport()
+                XCTFail("\(engine) didn't finish in time.\n\(report)")
                 await job.cancelAndDiscard()
                 throw error
             }

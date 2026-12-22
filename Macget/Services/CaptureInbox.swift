@@ -41,12 +41,7 @@ final class CaptureInbox {
 
     /// The shared inbox path. Must match `MacgetCaptureHost`'s computation.
     nonisolated static var defaultDirectory: URL {
-        let base = FileManager.default
-            .urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
-        return base
-            .appendingPathComponent("Macget", isDirectory: true)
-            .appendingPathComponent("incoming", isDirectory: true)
+        AppSupport.directory.appendingPathComponent("incoming", isDirectory: true)
     }
 
     init(directory: URL = CaptureInbox.defaultDirectory,

@@ -404,12 +404,7 @@ actor Aria2Daemon {
     }
 
     /// `~/Library/Application Support/Macget` — where the DHT routing tables live.
-    static var supportDirectory: URL {
-        let fm = FileManager.default
-        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
-        return base.appendingPathComponent("Macget", isDirectory: true)
-    }
+    static var supportDirectory: URL { AppSupport.directory }
 
     /// The port aria2 listens on: the one the router forwarded, if any, else a
     /// range (see `portRange`).

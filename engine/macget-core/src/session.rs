@@ -24,6 +24,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 use crate::net::HttpMode;
+pub use crate::net::{Proxy, Route};
 pub use crate::request::{Credential, Headers};
 
 /// Everything a session needs before it starts.
@@ -49,6 +50,8 @@ pub struct Spec {
     pub headers: Headers,
     /// Basic: sent up front over https, and over http once the server asks.
     pub credential: Option<Credential>,
+    /// The proxy to go through, if any. Not combined with `bond`.
+    pub route: Route,
     pub http: HttpMode,
     /// Most HTTP/2 connections per link.
     pub h2_conns: usize,
@@ -73,6 +76,7 @@ impl Spec {
             user_agent: "macget-rs/0.1 (POC)".into(),
             headers: Headers::default(),
             credential: None,
+            route: Route::default(),
             http: HttpMode::Auto,
             h2_conns: 1,
             header_timeout: Duration::from_secs(15),

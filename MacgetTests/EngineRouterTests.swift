@@ -4,14 +4,12 @@ import XCTest
 final class EngineRouterTests: XCTestCase {
 
     private func choose(preferred: HTTPEngine = .rust, url: String = "https://example.com/f.bin", kind: DownloadKind = .httpFile,
-                        proxy: String? = nil, bonding: Bool = false, systemProxy: Bool = false) -> HTTPEngine {
+                        proxy: ProxyRoute = .direct(perAddress: false), bonding: Bool = false) -> HTTPEngine {
         var download = Download(url: URL(string: url)!, destinationFolder: URL(fileURLWithPath: "/tmp"), filename: "f.bin")
         download.kind = kind
         var settings = AppSettings()
-        settings.proxyHost = proxy
         settings.bonding.enabled = bonding
-        return EngineRouter.choose(preferred: preferred, download: download, settings: settings,
-                                   systemProxyActive: { _ in systemProxy })
+        return EngineRouter.choose(preferred: preferred, download: download, settings: settings, proxy: proxy)
     }
 
     func test_swiftUnlessAskedForRust() {
@@ -21,9 +19,13 @@ final class EngineRouterTests: XCTestCase {
         XCTAssertEqual(choose(url: "HTTPS://example.com/f.bin"), .rust)
     }
 
+    func test_httpProxiesRunOnRust() {
+        XCTAssertEqual(choose(proxy: .http(host: "proxy.local", port: 8080, perAddress: false)), .rust)
+        XCTAssertEqual(choose(proxy: .direct(perAddress: true)), .rust)
+    }
+
     func test_whatRustCannotDoStaysOnSwift() {
-        XCTAssertEqual(choose(proxy: "proxy.local"), .swift)
-        XCTAssertEqual(choose(systemProxy: true), .swift)
+        XCTAssertEqual(choose(proxy: .other), .swift)
         XCTAssertEqual(choose(bonding: true), .swift)
         XCTAssertEqual(choose(url: "ftp://example.com/f.bin"), .swift)
         XCTAssertEqual(choose(kind: .media), .swift)

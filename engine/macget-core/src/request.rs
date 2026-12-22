@@ -248,7 +248,7 @@ pub fn redirect_target(from: &Target, location: &str) -> anyhow::Result<Target> 
         };
         format!("{scheme}://{}{path}", from.authority())
     };
-    Target::parse(&abs)
+    Ok(Target::parse(&abs)?.via(from.route.clone()))
 }
 
 /// `Basic <base64(user:password)>`.

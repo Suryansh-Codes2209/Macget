@@ -479,3 +479,60 @@ mod tests {
         assert_eq!(sha256_hex(size), hex(&Sha256::digest(&direct)));
     }
 }
+
+/// A plain HTTP proxy for tests: tunnels `CONNECT`, and passes on requests
+/// that carry a whole URL.
+#[derive(Debug, Clone, Default)]
+pub struct ProxyConfig {
+    /// Connect here whatever name was asked for, so tests can use names that
+    /// don't resolve.
+    pub upstream: Option<std::net::SocketAddr>,
+    /// Answer 407 to everything.
+    pub wants_password: bool,
+    /// The head of the first request on every connection.
+    pub heads: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+pub async fn serve_proxy(listener: TcpListener, cfg: ProxyConfig) -> anyhow::Result<()> {
+    loop {
+        let (client, _) = listener.accept().await?;
+        let cfg = cfg.clone();
+        tokio::spawn(async move {
+            let _ = proxy_connection(client, cfg).await;
+        });
+    }
+}
+
+async fn proxy_connection(mut client: tokio::net::TcpStream, cfg: ProxyConfig) -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(client.read_u8().await?);
+    }
+    let text = String::from_utf8_lossy(&head).to_string();
+    cfg.heads.lock().unwrap().push(text.clone());
+    if cfg.wants_password {
+        client.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"p\"\r\nContent-Length: 0\r\n\r\n").await?;
+        return Ok(());
+    }
+    let mut words = text.split_whitespace();
+    let (method, url) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+    let tunnel = method == "CONNECT";
+    let authority = if tunnel { url } else { url.strip_prefix("http://").and_then(|r| r.split('/').next()).unwrap_or("") };
+    if authority.is_empty() {
+        client.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").await?;
+        return Ok(());
+    }
+    let mut server = match cfg.upstream {
+        Some(a) => tokio::net::TcpStream::connect(a).await?,
+        None if authority.contains(':') => tokio::net::TcpStream::connect(authority).await?,
+        None => tokio::net::TcpStream::connect((authority, 80)).await?,
+    };
+    if tunnel {
+        client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?;
+    } else {
+        server.write_all(&head).await?;
+    }
+    tokio::io::copy_bidirectional(&mut client, &mut server).await?;
+    Ok(())
+}

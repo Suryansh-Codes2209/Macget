@@ -53,6 +53,8 @@ final class RustEngineMessagesTests: XCTestCase {
         let expected = NSMutableDictionary(dictionary: lines[1])
         expected.removeObjects(forKeys: ["http", "stall_timeout_ms", "header_timeout_ms"])
         XCTAssertEqual(try object(JSONEncoder().encode(full)), expected)
+        let proxied = RustSpec(url: "https://example.com/f.bin", proxy: .init(host: "proxy.local", port: 8080), proxyPerOrigin: true)
+        XCTAssertEqual(try object(JSONEncoder().encode(proxied)), lines[2])
     }
 
     func test_printingASpecShowsNoSecrets() {

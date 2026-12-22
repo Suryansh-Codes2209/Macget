@@ -54,6 +54,7 @@ actor RustDownloadJob: HTTPDownloadJob {
     private let maxAttempts: Int
     private let idleTimeout: TimeInterval
     private let autoSortByType: Bool
+    private let proxy: ProxyRoute
     private let hostCapStore: HostCapStore
     private let startSession: StartSession
     private let makeFallback: MakeFallback?
@@ -100,6 +101,7 @@ actor RustDownloadJob: HTTPDownloadJob {
         maxAttemptsPerChunk: Int = 5,
         idleTimeout: TimeInterval = 30,
         autoSortByType: Bool = false,
+        proxy: ProxyRoute = .direct(perAddress: false),
         hostCapStore: HostCapStore = .shared,
         startSession: @escaping StartSession = { try RustSession($0) },
         makeFallback: MakeFallback? = nil,
@@ -112,6 +114,7 @@ actor RustDownloadJob: HTTPDownloadJob {
         self.maxAttempts = maxAttemptsPerChunk
         self.idleTimeout = idleTimeout
         self.autoSortByType = autoSortByType
+        self.proxy = proxy
         self.hostCapStore = hostCapStore
         self.startSession = startSession
         self.makeFallback = makeFallback
@@ -256,7 +259,7 @@ actor RustDownloadJob: HTTPDownloadJob {
         guard !stopRequested else { return }
         let session: any RustSessionHandle
         do {
-            session = try startSession(makeSpec())
+            session = try startSession(try makeSpec())
         } catch {
             await finish(.fallBack(error))
             return
@@ -277,9 +280,9 @@ actor RustDownloadJob: HTTPDownloadJob {
         RustEngineError(failure: .init(kind: .internal, message: message, httpStatus: nil, pieces: []))
     }
 
-    private func makeSpec() -> RustSpec {
+    private func makeSpec() throws -> RustSpec {
         let credential = download.url.host.flatMap { CredentialStore.shared.credential(forHost: $0) }
-        return RustSpec(
+        var spec = RustSpec(
             url: download.url.absoluteString,
             connections: download.threadCount,
             maxAttempts: maxAttempts,
@@ -288,6 +291,16 @@ actor RustDownloadJob: HTTPDownloadJob {
             credential: credential.flatMap { c in c.user.map { .init(user: $0, password: c.password ?? "") } },
             idleTimeoutMs: Int(idleTimeout * 1000)
         )
+        switch proxy {
+        case .direct(perAddress: false): break
+        case .direct(perAddress: true): spec.proxyPerOrigin = true
+        case let .http(host, port, perAddress):
+            spec.proxy = .init(host: host, port: port)
+            if perAddress { spec.proxyPerOrigin = true }
+        // Connecting directly would go around the user's proxy.
+        case .other: throw Self.internalError("a proxy the engine can't use")
+        }
+        return spec
     }
 
     private func handle(_ event: RustEvent) async {

@@ -12,6 +12,11 @@ struct RustSpec: Encodable, Sendable {
         var password: String
     }
 
+    struct Proxy: Encodable, Sendable {
+        var host: String
+        var port: Int
+    }
+
     var url: String
     var connections: Int?
     var maxAttempts: Int?
@@ -22,12 +27,17 @@ struct RustSpec: Encodable, Sendable {
     /// Interface names to combine, e.g. `en0`.
     var bond: [String]?
     var idleTimeoutMs: Int?
+    var proxy: Proxy?
+    /// The proxy (or its absence) holds for this address only, so the engine
+    /// refuses a redirect to another server.
+    var proxyPerOrigin: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case url, connections, headers, credential, bond
+        case url, connections, headers, credential, bond, proxy
         case maxAttempts = "max_attempts"
         case userAgent = "user_agent"
         case idleTimeoutMs = "idle_timeout_ms"
+        case proxyPerOrigin = "proxy_per_origin"
     }
 }
 

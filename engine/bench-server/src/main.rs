@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use bench_server::{serve, sha256_hex, OverLimit, ServerConfig};
+use bench_server::{serve, serve_proxy, sha256_hex, OverLimit, ProxyConfig, ServerConfig};
 use clap::{Parser, Subcommand};
 
 /// Sizes and rates accept K/M/G suffixes (binary: 1M = 1048576).
@@ -68,6 +68,11 @@ enum Cmd {
         #[arg(long)]
         no_length: bool,
     },
+    /// A plain HTTP proxy on loopback, printing each connection's request line
+    Proxy {
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+    },
     /// Print the SHA-256 of the generated file of this size
     Sha256 {
         #[arg(value_parser = parse_size)]
@@ -80,6 +85,24 @@ fn main() -> anyhow::Result<()> {
         Cmd::Sha256 { size } => {
             println!("{}", sha256_hex(size));
             Ok(())
+        }
+        Cmd::Proxy { port } => {
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+                println!("listening {}", listener.local_addr()?);
+                let cfg = ProxyConfig::default();
+                let heads = cfg.heads.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        for h in std::mem::take(&mut *heads.lock().unwrap()) {
+                            println!("{}", h.lines().next().unwrap_or(""));
+                        }
+                    }
+                });
+                serve_proxy(listener, cfg).await
+            })
         }
         Cmd::Serve { bind, port, rate_per_conn, latency_ms, slow_conn, slow_rate, no_head, max_conns, over_limit, stall_after, etag_change_after, no_ranges, drop_after, no_length } => {
             let over_limit = match over_limit.as_str() {

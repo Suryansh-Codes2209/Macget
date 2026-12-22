@@ -2,11 +2,9 @@ import Foundation
 
 /// One running HTTP(S) download, as `DownloadEngine` sees it.
 ///
-/// `DownloadCoordinator` (the Swift engine) is the only conformer today. This
-/// seam lets a second engine (the Rust engine in `engine/`) run downloads
-/// behind the same queue, persistence and UI without `DownloadEngine` knowing
-/// which one it is talking to. See
-/// `docs/plans/2026-12-22-rust-engine-migration.md`.
+/// `DownloadCoordinator` (the Swift engine) and `RustDownloadJob` (the Rust
+/// engine in `engine/`) run behind the same queue, persistence and UI without
+/// `DownloadEngine` knowing which one it is talking to; `EngineRouter` picks.
 ///
 /// A job reports back through the callbacks it was constructed with
 /// (`onStateChange`, `onSnapshot`, `onAuthRequired`, `onStalled`); these

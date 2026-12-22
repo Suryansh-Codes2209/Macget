@@ -3,9 +3,7 @@ import os
 
 /// The Rust download engine (`engine/`), linked in as a static library. Its C
 /// interface is `engine/macget-ffi/include/macget.h`, the bridging header.
-///
-/// Nothing in the app starts a session yet: `RustDownloadJob` (Phase 3 of
-/// `docs/plans/2026-12-22-rust-engine-migration.md`) will.
+/// `EngineRouter` decides which downloads use it.
 enum RustEngine {
     static var version: String { String(cString: mg_version()) }
 
@@ -15,11 +13,17 @@ enum RustEngine {
     }
 }
 
+/// What `RustDownloadJob` needs from a session, so tests can script one.
+protocol RustSessionHandle: Sendable {
+    var events: AsyncStream<RustEvent> { get }
+    @discardableResult func send(_ command: RustCommand) -> Bool
+}
+
 /// One download running in the Rust engine.
 ///
 /// `events` ends after the session's terminal event. Abandoning the stream
 /// (cancelling the task that reads it) cancels the session.
-struct RustSession: Sendable {
+struct RustSession: RustSessionHandle {
     enum StartError: Error { case specRejected }
 
     let events: AsyncStream<RustEvent>

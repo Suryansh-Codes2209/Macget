@@ -1,3 +1,4 @@
+import Network
 import XCTest
 import CryptoKit
 @testable import Macget
@@ -7,10 +8,6 @@ import CryptoKit
 /// the `HTTPDownloadJob` protocol and asserts the same facts for each: the run
 /// completes, the file has the expected SHA-256 and name, the partial file is
 /// gone, and the pieces collapsed to one.
-///
-/// Today only the Swift engine exists; the Rust engine joins `ParityEngine`
-/// once it can run inside the app (Phase 3 of
-/// `docs/plans/2026-12-22-rust-engine-migration.md`).
 ///
 /// Skipped unless `MACGET_PARITY_SERVER` (the path to a built `bench-server`)
 /// reaches the test runner:
@@ -22,7 +19,7 @@ final class EngineParityTests: XCTestCase {
 
     /// The engines under test.
     enum ParityEngine: String, CaseIterable {
-        case swift
+        case swift, rust
     }
 
     private static let size: Int64 = 32 << 20
@@ -56,36 +53,163 @@ final class EngineParityTests: XCTestCase {
     }
 
     /// Pause partway through, then finish with a fresh job from the persisted
-    /// pieces, the way a relaunch resumes.
+    /// pieces, the way a relaunch resumes. Either engine must be able to finish
+    /// what either engine started.
     func test_pauseAndResume() async throws {
         let server = try requireServer()
         for engine in ParityEngine.allCases {
-            // 8 connections x 1 MiB/s: about 4 s for 32 MiB, time enough to pause.
+            for resumer in ParityEngine.allCases {
+                try await pauseAndResume(server: server, first: engine, then: resumer)
+            }
+        }
+    }
+
+    private func pauseAndResume(server: URL, first engine: ParityEngine, then resumer: ParityEngine) async throws {
+        let label = "\(engine) then \(resumer)"
+        // 8 connections x 1 MiB/s: about 4 s for 32 MiB, time enough to pause.
+        let bench = try BenchServer(binary: server, args: ["--rate-per-conn", "1M"])
+        defer { bench.stop() }
+        let dir = try scratchDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let first = Recorder()
+        let job = makeJob(engine, download: newDownload(bench, dir: dir), dir: dir, recorder: first)
+        await job.start()
+        try await first.waitForBytes(atLeast: Self.size / 4, deadline: .seconds(30))
+        await job.pause()
+        let paused = try await first.waitForStatus(.paused, deadline: .seconds(10))
+        let kept = paused.chunks.reduce(Int64(0)) { $0 + $1.bytesWritten }
+        XCTAssertGreaterThan(kept, 0, "\(label): pause kept no progress")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: paused.partialFileURL.path),
+                      "\(label): pause removed the partial file")
+
+        let second = Recorder()
+        let resumed = makeJob(resumer, download: paused, dir: dir, recorder: second)
+        await resumed.start()
+        let final = try await second.waitForTerminal(deadline: .seconds(60))
+        try assertCompleted(final, engine: resumer, expectedSHA: bench.expectedSHA(Self.size))
+        let firstResumedBytes = await second.firstBytes
+        XCTAssertGreaterThanOrEqual(firstResumedBytes ?? 0, kept,
+                                    "\(label): resume started below the bytes kept at pause")
+    }
+
+    /// Cancel mid-download removes the partial and leaves nothing behind.
+    func test_cancel() async throws {
+        let server = try requireServer()
+        for engine in ParityEngine.allCases {
             let bench = try BenchServer(binary: server, args: ["--rate-per-conn", "1M"])
             defer { bench.stop() }
             let dir = try scratchDirectory()
             defer { try? FileManager.default.removeItem(at: dir) }
-
-            let first = Recorder()
-            let job = makeJob(engine, download: newDownload(bench, dir: dir), dir: dir, recorder: first)
+            let recorder = Recorder()
+            let job = makeJob(engine, download: newDownload(bench, dir: dir), dir: dir, recorder: recorder)
             await job.start()
-            try await first.waitForBytes(atLeast: Self.size / 4, deadline: .seconds(30))
-            await job.pause()
-            let paused = try await first.waitForStatus(.paused, deadline: .seconds(10))
-            let kept = paused.chunks.reduce(Int64(0)) { $0 + $1.bytesWritten }
-            XCTAssertGreaterThan(kept, 0, "\(engine): pause kept no progress")
-            XCTAssertTrue(FileManager.default.fileExists(atPath: paused.partialFileURL.path),
-                          "\(engine): pause removed the partial file")
-
-            let second = Recorder()
-            let resumed = makeJob(engine, download: paused, dir: dir, recorder: second)
-            await resumed.start()
-            let final = try await second.waitForTerminal(deadline: .seconds(60))
-            try assertCompleted(final, engine: engine, expectedSHA: bench.expectedSHA(Self.size))
-            let firstResumedBytes = await second.firstBytes
-            XCTAssertGreaterThanOrEqual(firstResumedBytes ?? 0, kept,
-                                        "\(engine): resume started below the bytes kept at pause")
+            try await recorder.waitForBytes(atLeast: 1 << 20, deadline: .seconds(30))
+            await job.cancelAndDiscard()
+            let final = try await recorder.waitForTerminal(deadline: .seconds(5))
+            XCTAssertEqual(final.status, .cancelled, "\(engine)")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: final.partialFileURL.path), "\(engine): partial left behind")
         }
+    }
+
+    /// Quit and relaunch with the hidden setting on: `DownloadEngine` picks the
+    /// Rust engine, saves the pieces on quit, and carries on from them.
+    func test_rustSurvivesRelaunch() async throws {
+        let bench = try BenchServer(binary: requireServer(), args: ["--rate-per-conn", "1M"])
+        defer { bench.stop() }
+        let dir = try scratchDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let queue = dir.appendingPathComponent("queue.json")
+        var settings = AppSettings()
+        settings.completionNotificationsEnabled = false
+
+        let store = DownloadStore(fileURL: queue)
+        await store.upsert(newDownload(bench, dir: dir))
+        let before = DownloadEngine(store: store, settings: settings, preferredEngine: { .rust })
+        await before.loadPersistedAndResume()
+        let running = try await watch(before, until: { $0.bytesDownloaded >= Self.size / 4 }, deadline: .seconds(30))
+        let id = running.id
+        await before.suspendAllForShutdown()
+        await store.flushIfNeeded()
+
+        let savedRows = await DownloadStore(fileURL: queue).load()
+        let saved = try XCTUnwrap(savedRows.first)
+        XCTAssertGreaterThanOrEqual(saved.bytesDownloaded, Self.size / 4, "quit lost progress")
+
+        let after = DownloadEngine(store: DownloadStore(fileURL: queue), settings: settings, preferredEngine: { .rust })
+        await after.loadPersistedAndResume()
+        // A row saved as paused at quit isn't restarted by itself.
+        await after.resume(id)
+        _ = try await watch(after, until: { !$0.isLive && $0.bytesDownloaded == Self.size }, deadline: .seconds(60))
+        let finalRows = await after.currentDownloads()
+        let final = try XCTUnwrap(finalRows.first)
+        try assertCompleted(final, engine: .rust, expectedSHA: bench.expectedSHA(Self.size))
+    }
+
+    /// A server that never says how big the file is: Rust can't download it, so
+    /// the Swift engine finishes it without the user noticing.
+    func test_rustFallsBackToSwift() async throws {
+        let body = Data((0..<200_000).map { UInt8($0 % 251) })
+        let server = try NoLengthServer(body: body)
+        defer { server.stop() }
+        let port = try await server.port()
+        let dir = try scratchDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var settings = AppSettings()
+        settings.completionNotificationsEnabled = false
+        let store = DownloadStore(fileURL: dir.appendingPathComponent("queue.json"))
+        await store.upsert(Download(url: URL(string: "http://127.0.0.1:\(port)/f.bin")!, destinationFolder: dir, filename: "f.bin"))
+        let engine = DownloadEngine(store: store, settings: settings, preferredEngine: { .rust })
+        await engine.loadPersistedAndResume()
+        let end = ContinuousClock().now + .seconds(30)
+        while await engine.currentDownloads().first?.status != .completed, ContinuousClock().now < end {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let rows = await engine.currentDownloads()
+        XCTAssertEqual(rows.first?.status, .completed, rows.first?.error ?? "")
+        XCTAssertEqual(try rows.first.map { try Data(contentsOf: $0.destinationURL) }, body)
+        await engine.suspendAllForShutdown()
+    }
+
+    /// Answers every request with the whole body, no Content-Length, and closes.
+    private final class NoLengthServer: @unchecked Sendable {
+        private let listener: NWListener
+        private let queue = DispatchQueue(label: "no-length-server")
+
+        init(body: Data) throws {
+            let parameters = NWParameters.tcp
+            parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+            listener = try NWListener(using: parameters)
+            listener.newConnectionHandler = { [queue] connection in
+                connection.start(queue: queue)
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { data, _, _, _ in
+                    var reply = Data("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".utf8)
+                    if data?.starts(with: Data("HEAD".utf8)) != true { reply.append(body) }
+                    connection.send(content: reply, contentContext: .finalMessage, isComplete: true,
+                                    completion: .contentProcessed { _ in })
+                }
+            }
+            listener.start(queue: queue)
+        }
+
+        func port() async throws -> UInt16 {
+            for _ in 0..<250 {
+                if let port = listener.port?.rawValue, port != 0 { return port }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            throw Timeout(what: "the test server")
+        }
+
+        func stop() { listener.cancel() }
+    }
+
+    private func watch(_ engine: DownloadEngine, until done: (DownloadInspection) -> Bool, deadline: Duration) async throws -> DownloadInspection {
+        let end = ContinuousClock().now + deadline
+        while ContinuousClock().now < end {
+            if let d = await engine.currentDownloads().first, let i = await engine.inspection(for: d.id), done(i) { return i }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        throw Timeout(what: "the engine")
     }
 
     // MARK: - Running
@@ -121,6 +245,13 @@ final class EngineParityTests: XCTestCase {
                 // A private store, so learned caps never leak between scenarios or into the app.
                 hostCapStore: HostCapStore(fileURL: dir.appendingPathComponent(".hostcaps.json")),
                 systemProxyCheck: { _ in false },
+                onStateChange: { await recorder.state($0) },
+                onSnapshot: { await recorder.snapshot($0) }
+            )
+        case .rust:
+            return RustDownloadJob(
+                download: download,
+                hostCapStore: HostCapStore(fileURL: dir.appendingPathComponent(".hostcaps.json")),
                 onStateChange: { await recorder.state($0) },
                 onSnapshot: { await recorder.snapshot($0) }
             )
@@ -210,6 +341,9 @@ final class EngineParityTests: XCTestCase {
     /// One `bench-server serve` process on a free loopback port.
     private final class BenchServer {
         private let process = Process()
+        /// Signalled on exit. `Process.waitUntilExit()` can miss the exit and
+        /// wait forever when called from a Swift concurrency thread.
+        private let exited = DispatchSemaphore(value: 0)
         private let binary: URL
         let port: Int
 
@@ -220,6 +354,7 @@ final class EngineParityTests: XCTestCase {
             process.arguments = ["serve", "--port", "0"] + args
             process.standardOutput = out
             process.standardError = FileHandle.nullDevice
+            process.terminationHandler = { [exited] _ in exited.signal() }
             try process.run()
             // First line: "listening 127.0.0.1:<port>".
             var line = Data()
@@ -249,14 +384,13 @@ final class EngineParityTests: XCTestCase {
             p.arguments = ["sha256", String(size)]
             p.standardOutput = out
             try p.run()
-            let data = out.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
+            let data = out.fileHandleForReading.readDataToEndOfFile()  // returns when it exits
             return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
         func stop() {
             if process.isRunning { process.terminate() }
-            process.waitUntilExit()
+            _ = exited.wait(timeout: .now() + 5)
         }
     }
 }

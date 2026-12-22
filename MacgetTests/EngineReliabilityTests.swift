@@ -305,9 +305,9 @@ final class EngineReliabilityTests: XCTestCase {
 
     func test_resumeDiskPrecheckCountsOnlyRemainingBytes() {
         let gb: Int64 = 1_000_000_000
-        XCTAssertNil(DownloadCoordinator.preflightDiskShortfall(total: 10 * gb, alreadyWritten: 9 * gb, available: 2 * gb))
-        XCTAssertEqual(DownloadCoordinator.preflightDiskShortfall(total: 10 * gb, alreadyWritten: 2 * gb, available: 2 * gb), 8 * gb)
-        XCTAssertEqual(DownloadCoordinator.preflightDiskShortfall(total: 10 * gb, alreadyWritten: 0, available: 2 * gb), 10 * gb)
+        XCTAssertNil(DownloadFiles.preflightDiskShortfall(total: 10 * gb, alreadyWritten: 9 * gb, available: 2 * gb))
+        XCTAssertEqual(DownloadFiles.preflightDiskShortfall(total: 10 * gb, alreadyWritten: 2 * gb, available: 2 * gb), 8 * gb)
+        XCTAssertEqual(DownloadFiles.preflightDiskShortfall(total: 10 * gb, alreadyWritten: 0, available: 2 * gb), 10 * gb)
     }
 
     // MARK: pauseAll

@@ -95,11 +95,13 @@ final class RustDownloadJobTests: XCTestCase {
 
     /// `sessions` are used in order, one per start.
     private func job(_ d: Download, _ sessions: ScriptedSession..., proxy: ProxyRoute = .direct(perAddress: false),
-                     fallback: FakeSwiftJob? = nil) -> RustDownloadJob {
+                     links: StubLinkProvider? = nil, bonding: BondingSettings = BondingSettings(enabled: true), fallback: FakeSwiftJob? = nil) -> RustDownloadJob {
         let queue = Queue(sessions)
         return RustDownloadJob(
             download: d,
             proxy: proxy,
+            linkProvider: links,
+            bonding: bonding,
             hostCapStore: caps,
             startSession: { spec in
                 guard let session = queue.next() else { throw RustEngineBusy() }
@@ -562,6 +564,90 @@ final class RustDownloadJobTests: XCTestCase {
         // Perhaps just a server too busy for anyone at that moment.
         let busy = try await cap(after: .throttled, 1, host: "c.example")
         XCTAssertNil(busy)
+    }
+
+    // MARK: Combined links
+
+    private let wifi = BondingCoordinatorTests.wifi
+    private let phone = BondingCoordinatorTests.tether
+    private let both = [RustLink(id: "en0", default: true), RustLink(id: "en7")]
+
+    private func split(_ links: [RustEvent.Link]) -> RustEvent {
+        .progress(.init(bytes: 60, total: 100, pieces: half, workers: 2, cap: 8, limitedBy: .userSetting, protocol: "h2", links: links))
+    }
+
+    private func setLinks(_ session: ScriptedSession) -> [[RustLink]] {
+        session.commands.compactMap { if case .setLinks(let l) = $0 { return l } else { return nil } }
+    }
+
+    func test_linksAreOfferedWithTheDefaultRouteMarked() async throws {
+        let session = ScriptedSession()
+        let job = job(download(), session, links: StubLinkProvider([wifi, phone]))
+        await job.start()
+        try await eventually("start") { session.spec != nil }
+        XCTAssertEqual(session.spec?.links, both)
+        await job.pause()
+    }
+
+    func test_noLinksWhenOffOrThroughAProxy() async throws {
+        let proxied = ScriptedSession(), off = ScriptedSession()
+        let first = job(download(), proxied, proxy: .http(host: "p", port: 1, perAddress: false), links: StubLinkProvider([wifi, phone]))
+        let second = job(download("g.bin"), off, links: StubLinkProvider([wifi, phone]), bonding: BondingSettings())
+        for (job, session) in [(first, proxied), (second, off)] {
+            await job.start()
+            try await eventually("start") { session.spec != nil }
+            XCTAssertNil(session.spec?.links)
+            await job.pause()
+        }
+        await first.updateBonding(BondingSettings(enabled: true))
+        XCTAssertTrue(setLinks(proxied).isEmpty)
+    }
+
+    func test_theEngineHearsAboutLinksComingAndGoing() async throws {
+        let session = ScriptedSession(), provider = StubLinkProvider([wifi])
+        let job = job(download(), session, links: provider)
+        await job.start()
+        session.emit(probed())
+        session.emit(progress(half))
+        try await eventually("progress") { await job.currentDownload.bytesDownloaded == 60 }
+        XCTAssertTrue(setLinks(session).isEmpty, "nothing changed")
+        provider.links = [wifi, phone]
+        session.emit(progress(half))
+        try await eventually("plugged in") { self.setLinks(session) == [self.both] }
+        await job.updateBonding(BondingSettings(enabled: true, disabledLinkIDs: ["en7"]))
+        await job.updateBonding(BondingSettings(enabled: false))
+        XCTAssertEqual(setLinks(session), [both, [both[0]], []])
+        await job.pause()
+    }
+
+    func test_snapshotsCarryTheSplit() async throws {
+        let session = ScriptedSession(), provider = StubLinkProvider([wifi, phone])
+        let job = job(download(), session, links: provider)
+        await job.start()
+        session.emit(probed())
+        session.emit(split([.init(id: "en0", bytes: 40, connections: 1, status: .active), .init(id: "en7", bytes: 20, connections: 1, status: .active)]))
+        try await eventually("two links") { await self.log.snapshots.last?.links.count == 2 }
+        var links = await log.snapshots.last!.links
+        XCTAssertEqual(links.map(\.displayName), ["Wi-Fi", "iPhone USB"])
+        XCTAssertEqual(links.map(\.bytesThisSession), [40, 20])
+        XCTAssertEqual(links.map(\.status), [.active, .active])
+        // Unplugged: still listed, as down.
+        provider.links = [wifi]
+        session.emit(split([.init(id: "en0", bytes: 40, connections: 1, status: .active), .init(id: "en7", bytes: 20, connections: 0, status: .down)]))
+        try await eventually("down") { await self.log.snapshots.last?.links.last?.status == .down }
+        links = await log.snapshots.last!.links
+        XCTAssertEqual(links.map(\.linkID), ["en0", "en7"])
+        await job.pause()
+    }
+
+    func test_swiftTakesOverWithTheCurrentLinkSettings() async throws {
+        let session = ScriptedSession(), swift = FakeSwiftJob()
+        let job = job(download(), session, links: StubLinkProvider([wifi, phone]), fallback: swift)
+        await job.start()
+        try await eventually("start") { session.spec != nil }
+        await job.updateBonding(BondingSettings(enabled: false))
+        session.emit(.failed(.init(kind: .unsupported, message: "x", httpStatus: nil, pieces: [])))
+        try await eventually("handover") { await swift.calls == ["start", "bonding"] }
     }
 
     // MARK: Details and diagnostics

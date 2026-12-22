@@ -84,7 +84,7 @@ struct Cookie {
 /// One download's cookies, in memory only. Paths are not tracked: every
 /// cookie goes to every path of its domain, which only ever widens what a
 /// download's own redirect chain set.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct Jar(Vec<Cookie>);
 
 impl Jar {
@@ -163,6 +163,19 @@ impl Policy {
             list.push((name, value));
         }
         Policy { user_agent, headers: list, credential, home: Origin::of(home), challenged: AtomicBool::new(false), jar: Mutex::default() }
+    }
+
+    /// The same policy with cookies of its own from here on. An extra link has
+    /// another address, and a server may tie the cookies it sets to that.
+    pub fn fork(&self) -> Policy {
+        Policy {
+            user_agent: self.user_agent.clone(),
+            headers: self.headers.clone(),
+            credential: self.credential.clone(),
+            home: self.home.clone(),
+            challenged: AtomicBool::new(self.challenged.load(Ordering::Acquire)),
+            jar: Mutex::new(self.jar.lock().unwrap().clone()),
+        }
     }
 
     /// Adds every policy header for a request to `t`.

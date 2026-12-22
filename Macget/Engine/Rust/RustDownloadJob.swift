@@ -55,6 +55,9 @@ actor RustDownloadJob: HTTPDownloadJob {
     private let idleTimeout: TimeInterval
     private let autoSortByType: Bool
     private let proxy: ProxyRoute
+    private let linkProvider: (any LinkProvider)?
+    private var bonding: BondingSettings
+    private var bondingChanged = false
     private let hostCapStore: HostCapStore
     private let startSession: StartSession
     private let makeFallback: MakeFallback?
@@ -91,6 +94,11 @@ actor RustDownloadJob: HTTPDownloadJob {
     private var perHostCap: Int?
     /// Engine piece numbers to the stable ids `Chunk` needs.
     private var chunkIDs: [UInt64: UUID] = [:]
+    /// The links that are up, and those of them the engine was last told to use.
+    private var currentLinks: [NetworkLink] = []
+    private var offeredLinks: [RustLink] = []
+    private var knownLinkNames: [String: (String, NetworkLink.Kind)] = [:]
+    private var linkMeters: [String: SpeedMeter] = [:]
     private let speedMeter = SpeedMeter()
     private var progressCount = 0
     /// Progress arrives every 250 ms; check free space about every 5 s.
@@ -102,6 +110,8 @@ actor RustDownloadJob: HTTPDownloadJob {
         idleTimeout: TimeInterval = 30,
         autoSortByType: Bool = false,
         proxy: ProxyRoute = .direct(perAddress: false),
+        linkProvider: (any LinkProvider)? = nil,
+        bonding: BondingSettings = BondingSettings(),
         hostCapStore: HostCapStore = .shared,
         startSession: @escaping StartSession = { try RustSession($0) },
         makeFallback: MakeFallback? = nil,
@@ -115,6 +125,8 @@ actor RustDownloadJob: HTTPDownloadJob {
         self.idleTimeout = idleTimeout
         self.autoSortByType = autoSortByType
         self.proxy = proxy
+        self.linkProvider = linkProvider
+        self.bonding = bonding
         self.hostCapStore = hostCapStore
         self.startSession = startSession
         self.makeFallback = makeFallback
@@ -156,11 +168,11 @@ actor RustDownloadJob: HTTPDownloadJob {
         await onStateChange(download)
     }
 
-    /// Downloads that could bond are routed to the Swift engine, so there is
-    /// nothing to change here. Bonding switched on mid-run applies from the next
-    /// start.
     func updateBonding(_ settings: BondingSettings) async {
-        await runningFallback()?.updateBonding(settings)
+        if settings != bonding { bondingChanged = true }
+        bonding = settings
+        if let fallback = await runningFallback() { return await fallback.updateBonding(settings) }
+        await refreshLinks()
     }
 
     func adjustThreadCount(_ target: Int) async {
@@ -259,7 +271,9 @@ actor RustDownloadJob: HTTPDownloadJob {
         guard !stopRequested else { return }
         let session: any RustSessionHandle
         do {
-            session = try startSession(try makeSpec())
+            let spec = try await makeSpec()
+            guard !stopRequested else { return }
+            session = try startSession(spec)
         } catch {
             await finish(.fallBack(error))
             return
@@ -280,7 +294,7 @@ actor RustDownloadJob: HTTPDownloadJob {
         RustEngineError(failure: .init(kind: .internal, message: message, httpStatus: nil, pieces: []))
     }
 
-    private func makeSpec() throws -> RustSpec {
+    private func makeSpec() async throws -> RustSpec {
         let credential = download.url.host.flatMap { CredentialStore.shared.credential(forHost: $0) }
         var spec = RustSpec(
             url: download.url.absoluteString,
@@ -300,7 +314,53 @@ actor RustDownloadJob: HTTPDownloadJob {
         // Connecting directly would go around the user's proxy.
         case .other: throw Self.internalError("a proxy the engine can't use")
         }
+        offeredLinks = await usableLinks()
+        if !offeredLinks.isEmpty { spec.links = offeredLinks }
         return spec
+    }
+
+    // MARK: - Links
+
+    /// The links the engine may combine: those that are up and that the user
+    /// allows. None through a proxy, which an extra link would go around.
+    private func usableLinks() async -> [RustLink] {
+        guard case .direct = proxy, let linkProvider, bonding.enabled else { return [] }
+        currentLinks = await linkProvider.usableLinks()
+        for link in currentLinks { knownLinkNames[link.id] = (link.displayName, link.kind) }
+        return BondingPolicy.activeLinks(currentLinks, settings: bonding, excluded: [])
+            .map { RustLink(id: $0.id, default: $0.isDefaultRoute) }
+    }
+
+    /// Tells the engine when a link came or went, or the user switched one.
+    private func refreshLinks() async {
+        let links = await usableLinks()
+        guard links != offeredLinks else { return }
+        offeredLinks = links
+        session?.send(.setLinks(links))
+    }
+
+    /// The per-link breakdown, as `DownloadCoordinator` builds it.
+    private func linkStats() async -> [LinkStat] {
+        // The engine names the default route once it knows its interface.
+        let reported = (latest?.links ?? []).filter { knownLinkNames[$0.id] != nil }
+        guard !reported.isEmpty, bonding.enabled || reported.contains(where: { $0.status == .active && $0.connections > 0 }) else { return [] }
+        var speeds: [String: Double] = [:]
+        for (id, meter) in linkMeters { speeds[id] = await meter.currentSpeed() }
+        var statuses: [String: LinkStat.Status] = [:]
+        for link in reported where bonding.isLinkEnabled(link.id) {
+            switch link.status {
+            case .active: break
+            case .rejected: statuses[link.id] = .rejectedByServer
+            case .down: statuses[link.id] = .down
+            }
+        }
+        return LinkStatBuilder.build(
+            links: currentLinks.filter { bonding.isLinkEnabled($0.id) },
+            speeds: speeds,
+            bytes: Dictionary(uniqueKeysWithValues: reported.map { ($0.id, $0.bytes) }),
+            connections: Dictionary(uniqueKeysWithValues: reported.map { ($0.id, $0.connections) }),
+            statuses: statuses,
+            knownNames: knownLinkNames)
     }
 
     private func handle(_ event: RustEvent) async {
@@ -446,13 +506,20 @@ actor RustDownloadJob: HTTPDownloadJob {
         latest = progress
         record(progress.pieces)
         await speedMeter.record(totalBytes: progress.bytes)
+        for link in progress.links {
+            let meter = linkMeters[link.id] ?? SpeedMeter()
+            linkMeters[link.id] = meter
+            await meter.record(totalBytes: link.bytes)
+        }
         guard !stopRequested, ending == nil else { return }
         await publishSnapshot()
         progressCount += 1
         if progressCount % Self.diskCheckEveryNProgress == 0, !stopRequested,
            let error = DownloadFiles.runningOutOfSpace(download) {
             end(.pause(error.errorDescription))
+            return
         }
+        await refreshLinks()
     }
 
     /// An empty list means the session ended before it had pieces, not that
@@ -510,6 +577,7 @@ actor RustDownloadJob: HTTPDownloadJob {
             ending = nil
             latest = nil
             chunkIDs = [:]
+            linkMeters = [:]
             await speedMeter.reset()
             return
         case .fallBack(let error):
@@ -525,6 +593,8 @@ actor RustDownloadJob: HTTPDownloadJob {
             let job = makeFallback(download)
             fallback = job
             await job.start()
+            // It was built with the settings this download started with.
+            if bondingChanged { await job.updateBonding(bonding) }
             return
         }
         await publishSnapshot()
@@ -541,7 +611,8 @@ actor RustDownloadJob: HTTPDownloadJob {
             bytesDownloaded: download.bytesDownloaded,
             totalBytes: download.totalBytes,
             speedBytesPerSec: speed,
-            etaSeconds: eta
+            etaSeconds: eta,
+            links: await linkStats()
         ))
     }
 }

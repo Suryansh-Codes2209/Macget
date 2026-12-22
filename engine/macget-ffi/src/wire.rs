@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use macget_core::net::HttpMode;
-use macget_core::session::{CapReason, Credential, Event, FailureKind, Headers, LimitedBy, PieceState, Proxy, Resume, Spec};
+use macget_core::session::{CapReason, Credential, Event, FailureKind, Headers, LimitedBy, LinkRef, LinkStatus, PieceState, Proxy, Resume, Spec};
 use serde_json::{json, Map, Value};
 
 /// A command for a running session.
@@ -16,6 +16,7 @@ use serde_json::{json, Map, Value};
 pub enum WireCommand {
     Begin { partial_path: String, initial_cap: Option<usize>, resume: Option<Resume> },
     SetConnections(usize),
+    SetLinks(Vec<LinkRef>),
     Cancel,
 }
 
@@ -34,13 +35,30 @@ fn u64_field(o: &Map<String, Value>, k: &str) -> Result<Option<u64>, String> {
     }
 }
 
+fn bool_field(o: &Map<String, Value>, k: &str) -> Result<bool, String> {
+    match o.get(k) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("`{k}` must be true or false")),
+    }
+}
+
+/// `[{id, default?}]`, preferred first.
+fn links_from_json(v: &Value) -> Result<Vec<LinkRef>, String> {
+    let link = |v: &Value| {
+        let o = v.as_object().ok_or("a link must be an object")?;
+        Ok(LinkRef { id: str_field(o, "id")?.ok_or("link `id` is required")?, default: bool_field(o, "default")? })
+    };
+    v.as_array().ok_or("`links` must be an array")?.iter().map(link).collect()
+}
+
 fn ms_field(o: &Map<String, Value>, k: &str) -> Result<Option<Duration>, String> {
     Ok(u64_field(o, k)?.map(Duration::from_millis))
 }
 
 /// The start spec:
 /// `{url, connections?, max_attempts?, user_agent?, headers?: [[name, value]],
-///   credential?: {user, password}, bond?: [interface],
+///   credential?: {user, password}, links?: [{id, default?}],
 ///   proxy?: {host, port}, proxy_per_origin?: bool, http?: "auto"|"1.1",
 ///   stall_timeout_ms?, header_timeout_ms?, idle_timeout_ms?}`.
 pub fn spec_from_json(v: &Value) -> Result<Spec, String> {
@@ -74,8 +92,8 @@ pub fn spec_from_json(v: &Value) -> Result<Spec, String> {
             password: str_field(c, "password")?.unwrap_or_default(),
         });
     }
-    if let Some(b) = o.get("bond").filter(|b| !b.is_null()) {
-        s.bond = b.as_array().ok_or("`bond` must be an array")?.iter().map(|x| x.as_str().map(str::to_string).ok_or("`bond` entries must be strings")).collect::<Result<_, _>>()?;
+    if let Some(l) = o.get("links").filter(|l| !l.is_null()) {
+        s.links = links_from_json(l)?;
     }
     if let Some(p) = o.get("proxy").filter(|p| !p.is_null()) {
         let p = p.as_object().ok_or("`proxy` must be an object")?;
@@ -85,11 +103,7 @@ pub fn spec_from_json(v: &Value) -> Result<Spec, String> {
             port: port.ok_or("`proxy.port` must be 1 to 65535")?,
         });
     }
-    match o.get("proxy_per_origin") {
-        None | Some(Value::Null) => {}
-        Some(Value::Bool(b)) => s.route.per_origin = *b,
-        Some(_) => return Err("`proxy_per_origin` must be true or false".into()),
-    }
+    s.route.per_origin = bool_field(o, "proxy_per_origin")?;
     if let Some(h) = str_field(o, "http")? {
         s.http = match h.as_str() {
             "auto" => HttpMode::Auto,
@@ -116,7 +130,7 @@ fn piece_from_json(v: &Value) -> Result<PieceState, String> {
 }
 
 /// `{type: "begin", partial_path, initial_cap?, resume?: {pieces, etag?, last_modified?}}`,
-/// `{type: "set_connections", n}` or `{type: "cancel"}`.
+/// `{type: "set_connections", n}`, `{type: "set_links", links: [{id, default?}]}` or `{type: "cancel"}`.
 pub fn command_from_json(v: &Value) -> Result<WireCommand, String> {
     let o = v.as_object().ok_or("a command must be an object")?;
     match str_field(o, "type")?.as_deref() {
@@ -140,6 +154,7 @@ pub fn command_from_json(v: &Value) -> Result<WireCommand, String> {
             })
         }
         Some("set_connections") => Ok(WireCommand::SetConnections(u64_field(o, "n")?.ok_or("`n` is required")? as usize)),
+        Some("set_links") => Ok(WireCommand::SetLinks(links_from_json(o.get("links").ok_or("`links` is required")?)?)),
         Some("cancel") => Ok(WireCommand::Cancel),
         Some(other) => Err(format!("unknown command {other:?}")),
         None => Err("`type` is required".into()),
@@ -187,6 +202,10 @@ pub fn event_to_json(e: &Event) -> Value {
         Event::Progress(p) => json!({
             "type": "progress", "bytes": p.bytes, "total": p.total, "pieces": pieces_json(&p.pieces), "workers": p.workers,
             "cap": p.cap, "limited_by": limited_by_name(p.limited_by), "protocol": p.protocol,
+            "links": p.links.iter().map(|l| json!({
+                "id": l.id, "bytes": l.bytes, "connections": l.connections,
+                "status": match l.status { LinkStatus::Active => "active", LinkStatus::Rejected => "rejected", LinkStatus::Down => "down" },
+            })).collect::<Vec<_>>(),
         }),
         Event::CapLearned { cap, reason } => json!({
             "type": "cap_learned", "cap": cap,

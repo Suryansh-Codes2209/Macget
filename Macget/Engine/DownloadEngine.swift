@@ -1039,7 +1039,6 @@ actor DownloadEngine {
         let engine = EngineRouter.choose(
             preferred: ownsSession ? preferredEngine() : .swift,
             download: download,
-            settings: settings,
             proxy: proxy
         )
         guard engine == .rust else { return makeSwiftJob(download) }
@@ -1051,6 +1050,8 @@ actor DownloadEngine {
             idleTimeout: TimeInterval(settings.requestTimeoutSeconds),
             autoSortByType: settings.autoSortByType,
             proxy: proxy,
+            linkProvider: linkProvider,
+            bonding: settings.bonding,
             makeFallback: makeSwiftJob,
             onStateChange: onStateChange,
             onSnapshot: onSnapshot,

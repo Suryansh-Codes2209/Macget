@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bench_server::{ProxyConfig, ServerConfig};
-use macget_core::session::{Credential, Event, FailureKind, Headers, Proxy, Route, Session, Spec};
+use macget_core::session::{Credential, Event, FailureKind, Headers, LinkRef, Proxy, Route, Session, Spec};
 use sha2::Digest;
 
 const SIZE: u64 = 16 * 1024 * 1024 + 3;
@@ -141,6 +141,20 @@ async fn a_proxy_that_wants_a_password_is_unsupported() {
         let ev = run(spec(format!("{scheme}://{NAME}/gen/{SIZE}.bin"), p), &partial(&format!("407-{scheme}"))).await;
         assert!(matches!(ev, Event::Failed { kind: FailureKind::Unsupported, http_status: Some(407), .. }), "{scheme}: {ev:?}");
     }
+}
+
+/// An extra link would go around the proxy.
+#[tokio::test(flavor = "multi_thread")]
+async fn extra_links_are_not_used_with_a_proxy() {
+    let cfg = ServerConfig::default();
+    let seen = cfg.seen.clone();
+    macget_core::net::set_test_link("proxytest", server(cfg).await);
+    let (p, _) = proxy(server(ServerConfig::default()).await, false).await;
+    let mut sp = spec(format!("http://{NAME}/gen/{SIZE}.bin"), p);
+    sp.links = vec![LinkRef { id: "en0".into(), default: true }, LinkRef { id: "proxytest".into(), default: false }];
+    let ev = run(sp, &partial("links")).await;
+    assert!(matches!(ev, Event::Done { .. }), "{ev:?}");
+    assert!(seen.lock().unwrap().is_empty());
 }
 
 /// A proxy that is down must never mean connecting without it.

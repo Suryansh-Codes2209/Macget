@@ -1,5 +1,5 @@
 {"content_disposition":"attachment; filename=\"f.bin\"","content_type":"application/octet-stream","etag":"\"abc\"","last_modified":"Mon, 07 Dec 2026 00:00:00 GMT","protocol":"h2","ranges":true,"total":1000,"type":"probed"}
-{"bytes":600,"cap":4,"limited_by":"learned_host_cap","pieces":[{"active":false,"end":499,"id":1,"start":0,"written":500},{"active":true,"end":999,"id":2,"start":500,"written":100}],"protocol":"http/1.1","total":1000,"type":"progress","workers":1}
+{"bytes":600,"cap":4,"limited_by":"learned_host_cap","links":[{"bytes":500,"connections":1,"id":"en0","status":"active"},{"bytes":100,"connections":0,"id":"en7","status":"rejected"}],"pieces":[{"active":false,"end":499,"id":1,"start":0,"written":500},{"active":true,"end":999,"id":2,"start":500,"written":100}],"protocol":"http/1.1","total":1000,"type":"progress","workers":1}
 {"cap":2,"reason":"throttled","type":"cap_learned"}
 {"type":"stalled"}
 {"bytes":1000,"stats":{"bonded":false,"final_workers":4,"link_bytes":[{"bytes":1000,"link":"default"}],"pieces_final":3,"pieces_planned":2,"protocol":"h2","retries":0,"splits":1,"supports_range":true,"throttled":0},"type":"done"}

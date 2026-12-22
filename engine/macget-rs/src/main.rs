@@ -127,6 +127,7 @@ fn run_jsonl() -> anyhow::Result<()> {
                     Some(l) => match serde_json::from_str(&l).map_err(|e| e.to_string()).and_then(|v| macget_ffi::wire::command_from_json(&v)) {
                         Ok(macget_ffi::wire::WireCommand::Begin { partial_path, initial_cap, resume }) => session.begin(partial_path, initial_cap, resume),
                         Ok(macget_ffi::wire::WireCommand::SetConnections(n)) => session.set_connections(n),
+                        Ok(macget_ffi::wire::WireCommand::SetLinks(l)) => session.set_links(l),
                         Ok(macget_ffi::wire::WireCommand::Cancel) => session.cancel(),
                         Err(e) => eprintln!("ignored command: {e}"),
                     },

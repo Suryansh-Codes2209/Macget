@@ -247,6 +247,52 @@ final class EngineParityTests: XCTestCase {
         }
     }
 
+    /// Combined connections through the whole app: the default route plus a
+    /// second link, for which the loopback interface stands in. Rust only: the
+    /// Swift engine's pinned connections can't use loopback, and
+    /// `BondingCoordinatorTests` covers it with a stub.
+    func test_combinedLinks() async throws {
+        let server = try requireServer()
+        let links = [NetworkLink(id: "en0", displayName: "Wi-Fi", kind: .wifi, addresses: ["127.0.0.1"], isDefaultRoute: true),
+                     NetworkLink(id: "lo0", displayName: "iPhone USB", kind: .tethered, addresses: ["127.0.0.1"], isDefaultRoute: false)]
+        let bench = try BenchServer(binary: server, args: ["--rate-per-conn", "2M"])
+        defer { bench.stop() }
+        let dir = try scratchDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var settings = AppSettings()
+        settings.completionNotificationsEnabled = false
+        settings.bonding = BondingSettings(enabled: true)
+        let store = DownloadStore(fileURL: dir.appendingPathComponent("queue.json"))
+        await store.upsert(newDownload(bench, dir: dir))
+        let app = DownloadEngine(store: store, settings: settings, linkProvider: StubLinkProvider(links),
+                                 preferredEngine: { .rust })
+        let events = app.events
+        let watcher = Task {
+            var most: [String: Int64] = [:]
+            for await event in events {
+                switch event {
+                case .snapshot(let s): for l in s.links { most[l.linkID] = max(most[l.linkID] ?? 0, l.bytesThisSession) }
+                case .stateChanged(let d) where d.status.isTerminal: return most
+                default: break
+                }
+            }
+            return most
+        }
+        await app.loadPersistedAndResume()
+        let end = ContinuousClock().now + .seconds(30)
+        while await app.currentDownloads().first?.status.isTerminal != true, ContinuousClock().now < end {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let rows = await app.currentDownloads()
+        try assertCompleted(try XCTUnwrap(rows.first), engine: .rust, expectedSHA: bench.expectedSHA(Self.size))
+        let ran = await app.diagnostics(for: rows[0].id) ?? ""
+        XCTAssertTrue(ran.contains("Engine: Rust"), ran)
+        let carried = await watcher.value
+        XCTAssertGreaterThan(carried["en0"] ?? 0, 0, "\(carried)")
+        XCTAssertGreaterThan(carried["lo0"] ?? 0, 0, "\(carried)")
+        await app.suspendAllForShutdown()
+    }
+
     /// A server that never says how big the file is: Rust can't download it, so
     /// the Swift engine finishes it without the user noticing.
     func test_rustFallsBackToSwift() async throws {

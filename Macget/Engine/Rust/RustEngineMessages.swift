@@ -24,8 +24,8 @@ struct RustSpec: Encodable, Sendable {
     /// `[name, value]` pairs, in order.
     var headers: [[String]]?
     var credential: Credential?
-    /// Interface names to combine, e.g. `en0`.
-    var bond: [String]?
+    /// The network links to combine, preferred first.
+    var links: [RustLink]?
     var idleTimeoutMs: Int?
     var proxy: Proxy?
     /// The proxy (or its absence) holds for this address only, so the engine
@@ -33,7 +33,7 @@ struct RustSpec: Encodable, Sendable {
     var proxyPerOrigin: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case url, connections, headers, credential, bond, proxy
+        case url, connections, headers, credential, links, proxy
         case maxAttempts = "max_attempts"
         case userAgent = "user_agent"
         case idleTimeoutMs = "idle_timeout_ms"
@@ -47,6 +47,14 @@ extension RustSpec: CustomStringConvertible, CustomDebugStringConvertible, Custo
     var description: String { "RustSpec(redacted)" }
     var debugDescription: String { description }
     var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+/// A network link the engine may use now.
+struct RustLink: Encodable, Equatable, Sendable {
+    /// The interface's name, e.g. `en0`.
+    var id: String
+    /// The default route uses it: the engine doesn't bind its connections.
+    var `default` = false
 }
 
 /// One byte range of the file. `end` is inclusive, as in `Chunk`.
@@ -74,10 +82,12 @@ enum RustCommand: Encodable, Equatable, Sendable {
 
     case begin(partialPath: String, initialCap: Int? = nil, resume: Resume? = nil)
     case setConnections(Int)
+    /// The links that can be used now. Fewer than two: the default route only.
+    case setLinks([RustLink])
     case cancel
 
     private enum CodingKeys: String, CodingKey {
-        case type, resume, n
+        case type, resume, n, links
         case partialPath = "partial_path"
         case initialCap = "initial_cap"
     }
@@ -93,6 +103,9 @@ enum RustCommand: Encodable, Equatable, Sendable {
         case let .setConnections(n):
             try c.encode("set_connections", forKey: .type)
             try c.encode(n, forKey: .n)
+        case let .setLinks(links):
+            try c.encode("set_links", forKey: .type)
+            try c.encode(links, forKey: .links)
         case .cancel:
             try c.encode("cancel", forKey: .type)
         }
@@ -129,11 +142,21 @@ enum RustEvent: Equatable, Sendable {
         var cap: Int
         var limitedBy: LimitedBy
         var `protocol`: String
+        /// Each link's share, while links are combined or one dropped out.
+        var links: [Link] = []
 
         enum CodingKeys: String, CodingKey {
-            case bytes, total, pieces, workers, cap, `protocol`
+            case bytes, total, pieces, workers, cap, `protocol`, links
             case limitedBy = "limited_by"
         }
+    }
+
+    struct Link: Decodable, Equatable, Sendable {
+        enum Status: String, Decodable, Sendable { case active, rejected, down }
+        var id: String
+        var bytes: Int64
+        var connections: Int
+        var status: Status
     }
 
     /// Which limit sets the connection count right now.

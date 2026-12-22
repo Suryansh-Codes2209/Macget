@@ -84,7 +84,6 @@ final class EngineBenchmarkTests: XCTestCase {
         let engine = try XCTUnwrap(HTTPEngine(rawValue: env["MACGET_BENCH_ENGINE"] ?? "swift"), "unknown engine")
         let conns = Int(env["MACGET_BENCH_CONNS"] ?? "") ?? 8
         let bond = (env["MACGET_BENCH_BOND"] ?? "").split(separator: ",").map(String.init).filter { !$0.isEmpty }
-        guard engine == .swift || bond.isEmpty else { throw XCTSkip("Bonded downloads never run on Rust in the app") }
         let dir = env["MACGET_BENCH_DIR"].map { URL(fileURLWithPath: $0) }
             ?? FileManager.default.temporaryDirectory.appendingPathComponent("macget-bench")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -129,6 +128,8 @@ final class EngineBenchmarkTests: XCTestCase {
             // timed as Swift.
             job = RustDownloadJob(
                 download: download,
+                linkProvider: linkProvider,
+                bonding: bonding,
                 hostCapStore: HostCapStore(fileURL: capsURL),
                 onStateChange: { await finish.report($0) },
                 onSnapshot: { _ in }

@@ -1,8 +1,8 @@
 # Engine benchmark: Swift vs Rust POC vs curl vs aria2
 
 A proof of concept for answering one question with numbers: would a Rust
-download engine beat MacGet's Swift engine? **Nothing here is wired into the
-app.** The Rust engine lives in [`engine/`](..), and the Swift side is
+download engine beat MacGet's Swift engine? The app can now run it behind a
+hidden setting (see `CLAUDE.md`). The Rust engine lives in [`engine/`](..), and the Swift side is
 the env-gated test `MacgetTests/EngineBenchmarkTests.swift`, which drives the
 real `DownloadCoordinator` headlessly.
 
@@ -56,6 +56,7 @@ keeps everything it finished.
 | Engine | Invocation |
 |---|---|
 | swift | `xcodebuild test-without-building -only-testing:MacgetTests/EngineBenchmarkTests` with `TEST_RUNNER_MACGET_BENCH_*` env. Uses `URLSessionFactory.makeSession()`, the session `DownloadEngine` builds from default settings. |
+| rust-app | The same test with `MACGET_BENCH_ENGINE=rust`: `RustDownloadJob` and the engine linked into the app. Its CPU and RSS include the hosted app, like swift's. |
 | rust | `macget-rs get <url> -o <path> -c 16 --json` |
 | curl | `/usr/bin/curl -sS -f -o <path> <url>` (single connection) |
 | aria2 | `aria2c -x16 -s16 --file-allocation=trunc …` (`trunc` = sparse, like the other engines; aria2's default `prealloc` would write zeros first) |

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-Macget is a SwiftUI/macOS multi-threaded download manager. Single Xcode project at the repo root; sources are committed Swift files (the `.xcodeproj` is also committed). No Swift Package Manager build — Xcode/`xcodebuild` only.
+Macget is a SwiftUI/macOS multi-threaded download manager. Single Xcode project at the repo root; sources are committed Swift files (the `.xcodeproj` is also committed). No Swift Package Manager build — Xcode/`xcodebuild` only. Building also needs Rust (rustup, stable): the "Build Rust engine" phase runs `scripts/build-engine.sh`.
 
 ## Build, run, test
 
@@ -95,6 +95,15 @@ The download engine is the heart of the app. Everything else is glue around it.
 A 250ms publish loop in the Coordinator emits `DownloadSnapshot` (live progress/speed/ETA) to the engine. `SpeedMeter` (actor) is a 3-second rolling window over `(date, totalBytes)` samples; ETA returns nil below 1 KB/s.
 
 `URLSessionFactory.shared` is a single process-wide `URLSession` with `httpMaximumConnectionsPerHost = 20`, `waitsForConnectivity = true`, `requestCachePolicy = .reloadIgnoringLocalCacheData`, and a `Macget/<version> (macOS X.Y)` UA. Use it everywhere — don't construct ad-hoc sessions.
+
+### Rust engine (`engine/`, linked but not used yet)
+
+The replacement HTTP engine is a Rust workspace in `engine/`, being migrated in phases (`docs/plans/2026-12-22-rust-engine-migration.md`). The app links it as a static library; no download goes through it yet.
+
+- `scripts/build-engine.sh` writes `engine/target/xcode/libmacget_ffi.a`, always a release build. The library is a file in the Frameworks phase, not an `OTHER_LDFLAGS` entry, so a Rust-only change relinks the app. The app target has `ENABLE_USER_SCRIPT_SANDBOXING = NO` because cargo can't run sandboxed. Release is arm64-only.
+- `Macget/Engine/Rust/`: `RustEngineBridge.swift` (`RustSession`: a spec in, an `AsyncStream<RustEvent>` out) and `RustEngineMessages.swift` (the JSON messages). The bridging header is `engine/macget-ffi/include/macget.h`.
+- The message format is pinned by `engine/macget-ffi/fixtures/`, which both the Rust and Swift tests check. Change `wire.rs`, the fixtures and the Swift types together.
+- Tests must not read files from the checkout at run time: the test host is the app, so macOS shows a folder-access prompt when the repo is in Documents, and the run hangs until someone answers. Bundle fixtures into the test target.
 
 ### UI ↔ engine boundary
 

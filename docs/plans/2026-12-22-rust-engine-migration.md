@@ -238,6 +238,7 @@ One PR at a time: PR, merge, pull main, next. Until PR 17 the Swift engine is th
 **PR 9. Link it into the app.** (1 to 2 d, the riskiest build change)
 - Scope: `scripts/build-engine.sh`; Xcode phase, linker flag, bridging header; `Macget/Engine/Rust/RustEngineBridge.swift` (Codable messages, event stream); CI toolchain and cache; `SETUP.md` note; resolve the sandboxing and architecture questions.
 - Tests: `mg_version()` smoke test; Swift decoding of the shared fixtures.
+- Decided in PR 9: contributors need rustup (Q2). Release is arm64-only (Q3); the shipped 1.7.0 binary already was. Script sandboxing is off for the app target. The library is linked as a file in the Frameworks phase, not through `OTHER_LDFLAGS`, so that Rust-only changes relink the app.
 - Done: Debug build, `xcodebuild test`, and `./scripts/release.sh --no-notarize` all succeed on a clean checkout; DMG size delta recorded in the PR. App behaviour unchanged (nothing calls `mg_start` yet).
 
 ### Phase 3: the Rust path behind a hidden flag

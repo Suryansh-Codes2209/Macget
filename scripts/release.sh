@@ -70,6 +70,9 @@ if [[ ! -d "$PROJECT" ]]; then
   exit 1
 fi
 
+# Pre-flight: the app links the Rust engine, so the build needs cargo.
+"$ROOT/scripts/build-engine.sh" --check
+
 # Pre-flight: tests must pass before we ship.
 echo "==> Running unit tests…"
 xcodebuild test \

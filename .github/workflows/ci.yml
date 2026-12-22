@@ -27,7 +27,8 @@ jobs:
           swift --version
           sw_vers
 
-      # bench-server for EngineParityTests (skipped without it).
+      # The app links the Rust engine (scripts/build-engine.sh, an Xcode build
+      # phase). Also builds bench-server for EngineParityTests.
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2

@@ -51,7 +51,8 @@ open Macget.xcodeproj      # then ⌘R to run, ⌘U to test
 ```
 
 Requirements: **full Xcode** (not just Command Line Tools) and **macOS 26.4
-(Tahoe)** or newer. No package manager step — the `.xcodeproj` is committed.
+(Tahoe)** or newer, and **Rust** from [rustup.rs](https://rustup.rs) (Xcode builds
+the engine in `engine/` for you). The `.xcodeproj` is committed.
 
 ## Development workflow
 

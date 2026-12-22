@@ -1,6 +1,7 @@
 # MacGet — setup & release guide
 
-Getting MacGet building locally takes two steps: install Xcode, open the project.
+Getting MacGet building locally takes three steps: install Xcode, install Rust,
+open the project.
 Everything else on this page is for *releasing* a signed/notarized build and is
 optional until you ship.
 
@@ -16,6 +17,9 @@ optional until you ship.
   the app.
 - **Full Xcode** (not just Command Line Tools). Install from the Mac App Store,
   open it once, accept the license, and let it install components.
+- **Rust**, from [rustup.rs](https://rustup.rs) (stable toolchain). Part of the
+  download engine is written in Rust (`engine/`); Xcode builds it for you through
+  `scripts/build-engine.sh`. The first build takes a little longer.
 
 Verify you're pointed at full Xcode (`xcodebuild` needs it):
 
@@ -45,8 +49,8 @@ In Xcode:
   chunks.
 - **⌘U** — run the unit tests.
 
-Sparkle is gated behind `#if canImport(Sparkle)`, so the app builds and runs with
-no extra dependencies.
+Sparkle is gated behind `#if canImport(Sparkle)`, so the app builds and runs
+without it.
 
 ### From the command line
 
@@ -143,6 +147,7 @@ Then, per release:
 
 | Symptom | Fix |
 |---|---|
+| "Rust is needed to build MacGet's download engine" | Install Rust from [rustup.rs](https://rustup.rs). `scripts/build-engine.sh --check` shows whether the build can find it. |
 | `xcodebuild` can't find a project / build fails immediately | You're on Command Line Tools, not full Xcode. See step 1. |
 | App opens but won't reach the network | App Sandbox must stay **off** — don't add the sandbox capability. |
 | "Unidentified developer" on launch | Normal for un-notarized builds. Right-click the app → **Open**, or follow the README's *First launch* steps. |

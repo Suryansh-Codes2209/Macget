@@ -1,0 +1,219 @@
+import Foundation
+import os
+
+// The JSON messages the app and the Rust engine exchange. The Rust side is
+// `engine/macget-ffi/src/wire.rs`; `RustEngineMessagesTests` decodes the same
+// fixture files as the Rust tests, so renaming a field breaks both builds.
+
+/// Everything the engine needs to start a session.
+struct RustSpec: Encodable, Sendable {
+    struct Credential: Encodable, Sendable {
+        var user: String
+        var password: String
+    }
+
+    var url: String
+    var connections: Int?
+    var maxAttempts: Int?
+    var userAgent: String?
+    /// `[name, value]` pairs, in order.
+    var headers: [[String]]?
+    var credential: Credential?
+    /// Interface names to combine, e.g. `en0`.
+    var bond: [String]?
+    var idleTimeoutMs: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case url, connections, headers, credential, bond
+        case maxAttempts = "max_attempts"
+        case userAgent = "user_agent"
+        case idleTimeoutMs = "idle_timeout_ms"
+    }
+}
+
+/// Header values and passwords must never reach a log, and neither should a
+/// URL's query, so printing a spec shows none of them.
+extension RustSpec: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    var description: String { "RustSpec(redacted)" }
+    var debugDescription: String { description }
+    var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+/// One byte range of the file. `end` is inclusive, as in `Chunk`.
+struct RustPiece: Codable, Equatable, Sendable {
+    var id: UInt64
+    var start: Int64
+    var end: Int64
+    var written: Int64
+    /// Whether a connection is on it now. Only events carry it.
+    var active: Bool?
+}
+
+/// A command for a running session.
+enum RustCommand: Encodable, Equatable, Sendable {
+    struct Resume: Encodable, Equatable, Sendable {
+        var pieces: [RustPiece]
+        var etag: String?
+        var lastModified: String?
+
+        enum CodingKeys: String, CodingKey {
+            case pieces, etag
+            case lastModified = "last_modified"
+        }
+    }
+
+    case begin(partialPath: String, initialCap: Int? = nil, resume: Resume? = nil)
+    case setConnections(Int)
+    case cancel
+
+    private enum CodingKeys: String, CodingKey {
+        case type, resume, n
+        case partialPath = "partial_path"
+        case initialCap = "initial_cap"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case let .begin(partialPath, initialCap, resume):
+            try c.encode("begin", forKey: .type)
+            try c.encode(partialPath, forKey: .partialPath)
+            try c.encodeIfPresent(initialCap, forKey: .initialCap)
+            try c.encodeIfPresent(resume, forKey: .resume)
+        case let .setConnections(n):
+            try c.encode("set_connections", forKey: .type)
+            try c.encode(n, forKey: .n)
+        case .cancel:
+            try c.encode("cancel", forKey: .type)
+        }
+    }
+}
+
+/// What a session reports. `done`, `stopped` and `failed` are terminal: exactly
+/// one of them ends every session.
+enum RustEvent: Equatable, Sendable {
+    struct Probed: Decodable, Equatable, Sendable {
+        /// Nil when the server doesn't say.
+        var total: Int64?
+        var ranges: Bool
+        var etag: String?
+        var lastModified: String?
+        var contentDisposition: String?
+        var contentType: String?
+        /// `h2` or `http/1.1`.
+        var `protocol`: String
+
+        enum CodingKeys: String, CodingKey {
+            case total, ranges, etag, `protocol`
+            case lastModified = "last_modified"
+            case contentDisposition = "content_disposition"
+            case contentType = "content_type"
+        }
+    }
+
+    struct Progress: Decodable, Equatable, Sendable {
+        var bytes: Int64
+        var total: Int64
+        var pieces: [RustPiece]
+        var workers: Int
+        var cap: Int
+        var limitedBy: LimitedBy
+        var `protocol`: String
+
+        enum CodingKeys: String, CodingKey {
+            case bytes, total, pieces, workers, cap, `protocol`
+            case limitedBy = "limited_by"
+        }
+    }
+
+    /// Which limit sets the connection count right now.
+    enum LimitedBy: String, Decodable, Sendable {
+        case userSetting = "user_setting"
+        case learnedHostCap = "learned_host_cap"
+        case demoted, throttled
+    }
+
+    enum CapReason: String, Decodable, Sendable {
+        case demoted, throttled
+    }
+
+    struct Failure: Decodable, Equatable, Sendable {
+        var kind: FailureKind
+        var message: String
+        var httpStatus: Int?
+        var pieces: [RustPiece]
+
+        enum CodingKeys: String, CodingKey {
+            case kind, message, pieces
+            case httpStatus = "http_status"
+        }
+    }
+
+    enum FailureKind: String, Decodable, CaseIterable, Sendable {
+        case authRequired = "auth_required"
+        case httpStatus = "http_status"
+        case wrongContentRange = "wrong_content_range"
+        case tlsCertificate = "tls_certificate"
+        case truncated
+        case validatorChanged = "validator_changed"
+        case partialMismatch = "partial_mismatch"
+        case badURL = "bad_url"
+        case network
+        case disk
+        case attemptsExhausted = "attempts_exhausted"
+        case unsupported
+        case `internal`
+    }
+
+    case probed(Probed)
+    case progress(Progress)
+    case capLearned(cap: Int, reason: CapReason)
+    /// No data after three restarts. `stopped` follows.
+    case stalled
+    case done(bytes: Int64)
+    case stopped(pieces: [RustPiece])
+    case failed(Failure)
+
+    var isTerminal: Bool {
+        switch self {
+        case .done, .stopped, .failed: true
+        case .probed, .progress, .capLearned, .stalled: false
+        }
+    }
+}
+
+extension RustEvent: Decodable {
+    private enum CodingKeys: String, CodingKey {
+        case type, cap, reason, bytes, pieces
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        switch try c.decode(String.self, forKey: .type) {
+        case "probed": self = .probed(try Probed(from: decoder))
+        case "progress": self = .progress(try Progress(from: decoder))
+        case "cap_learned":
+            self = .capLearned(cap: try c.decode(Int.self, forKey: .cap), reason: try c.decode(CapReason.self, forKey: .reason))
+        case "stalled": self = .stalled
+        case "done": self = .done(bytes: try c.decode(Int64.self, forKey: .bytes))
+        case "stopped": self = .stopped(pieces: try c.decode([RustPiece].self, forKey: .pieces))
+        case "failed": self = .failed(try Failure(from: decoder))
+        case let other:
+            throw DecodingError.dataCorruptedError(forKey: .type, in: c, debugDescription: "unknown event \(other)")
+        }
+    }
+
+    /// Decodes one event. A terminal event that doesn't decode still ends the
+    /// session, so it becomes `failed(internal)`; any other is nil and skipped.
+    static func parse(_ json: Data) -> RustEvent? {
+        do {
+            return try JSONDecoder().decode(RustEvent.self, from: json)
+        } catch {
+            struct Kind: Decodable { var type: String }
+            let type = (try? JSONDecoder().decode(Kind.self, from: json))?.type
+            Log.engine.error("Rust engine event \(type ?? "?", privacy: .public) didn't decode: \(String(describing: error), privacy: .public)")
+            guard let type, ["done", "stopped", "failed"].contains(type) else { return nil }
+            return .failed(Failure(kind: .internal, message: "unreadable \(type) event", httpStatus: nil, pieces: []))
+        }
+    }
+}

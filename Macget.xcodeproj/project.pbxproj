@@ -8,6 +8,8 @@
 
 /* Begin PBXBuildFile section */
 		7EF5CF992FEE6FE4007AF88D /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = 7EF5CF982FEE6FE4007AF88D /* Sparkle */; };
+		7E10C0DE2FB0000000000011 /* libmacget_ffi.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 7E10C0DE2FB0000000000010 /* libmacget_ffi.a */; };
+		7E10C0DE2FB0000000000014 /* fixtures in Resources */ = {isa = PBXBuildFile; fileRef = 7E10C0DE2FB0000000000013 /* fixtures */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -31,6 +33,8 @@
 		7E5DF56B2FA368DF00032E7D /* Macget.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Macget.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		7E5DF5782FA368E000032E7D /* MacgetTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MacgetTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		7E5DF5822FA368E000032E7D /* MacgetUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MacgetUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		7E10C0DE2FB0000000000010 /* libmacget_ffi.a */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; name = libmacget_ffi.a; path = engine/target/xcode/libmacget_ffi.a; sourceTree = SOURCE_ROOT; };
+		7E10C0DE2FB0000000000013 /* fixtures */ = {isa = PBXFileReference; lastKnownFileType = folder; name = fixtures; path = "engine/macget-ffi/fixtures"; sourceTree = SOURCE_ROOT; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -70,6 +74,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				7EF5CF992FEE6FE4007AF88D /* Sparkle in Frameworks */,
+				7E10C0DE2FB0000000000011 /* libmacget_ffi.a in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -96,6 +101,8 @@
 				7E5DF56D2FA368DF00032E7D /* Macget */,
 				7E5DF57B2FA368E000032E7D /* MacgetTests */,
 				7E5DF5852FA368E000032E7D /* MacgetUITests */,
+				7E10C0DE2FB0000000000013 /* fixtures */,
+				7E10C0DE2FB0000000000012 /* Frameworks */,
 				7E5DF56C2FA368DF00032E7D /* Products */,
 			);
 			sourceTree = "<group>";
@@ -110,6 +117,14 @@
 			name = Products;
 			sourceTree = "<group>";
 		};
+		7E10C0DE2FB0000000000012 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				7E10C0DE2FB0000000000010 /* libmacget_ffi.a */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -117,6 +132,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = 7E5DF58C2FA368E000032E7D /* Build configuration list for PBXNativeTarget "Macget" */;
 			buildPhases = (
+				7E10C0DE2FB0000000000003 /* Build Rust engine */,
 				7E5DF5672FA368DF00032E7D /* Sources */,
 				7E5DF5682FA368DF00032E7D /* Frameworks */,
 				7E5DF5692FA368DF00032E7D /* Resources */,
@@ -243,6 +259,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				7E10C0DE2FB0000000000014 /* fixtures in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -294,6 +311,22 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "if [ \"${ENABLE_PREVIEWS}\" = \"YES\" ]; then echo \"Skipping media tools embed for previews\"; exit 0; fi\nset -e\nSRC=\"${SRCROOT}/Vendor/bin\"\nif [ ! -d \"${SRC}\" ]; then echo \"note: ${SRC} not found — skipping media tools embed (run scripts/fetch-media-tools.sh to bundle yt-dlp/ffmpeg)\"; exit 0; fi\nDEST=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/bin\"\nmkdir -p \"${DEST}\"\nWORK=\"${TMPDIR}/macget-mediatools\"\nrm -rf \"${WORK}\"\nmkdir -p \"${WORK}\"\nIDENTITY=\"${EXPANDED_CODE_SIGN_IDENTITY:--}\"\nEMBEDDED=0\nfor T in yt-dlp ffmpeg ffprobe; do\n  if [ -f \"${SRC}/${T}\" ]; then\n    cp -f \"${SRC}/${T}\" \"${WORK}/${T}\"\n    chmod +x \"${WORK}/${T}\"\n    codesign --force --options runtime --timestamp=none --entitlements \"${SRCROOT}/scripts/media-tool.entitlements\" --sign \"${IDENTITY}\" \"${WORK}/${T}\"\n    cp -f \"${WORK}/${T}\" \"${DEST}/${T}\"\n    EMBEDDED=$((EMBEDDED+1))\n  fi\ndone\necho \"Embedded ${EMBEDDED} media tool(s) into ${DEST}\"\n";
+		};
+		7E10C0DE2FB0000000000003 /* Build Rust engine */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Build Rust engine";
+			outputPaths = (
+				"$(SRCROOT)/engine/target/xcode/libmacget_ffi.a",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "\"${SRCROOT}/scripts/build-engine.sh\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
@@ -465,6 +498,7 @@
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				ENABLE_USER_SELECTED_FILES = readonly;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Macget/Resources/Info.plist;
@@ -481,8 +515,19 @@
 				IPHONEOS_DEPLOYMENT_TARGET = 26.4;
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/Frameworks";
 				"LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]" = "@executable_path/../Frameworks";
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/engine/target/xcode",
+				);
 				MACOSX_DEPLOYMENT_TARGET = 26.4;
 				MARKETING_VERSION = 1.7.0;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-framework",
+					Security,
+					"-framework",
+					SystemConfiguration,
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.suryansh.Macget;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
@@ -493,6 +538,7 @@
 				SWIFT_DEFAULT_ACTOR_ISOLATION = nonisolated;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = "engine/macget-ffi/include/macget.h";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2,7";
 				XROS_DEPLOYMENT_TARGET = 26.4;
@@ -502,6 +548,7 @@
 		7E5DF58E2FA368E000032E7D /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ARCHS = arm64;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = Macget/Resources/Macget.entitlements;
@@ -511,6 +558,7 @@
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				ENABLE_USER_SELECTED_FILES = readonly;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Macget/Resources/Info.plist;
@@ -527,8 +575,19 @@
 				IPHONEOS_DEPLOYMENT_TARGET = 26.4;
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/Frameworks";
 				"LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]" = "@executable_path/../Frameworks";
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/engine/target/xcode",
+				);
 				MACOSX_DEPLOYMENT_TARGET = 26.4;
 				MARKETING_VERSION = 1.7.0;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-framework",
+					Security,
+					"-framework",
+					SystemConfiguration,
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.suryansh.Macget;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
@@ -539,6 +598,7 @@
 				SWIFT_DEFAULT_ACTOR_ISOLATION = nonisolated;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = "engine/macget-ffi/include/macget.h";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2,7";
 				XROS_DEPLOYMENT_TARGET = 26.4;

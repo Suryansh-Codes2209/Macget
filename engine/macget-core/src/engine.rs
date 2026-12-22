@@ -148,6 +148,8 @@ struct Ctx {
     /// can't carry a weak ETag). From the resumed run when resuming.
     validator: Option<String>,
     ranged: bool,
+    /// The probe's connection was HTTP/2.
+    h2: bool,
     write_buf: usize,
     max_attempts: u32,
     http: HttpMode,
@@ -167,14 +169,18 @@ struct Ctx {
 
 impl Ctx {
     /// Forgets what a single stream wrote.
-    fn start_over(&self, written: &AtomicU64) {
-        let w = written.swap(0, Ordering::AcqRel);
+    fn start_over(&self, slice: &Slice) {
+        let w = slice.written.swap(0, Ordering::AcqRel);
         self.total_written.fetch_sub(w, Ordering::Relaxed);
     }
 }
 
 /// The last byte of the only piece while the file's size isn't known.
 const OPEN_END: u64 = u64::MAX - 1;
+
+/// Smaller files get no open-ended requests (`Coordinator::reach`): stopping
+/// one early wastes what is already on the way.
+const MIN_REACH_TOTAL: u64 = 32 << 20;
 
 /// What a worker needs to use one link.
 struct LinkState {
@@ -322,26 +328,91 @@ enum Ev {
     /// An attempt on the default link failed having moved < 16 KiB.
     NoProgress,
     /// A worker on the default link got 429/503.
-    Throttled,
+    Throttled { id: u64 },
+}
+
+/// A piece's bytes, shared with the worker moving them. The coordinator can
+/// move the end while the worker runs: a request costs time on a host that
+/// limits them, so a running one is better kept than replaced.
+struct Slice {
+    start: u64,
+    written: AtomicU64,
+    bounds: std::sync::Mutex<Bounds>,
+}
+
+struct Bounds {
+    /// Inclusive.
+    end: u64,
+    /// The worker is writing, or has written, everything before this offset.
+    claimed: u64,
+}
+
+impl Slice {
+    fn new(start: u64, end: u64, written: u64) -> Arc<Slice> {
+        Arc::new(Slice { start, written: AtomicU64::new(written), bounds: std::sync::Mutex::new(Bounds { end, claimed: start + written }) })
+    }
+
+    fn end(&self) -> u64 {
+        self.bounds.lock().unwrap().end
+    }
+
+    fn set_end(&self, end: u64) {
+        self.bounds.lock().unwrap().end = end;
+    }
+
+    /// How many of the `n` bytes at `pos` are still this piece's. Those are
+    /// the worker's to write: a later split can't take them.
+    fn claim(&self, pos: u64, n: u64) -> u64 {
+        let mut b = self.bounds.lock().unwrap();
+        let n = n.min((b.end + 1).saturating_sub(pos));
+        b.claimed = pos + n;
+        n
+    }
+
+    /// The worker is gone: only what it finished writing counts.
+    fn unclaim(&self) {
+        let mut b = self.bounds.lock().unwrap();
+        b.claimed = self.start + self.written.load(Ordering::Acquire);
+    }
+
+    /// Gives away the far half of what the worker hasn't claimed.
+    fn split_off(&self, id: u64, ids: &mut impl FnMut() -> u64) -> Option<Span> {
+        let mut b = self.bounds.lock().unwrap();
+        let done = (b.claimed - self.start).max(self.written.load(Ordering::Acquire));
+        let whole = Span { id, start: self.start, end: b.end, written: done };
+        let d = plan::next_split(&[whole], plan::MIN_SPLIT_BYTES, ids)?;
+        b.end = d.shrunken.end;
+        Some(d.new_piece)
+    }
 }
 
 struct Piece {
     id: u64,
-    start: u64,
-    end: u64,
-    written: Arc<AtomicU64>,
+    slice: Arc<Slice>,
     attempts: u32,
 }
 
 impl Piece {
+    fn new(s: Span) -> Piece {
+        Piece { id: s.id, slice: Slice::new(s.start, s.end, s.written), attempts: 0 }
+    }
+
     fn span(&self) -> Span {
-        Span { id: self.id, start: self.start, end: self.end, written: self.written.load(Ordering::Acquire) }
+        Span { id: self.id, start: self.slice.start, end: self.slice.end(), written: self.written() }
+    }
+
+    fn written(&self) -> u64 {
+        self.slice.written.load(Ordering::Acquire)
     }
 }
 
 struct Running {
     handle: JoinHandle<()>,
     link: usize,
+    /// The last byte it may have asked for, past its own piece.
+    reach: u64,
+    /// The host refused it (429/503): it is waiting to ask again.
+    refused: bool,
 }
 
 pub struct ProbeResult {
@@ -677,10 +748,14 @@ fn pwrite(file: &std::fs::File, buf: &[u8], at: u64) -> std::io::Result<()> {
     file.write_all_at(buf, at)
 }
 
-/// Writes `buf` at `pos` and counts it. Empties `buf`.
-async fn write_out(ctx: &Ctx, link: &LinkState, buf: &mut Vec<u8>, pos: &mut u64, written: &AtomicU64) -> Result<(), FetchErr> {
+/// Writes `buf` at `pos` and counts it. Empties `buf`. `true`: the piece ends
+/// before the buffer did, and the rest was dropped.
+async fn write_out(ctx: &Ctx, link: &LinkState, buf: &mut Vec<u8>, pos: &mut u64, slice: &Slice) -> Result<bool, FetchErr> {
+    let ours = slice.claim(*pos, buf.len() as u64) as usize;
+    let cut = ours < buf.len();
+    buf.truncate(ours);
     if buf.is_empty() {
-        return Ok(());
+        return Ok(cut);
     }
     let disk = |e: std::io::Error| FetchErr::Fatal(Fail::new(FailureKind::Disk, format!("write: {e}"), None));
     if ctx.slow_disk.load(Ordering::Relaxed) {
@@ -702,22 +777,23 @@ async fn write_out(ctx: &Ctx, link: &LinkState, buf: &mut Vec<u8>, pos: &mut u64
     }
     let n = buf.len() as u64;
     *pos += n;
-    written.fetch_add(n, Ordering::AcqRel);
+    slice.written.fetch_add(n, Ordering::AcqRel);
     ctx.total_written.fetch_add(n, Ordering::Relaxed);
     link.bytes.fetch_add(n, Ordering::Relaxed);
     buf.clear();
-    Ok(())
+    Ok(cut)
 }
 
-async fn fetch(ctx: &Ctx, link: &LinkState, start: u64, end: u64, written: &AtomicU64) -> Result<(), FetchErr> {
+/// `reach`: the last byte worth asking for, should the piece grow meanwhile.
+async fn fetch(ctx: &Ctx, link: &LinkState, slice: &Slice, reach: u64) -> Result<(), FetchErr> {
     use FetchErr::*;
     if !ctx.ranged {
         // The server always sends the file from its beginning, also after a
         // restart that left an earlier worker's count behind.
-        ctx.start_over(written);
+        ctx.start_over(slice);
     }
-    let offset = start + written.load(Ordering::Acquire);
-    if offset > end {
+    let offset = slice.start + slice.written.load(Ordering::Acquire);
+    if offset > slice.end() {
         return Ok(());
     }
     let pool = &link.pool;
@@ -732,7 +808,7 @@ async fn fetch(ctx: &Ctx, link: &LinkState, start: u64, end: u64, written: &Atom
             }
         })?,
     };
-    match exchange(ctx, &dest.target, link, &mut sender, offset, end, written).await {
+    match exchange(ctx, &dest.target, link, &mut sender, offset, slice, reach).await {
         Ok(true) => {
             pool.put(sender);
             Ok(())
@@ -754,10 +830,12 @@ async fn fetch(ctx: &Ctx, link: &LinkState, start: u64, end: u64, written: &Atom
 /// Sends the request and streams the body into the file. `Ok(true)` = the
 /// connection is clean and can be reused.
 #[allow(clippy::too_many_arguments)]
-async fn exchange(ctx: &Ctx, target: &Target, link: &LinkState, sender: &mut Sender, offset: u64, end: u64, written: &AtomicU64) -> Result<bool, FetchErr> {
+async fn exchange(ctx: &Ctx, target: &Target, link: &LinkState, sender: &mut Sender, offset: u64, slice: &Slice, reach: u64) -> Result<bool, FetchErr> {
     use FetchErr::*;
     sender.ready().await.map_err(|e| Retryable(format!("conn not ready: {e}")))?;
 
+    // Stopping early costs an HTTP/1.1 connection but only a stream on HTTP/2.
+    let end = if sender.is_h2() { slice.end().max(reach) } else { slice.end() };
     let mut rb = request(target, &link.policy, Method::GET, sender.is_h2());
     if ctx.ranged {
         rb = rb.header(header::RANGE, format!("bytes={offset}-{end}"));
@@ -837,11 +915,13 @@ async fn exchange(ctx: &Ctx, target: &Target, link: &LinkState, sender: &mut Sen
     let mut body = resp.into_body();
     let mut last_flush = Instant::now();
     let clean_end;
+    // The server ended the body, as opposed to us stopping at the piece's end.
+    let mut ended = false;
     loop {
         let next = match tokio::time::timeout(ctx.idle_timeout, body.frame()).await {
             Ok(n) => n,
             Err(_) => {
-                write_out(ctx, link, &mut buf, &mut pos, written).await?;
+                write_out(ctx, link, &mut buf, &mut pos, slice).await?;
                 return Err(Retryable(format!("no body bytes in {:?}", ctx.idle_timeout)));
             }
         };
@@ -859,29 +939,33 @@ async fn exchange(ctx: &Ctx, target: &Target, link: &LinkState, sender: &mut Sen
                 // buffer for ~25 s: progress is invisible to the 30 s stall
                 // watchdog, and every cancel (split, demotion, stall restart)
                 // throws the unflushed bytes away. Seen as "stalled" on OVH.
+                let mut cut = false;
                 if buf.len() >= ctx.write_buf || last_flush.elapsed() >= FLUSH_INTERVAL {
-                    write_out(ctx, link, &mut buf, &mut pos, written).await?;
+                    cut = write_out(ctx, link, &mut buf, &mut pos, slice).await?;
                     last_flush = Instant::now();
                 }
-                if pos + buf.len() as u64 >= limit {
-                    // Got everything we asked for. If the server framed more,
-                    // the connection can't be reused.
+                let have = pos + buf.len() as u64;
+                if cut || have >= limit || have > slice.end() {
+                    // Got everything we asked for, or all of the piece. If
+                    // the server framed more, the connection can't be reused.
                     clean_end = usable == data.len() && body.is_end_stream();
                     break;
                 }
             }
             Some(Err(e)) => {
-                write_out(ctx, link, &mut buf, &mut pos, written).await?;
+                write_out(ctx, link, &mut buf, &mut pos, slice).await?;
                 return Err(Retryable(format!("body: {e}")));
             }
             None => {
                 clean_end = true;
+                ended = true;
                 break;
             }
         }
     }
-    write_out(ctx, link, &mut buf, &mut pos, written).await?;
-    if pos < limit && end != OPEN_END {
+    write_out(ctx, link, &mut buf, &mut pos, slice).await?;
+    // A piece that grew meanwhile isn't short: its rest gets a new worker.
+    if ended && pos < limit.min(slice.end() + 1) && end != OPEN_END {
         return Err(Retryable(format!("short body: {} of {} bytes", pos - offset, limit - offset)));
     }
     Ok(clean_end)
@@ -913,7 +997,8 @@ fn link_trouble(e: &FetchErr) -> Option<LinkTrouble> {
 }
 
 /// `processChunkWithRetries`.
-async fn worker(ctx: Arc<Ctx>, id: u64, start: u64, end: u64, written: Arc<AtomicU64>, link: Arc<LinkState>, tx: mpsc::UnboundedSender<Ev>) {
+async fn worker(ctx: Arc<Ctx>, id: u64, slice: Arc<Slice>, reach: u64, link: Arc<LinkState>, tx: mpsc::UnboundedSender<Ev>) {
+    let written = &slice.written;
     let at_spawn = written.load(Ordering::Acquire);
     let mut attempt = 0u32;
     // Attempts that count toward the piece's cap (not 429/503).
@@ -921,7 +1006,7 @@ async fn worker(ctx: Arc<Ctx>, id: u64, start: u64, end: u64, written: Arc<Atomi
     loop {
         attempt += 1;
         let before = written.load(Ordering::Acquire);
-        match fetch(&ctx, &link, start, end, &written).await {
+        match fetch(&ctx, &link, &slice, reach).await {
             Ok(()) => {
                 let _ = tx.send(Ev::Done { id, outcome: Outcome::Ok });
                 return;
@@ -950,7 +1035,7 @@ async fn worker(ctx: Arc<Ctx>, id: u64, start: u64, end: u64, written: Arc<Atomi
                         ctx.throttled.fetch_add(1, Ordering::Relaxed);
                         floor = retry_after.unwrap_or_default();
                         if !link.pinned {
-                            let _ = tx.send(Ev::Throttled);
+                            let _ = tx.send(Ev::Throttled { id });
                         }
                     }
                     FetchErr::Retryable(m) | FetchErr::LostToo(m) | FetchErr::Again(m) => {
@@ -963,7 +1048,7 @@ async fn worker(ctx: Arc<Ctx>, id: u64, start: u64, end: u64, written: Arc<Atomi
                 let got = written.load(Ordering::Acquire).saturating_sub(before);
                 if !ctx.ranged {
                     // No-Range streams restart from byte 0.
-                    ctx.start_over(&written);
+                    ctx.start_over(&slice);
                 }
                 // Only default-link workers feed demotion (pinned links say nothing about the host).
                 if !link.pinned && got < plan::PROGRESS_CUTOFF {
@@ -1063,6 +1148,8 @@ struct Coordinator {
     ramp_mark: u64,
     next_id: u64,
     splits: u64,
+    /// Workers started so far.
+    spawned: usize,
 }
 
 impl LinkSlot {
@@ -1103,14 +1190,9 @@ impl Coordinator {
         let mut v: Vec<PieceState> = self
             .pieces
             .iter()
-            .filter(|p| p.end != OPEN_END)
-            .map(|p| PieceState {
-                id: p.id,
-                start: p.start,
-                end: p.end,
-                written: p.written.load(Ordering::Acquire),
-                active: self.inflight.contains_key(&p.id),
-            })
+            .map(Piece::span)
+            .filter(|s| s.end != OPEN_END)
+            .map(|s| PieceState { id: s.id, start: s.start, end: s.end, written: s.written, active: self.inflight.contains_key(&s.id) })
             .collect();
         v.sort_by_key(|p| p.start);
         v
@@ -1119,10 +1201,10 @@ impl Coordinator {
     /// A piece's worker got everything. For one without an end, that says
     /// where the file ends.
     fn close(&mut self, id: u64) {
-        let Some(i) = self.pieces.iter().position(|p| p.id == id && p.end == OPEN_END) else { return };
-        match self.pieces[i].written.load(Ordering::Acquire) {
+        let Some(i) = self.pieces.iter().position(|p| p.id == id && p.slice.end() == OPEN_END) else { return };
+        match self.pieces[i].written() {
             0 => drop(self.pieces.remove(i)),
-            n => self.pieces[i].end = n - 1,
+            n => self.pieces[i].slice.set_end(n - 1),
         }
     }
 
@@ -1324,19 +1406,72 @@ impl Coordinator {
         self.links.iter().for_each(|l| l.state.pool.reset());
     }
 
+    /// Not started and nobody's.
+    fn is_fresh(&self, p: &Piece) -> bool {
+        !self.inflight.contains_key(&p.id) && p.written() == 0
+    }
+
+    /// The untouched pieces right after `id`, up to the next one that isn't.
+    fn fresh_after(&self, id: u64) -> Vec<Span> {
+        let Some(p) = self.pieces.iter().find(|p| p.id == id) else { return Vec::new() };
+        let mut fresh: Vec<Span> = self.pieces.iter().filter(|q| q.id != id && self.is_fresh(q)).map(Piece::span).collect();
+        fresh.sort_by_key(|s| s.start);
+        let mut next = p.slice.end() + 1;
+        fresh.retain(|s| {
+            let follows = s.start == next;
+            if follows {
+                next = s.end + 1;
+            }
+            follows
+        });
+        fresh
+    }
+
+    /// Adds the untouched pieces after `id` to it, also while its worker
+    /// runs. If that one is just finishing, the rest is picked up as an
+    /// unfinished piece.
+    fn absorb(&mut self, id: u64) -> usize {
+        let run = self.fresh_after(id);
+        let Some(last) = run.last() else { return 0 };
+        let Some(p) = self.pieces.iter().find(|p| p.id == id) else { return 0 };
+        p.slice.set_end(last.end);
+        self.pieces.retain(|p| !run.iter().any(|s| s.id == p.id));
+        run.len()
+    }
+
+    /// How far a new worker's request goes. The first ones, one per allowed
+    /// worker, ask for all that follows: if the host then refuses more, the
+    /// last one it took carries on instead of asking again.
+    fn reach(&self, id: u64) -> u64 {
+        if self.caps.single || self.spawned >= self.caps.user || self.ctx.total < MIN_REACH_TOTAL {
+            return 0;
+        }
+        self.fresh_after(id).last().map_or(0, |s| s.end)
+    }
+
     fn spawn(&mut self, id: u64) {
+        // Alone, a worker needs no pieces: one request for all of it.
+        if self.cap == 1 && !self.caps.single {
+            self.absorb(id);
+        }
+        let reach = self.reach(id);
+        self.spawned += 1;
         let Some(p) = self.pieces.iter().find(|p| p.id == id) else { return };
         let link = self.pick_link(p.attempts > 0);
         let state = self.links[link].state.clone();
         self.bonded |= state.pinned;
-        let handle = tokio::spawn(worker(self.ctx.clone(), p.id, p.start, p.end, p.written.clone(), state, self.tx.clone()));
-        self.inflight.insert(id, Running { handle, link });
+        let handle = tokio::spawn(worker(self.ctx.clone(), p.id, p.slice.clone(), reach, state, self.tx.clone()));
+        self.inflight.insert(id, Running { handle, link, reach, refused: false });
     }
 
     async fn cancel(&mut self, id: u64) {
         if let Some(r) = self.inflight.remove(&id) {
             r.handle.abort();
             let _ = r.handle.await;
+            // It may have been stopped in the middle of a write.
+            if let Some(p) = self.pieces.iter().find(|p| p.id == id) {
+                p.slice.unclaim();
+            }
         }
     }
 
@@ -1358,37 +1493,35 @@ impl Coordinator {
                 plan::SlotAction::None => return,
                 plan::SlotAction::Spawn(id) => self.spawn(id),
                 plan::SlotAction::Split(id) => {
-                    // `applySplit`: cancel the original first, then decide on
-                    // its exact progress (the worker can't race us any more).
-                    self.cancel(id).await;
+                    // `applySplit`. The worker keeps its request and stops at
+                    // the new end, unless a new connection may do better:
+                    // HTTP/2 streams share one anyway, and a host that
+                    // refused us shouldn't be asked twice.
+                    let keep = self.ctx.h2 || self.caps.throttled.is_some();
+                    if !keep {
+                        self.cancel(id).await;
+                    }
                     let Some(idx) = self.pieces.iter().position(|p| p.id == id) else { continue };
-                    let span = self.pieces[idx].span();
                     let mut nid = self.next_id;
-                    let decision = plan::next_split(std::slice::from_ref(&span), plan::MIN_SPLIT_BYTES, &mut || {
+                    let new = self.pieces[idx].slice.split_off(id, &mut || {
                         nid += 1;
                         nid
                     });
                     self.next_id = nid;
-                    let Some(d) = decision else {
+                    let Some(new) = new else {
+                        if keep {
+                            return; // it got too far meanwhile
+                        }
                         continue; // now unassigned; next round re-spawns it
                     };
-                    self.pieces[idx] = Piece {
-                        id: d.shrunken.id,
-                        start: d.shrunken.start,
-                        end: d.shrunken.end,
-                        written: Arc::new(AtomicU64::new(d.shrunken.written)),
-                        attempts: 0,
-                    };
-                    self.pieces.push(Piece {
-                        id: d.new_piece.id,
-                        start: d.new_piece.start,
-                        end: d.new_piece.end,
-                        written: Arc::new(AtomicU64::new(0)),
-                        attempts: 0,
-                    });
+                    let new_id = new.id;
+                    self.pieces.push(Piece::new(new));
                     self.splits += 1;
-                    self.spawn(d.shrunken.id);
-                    self.spawn(d.new_piece.id);
+                    if !keep {
+                        self.pieces[idx].attempts = 0;
+                        self.spawn(id);
+                    }
+                    self.spawn(new_id);
                 }
             }
         }
@@ -1400,36 +1533,42 @@ impl Coordinator {
     /// (proof.ovh.net answers 429 + `Retry-After: 10` to request *rate*, not
     /// just concurrency, so per-piece requests cost ~10 s each.)
     fn coalesce_unstarted(&mut self) -> usize {
-        self.pieces.sort_by_key(|p| p.start);
         let before = self.pieces.len();
-        let mut merged: Vec<Piece> = Vec::with_capacity(before);
-        for p in self.pieces.drain(..) {
-            let fresh = |q: &Piece| !self.inflight.contains_key(&q.id) && q.written.load(Ordering::Acquire) == 0;
-            if let Some(last) = merged.last_mut() {
-                if fresh(last) && fresh(&p) && last.end + 1 == p.start {
-                    last.end = p.end;
-                    continue;
-                }
-            }
-            merged.push(p);
+        // A worker that has to ask again, or whose answer covers more than
+        // its piece, takes what follows without another request.
+        let growable: Vec<u64> = self
+            .pieces
+            .iter()
+            .filter(|p| self.inflight.get(&p.id).is_some_and(|r| r.refused || r.reach > p.slice.end()))
+            .map(|p| p.id)
+            .collect();
+        for id in growable {
+            self.absorb(id);
         }
-        self.pieces = merged;
+        let mut fresh: Vec<Span> = self.pieces.iter().filter(|p| self.is_fresh(p)).map(Piece::span).collect();
+        fresh.sort_by_key(|s| s.start);
+        for s in fresh {
+            // Gone already if the one before it took it.
+            self.absorb(s.id);
+        }
         before - self.pieces.len()
     }
 
-    /// `cancelExcessWorkers`: drop the in-flight workers with the least progress.
+    /// `cancelExcessWorkers`: drop the in-flight workers with the least progress,
+    /// those the host refused first. Early on nobody has progress to compare,
+    /// and a stream that got through is worth keeping.
     async fn cancel_excess(&mut self) {
         if self.inflight.len() <= self.limit() {
             return;
         }
-        let mut by_progress: Vec<(u64, u64)> = self
+        let mut by_progress: Vec<(bool, u64, u64)> = self
             .inflight
-            .keys()
-            .filter_map(|id| self.pieces.iter().find(|p| p.id == *id).map(|p| (p.written.load(Ordering::Acquire), *id)))
+            .iter()
+            .filter_map(|(id, r)| self.pieces.iter().find(|p| p.id == *id).map(|p| (!r.refused, p.written(), *id)))
             .collect();
         by_progress.sort();
         let excess = self.inflight.len() - self.limit();
-        for (_, id) in by_progress.into_iter().take(excess) {
+        for (_, _, id) in by_progress.into_iter().take(excess) {
             self.cancel(id).await;
         }
     }
@@ -1681,6 +1820,7 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
         slow_disk: AtomicBool::new(false),
         validator,
         ranged,
+        h2: protocol == "h2",
         write_buf: spec.write_buf.max(16 * 1024),
         max_attempts: spec.max_attempts.max(1),
         http: spec.http,
@@ -1706,7 +1846,7 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
         bonded: false,
         pieces: spans
             .into_iter()
-            .map(|s| Piece { id: s.id, start: s.start, end: s.end, written: Arc::new(AtomicU64::new(s.written)), attempts: 0 })
+            .map(Piece::new)
             .collect(),
         inflight: HashMap::new(),
         tx,
@@ -1716,6 +1856,7 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
         ramp_mark: 0,
         next_id,
         splits: 0,
+        spawned: 0,
     };
     co.set_links(&links).await;
 
@@ -1826,7 +1967,7 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
                                     if p.attempts >= total_attempt_cap {
                                         break End::Fail(Fail::new(
                                             FailureKind::AttemptsExhausted,
-                                            format!("piece {}-{} failed {} times", p.start, p.end, p.attempts),
+                                            format!("piece {}-{} failed {} times", p.slice.start, p.slice.end(), p.attempts),
                                             None,
                                         ));
                                     }
@@ -1854,7 +1995,10 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
                             co.cancel_excess().await;
                         }
                     }
-                    Ev::Throttled => {
+                    Ev::Throttled { id } => {
+                        if let Some(r) = co.inflight.get_mut(&id) {
+                            r.refused = true;
+                        }
                         // The host limits connections per client. Keep only as
                         // many workers as are actually receiving data (Swift's
                         // HostCapStore learns the same cap, across downloads).
@@ -1990,6 +2134,23 @@ mod tests {
         let mut h = hyper::HeaderMap::new();
         h.insert(header::LOCATION, v.parse().unwrap());
         h
+    }
+
+    #[test]
+    fn a_split_only_takes_what_the_worker_has_not_claimed() {
+        const MIB: u64 = 1 << 20;
+        let slice = Slice::new(0, 10 * MIB - 1, 0);
+        assert_eq!(slice.claim(0, 4 * MIB), 4 * MIB);
+        // Claimed but not written yet: still the worker's.
+        let new = slice.split_off(1, &mut || 2).unwrap();
+        assert_eq!((slice.end(), new.start, new.end), (7 * MIB - 1, 7 * MIB, 10 * MIB - 1));
+        // Bytes past the new end are the other worker's.
+        assert_eq!(slice.claim(6 * MIB, 4 * MIB), MIB);
+        assert_eq!(slice.claim(7 * MIB, MIB), 0);
+        assert!(slice.split_off(1, &mut || 3).is_none());
+        // Its worker was stopped before anything was written.
+        slice.unclaim();
+        assert!(slice.split_off(1, &mut || 3).is_some());
     }
 
     #[test]

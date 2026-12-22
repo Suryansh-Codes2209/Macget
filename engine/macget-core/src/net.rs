@@ -30,6 +30,9 @@ pub enum HttpMode {
     Auto,
     /// Offer `http/1.1` only (the 2026-12-08 POC behaviour).
     H1,
+    /// HTTP/2 without TLS, for tests: plain `http://` servers don't speak it.
+    #[doc(hidden)]
+    H2Plain,
 }
 
 /// A ready-to-use request sender on one connection.
@@ -209,12 +212,26 @@ pub async fn resolve(target: &Target) -> anyhow::Result<Vec<SocketAddr>> {
         Some(p) => (p.host.trim_matches(['[', ']']), p.port),
         None => (target.host.as_str(), target.port),
     };
-    let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
-    addrs.sort_by_key(|a| if a.is_ipv4() { 0 } else { 1 });
+    let addrs = alternate(tokio::net::lookup_host((host, port)).await?.collect());
     if addrs.is_empty() {
         bail!("{host} did not resolve");
     }
     Ok(addrs)
+}
+
+/// The system's order (it knows which routes work best), with IPv6 and IPv4
+/// taking turns (RFC 8305). If one of them is broken, the other is next.
+fn alternate(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let Some(v4_first) = addrs.first().map(SocketAddr::is_ipv4) else { return addrs };
+    let (first, second): (Vec<_>, Vec<_>) = addrs.into_iter().partition(|a| a.is_ipv4() == v4_first);
+    let mut out = Vec::with_capacity(first.len() + second.len());
+    let (mut first, mut second) = (first.into_iter(), second.into_iter());
+    loop {
+        match (first.next(), second.next()) {
+            (None, None) => return out,
+            (a, b) => out.extend(a.into_iter().chain(b)),
+        }
+    }
 }
 
 /// Opens a TCP stream to `addr`, pinned to `link` when it names an interface.
@@ -307,6 +324,9 @@ async fn open_tunnel(tcp: &mut tokio::net::TcpStream, target: &Target) -> anyhow
 pub async fn connect(target: &Target, addrs: &[SocketAddr], link: &Link, mode: HttpMode) -> anyhow::Result<Conn> {
     let mut tcp = connect_any(addrs, link).await?;
     if !target.tls {
+        if mode == HttpMode::H2Plain {
+            return handshake_h2(tcp).await;
+        }
         return handshake_h1(tcp).await;
     }
     if target.route.proxy.is_some() {
@@ -493,5 +513,21 @@ impl Pool {
     /// Whether this link has spoken HTTP/2.
     pub fn is_h2(&self) -> bool {
         !self.shared.lock().unwrap().conns.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_keep_the_system_order_and_take_turns() {
+        let order = |list: &[&str]| -> Vec<String> {
+            alternate(list.iter().map(|a| SocketAddr::new(a.parse().unwrap(), 443)).collect()).iter().map(|a| a.ip().to_string()).collect()
+        };
+        assert_eq!(order(&["::1", "::2", "::3", "1.1.1.1", "2.2.2.2"]), ["::1", "1.1.1.1", "::2", "2.2.2.2", "::3"]);
+        assert_eq!(order(&["1.1.1.1", "::1"]), ["1.1.1.1", "::1"]);
+        assert_eq!(order(&["::1"]), ["::1"]);
+        assert!(order(&[]).is_empty());
     }
 }

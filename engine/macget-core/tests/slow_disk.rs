@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bench_server::ServerConfig;
-use macget_core::engine::set_test_write_delay;
+use macget_core::engine::{download, set_test_write_delay, Options};
 use macget_core::session::{Event, Session, Spec};
+use sha2::{Digest, Sha256};
 
 // Two runtime threads: blocking writes on them would starve everything else.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -50,6 +51,19 @@ async fn progress_keeps_ticking_while_writes_are_slow() {
             ev if ev.is_terminal() => break,
             _ => {}
         }
+    }
+
+    // Splits stop workers in the middle of a write, and must still see how
+    // much is left (this once made the session split forever).
+    set_test_write_delay(Duration::from_millis(40));
+    for i in 0..6 {
+        let size = (12 << 20) + i;
+        let mut o = Options::new(format!("http://{addr}/gen/{size}.bin"), dir.join("out.bin"));
+        o.stagger = Duration::from_millis(1);
+        o.connections = 5 + i as usize;
+        let r = tokio::time::timeout(Duration::from_secs(20), download(o)).await.expect("the download hung").unwrap();
+        assert_eq!(r.bytes, size);
+        assert_eq!(bench_server::hex(&Sha256::digest(std::fs::read(dir.join("out.bin")).unwrap())), bench_server::sha256_hex(size));
     }
     set_test_write_delay(Duration::ZERO);
     let _ = std::fs::remove_dir_all(&dir);

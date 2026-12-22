@@ -950,30 +950,9 @@ actor DownloadEngine {
         let onStalled: @Sendable () async -> Void = { [weak self] in
             await self?.scheduleStallRetry(id)
         }
-        // An injected URLSession means the caller controls the network; the
-        // Rust engine wouldn't go through it.
-        let engine = EngineRouter.choose(
-            preferred: ownsSession ? preferredEngine() : .swift,
-            download: download,
-            settings: settings,
-            systemProxyActive: BondingEligibility.systemProxyActive
-        )
-        switch engine {
-        case .rust:
-            log.info("Download \(id, privacy: .public) runs on the Rust engine \(RustEngine.version, privacy: .public)")
-            RustEngine.setRateLimit(bytesPerSecond: settings.globalSpeedLimitBytesPerSec.map(Int64.init))
-            return RustDownloadJob(
-                download: download,
-                maxAttemptsPerChunk: settings.maxRetriesPerChunk,
-                idleTimeout: TimeInterval(settings.requestTimeoutSeconds),
-                autoSortByType: settings.autoSortByType,
-                onStateChange: onStateChange,
-                onSnapshot: onSnapshot,
-                onAuthRequired: onAuthRequired,
-                onStalled: onStalled
-            )
-        case .swift:
-            return DownloadCoordinator(
+        let makeSwiftJob: @Sendable (Download) -> any HTTPDownloadJob = {
+            [session, rateLimiter, stallTimeout, linkProvider, pinnedTransport, settings] download in
+            DownloadCoordinator(
                 download: download,
                 session: session,
                 rateLimiter: rateLimiter,
@@ -990,6 +969,28 @@ actor DownloadEngine {
                 onStalled: onStalled
             )
         }
+        // An injected URLSession means the caller controls the network; the
+        // Rust engine wouldn't go through it.
+        let engine = EngineRouter.choose(
+            preferred: ownsSession ? preferredEngine() : .swift,
+            download: download,
+            settings: settings,
+            systemProxyActive: BondingEligibility.systemProxyActive
+        )
+        guard engine == .rust else { return makeSwiftJob(download) }
+        log.info("Download \(id, privacy: .public) runs on the Rust engine \(RustEngine.version, privacy: .public)")
+        RustEngine.setRateLimit(bytesPerSecond: settings.globalSpeedLimitBytesPerSec.map(Int64.init))
+        return RustDownloadJob(
+            download: download,
+            maxAttemptsPerChunk: settings.maxRetriesPerChunk,
+            idleTimeout: TimeInterval(settings.requestTimeoutSeconds),
+            autoSortByType: settings.autoSortByType,
+            makeFallback: makeSwiftJob,
+            onStateChange: onStateChange,
+            onSnapshot: onSnapshot,
+            onAuthRequired: onAuthRequired,
+            onStalled: onStalled
+        )
     }
 
     // MARK: - Stall retry

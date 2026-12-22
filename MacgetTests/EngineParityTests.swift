@@ -1,3 +1,4 @@
+import Network
 import XCTest
 import CryptoKit
 @testable import Macget
@@ -143,6 +144,63 @@ final class EngineParityTests: XCTestCase {
         let finalRows = await after.currentDownloads()
         let final = try XCTUnwrap(finalRows.first)
         try assertCompleted(final, engine: .rust, expectedSHA: bench.expectedSHA(Self.size))
+    }
+
+    /// A server that never says how big the file is: Rust can't download it, so
+    /// the Swift engine finishes it without the user noticing.
+    func test_rustFallsBackToSwift() async throws {
+        let body = Data((0..<200_000).map { UInt8($0 % 251) })
+        let server = try NoLengthServer(body: body)
+        defer { server.stop() }
+        let port = try await server.port()
+        let dir = try scratchDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var settings = AppSettings()
+        settings.completionNotificationsEnabled = false
+        let store = DownloadStore(fileURL: dir.appendingPathComponent("queue.json"))
+        await store.upsert(Download(url: URL(string: "http://127.0.0.1:\(port)/f.bin")!, destinationFolder: dir, filename: "f.bin"))
+        let engine = DownloadEngine(store: store, settings: settings, preferredEngine: { .rust })
+        await engine.loadPersistedAndResume()
+        let end = ContinuousClock().now + .seconds(30)
+        while await engine.currentDownloads().first?.status != .completed, ContinuousClock().now < end {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let rows = await engine.currentDownloads()
+        XCTAssertEqual(rows.first?.status, .completed, rows.first?.error ?? "")
+        XCTAssertEqual(try rows.first.map { try Data(contentsOf: $0.destinationURL) }, body)
+        await engine.suspendAllForShutdown()
+    }
+
+    /// Answers every request with the whole body, no Content-Length, and closes.
+    private final class NoLengthServer: @unchecked Sendable {
+        private let listener: NWListener
+        private let queue = DispatchQueue(label: "no-length-server")
+
+        init(body: Data) throws {
+            let parameters = NWParameters.tcp
+            parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+            listener = try NWListener(using: parameters)
+            listener.newConnectionHandler = { [queue] connection in
+                connection.start(queue: queue)
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { data, _, _, _ in
+                    var reply = Data("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".utf8)
+                    if data?.starts(with: Data("HEAD".utf8)) != true { reply.append(body) }
+                    connection.send(content: reply, contentContext: .finalMessage, isComplete: true,
+                                    completion: .contentProcessed { _ in })
+                }
+            }
+            listener.start(queue: queue)
+        }
+
+        func port() async throws -> UInt16 {
+            for _ in 0..<250 {
+                if let port = listener.port?.rawValue, port != 0 { return port }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            throw Timeout(what: "the test server")
+        }
+
+        func stop() { listener.cancel() }
     }
 
     private func watch(_ engine: DownloadEngine, until done: (DownloadInspection) -> Bool, deadline: Duration) async throws -> DownloadInspection {

@@ -146,6 +146,55 @@ final class EngineParityTests: XCTestCase {
         try assertCompleted(final, engine: .rust, expectedSHA: bench.expectedSHA(Self.size))
     }
 
+    /// The app dies mid-download: no pause, no quit, nothing flushed. What the
+    /// queue file last said must be nearly up to date, and must only claim bytes
+    /// that are really in the partial, or a resume leaves holes in the file.
+    func test_progressSurvivesCrash() async throws {
+        let server = try requireServer()
+        for engine in ParityEngine.allCases {
+            let bench = try BenchServer(binary: server, args: ["--rate-per-conn", "1M"])
+            defer { bench.stop() }
+            let dir = try scratchDirectory()
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let queue = dir.appendingPathComponent("queue.json")
+            var settings = AppSettings()
+            settings.completionNotificationsEnabled = false
+            let preferred: HTTPEngine = engine == .rust ? .rust : .swift
+
+            let store = DownloadStore(fileURL: queue)
+            await store.upsert(newDownload(bench, dir: dir))
+            let doomed = DownloadEngine(store: store, settings: settings, preferredEngine: { preferred },
+                                        progressSaveInterval: .milliseconds(300))
+            await doomed.loadPersistedAndResume()
+            _ = try await watch(doomed, until: { $0.bytesDownloaded >= Self.size / 2 }, deadline: .seconds(30))
+
+            // The moment of the crash: the queue file first, then the partial,
+            // both as they are on disk.
+            let crashed = dir.appendingPathComponent("crashed", isDirectory: true)
+            try FileManager.default.createDirectory(at: crashed, withIntermediateDirectories: true)
+            let rows = await DownloadStore(fileURL: queue).load()
+            var saved = try XCTUnwrap(rows.first)
+            try FileManager.default.copyItem(at: saved.partialFileURL,
+                                             to: crashed.appendingPathComponent(saved.partialFileURL.lastPathComponent))
+            await doomed.cancel(saved.id)
+
+            XCTAssertEqual(saved.status, .downloading, "\(engine)")
+            XCTAssertGreaterThanOrEqual(saved.bytesDownloaded, Self.size / 8, "\(engine): the crash lost the progress")
+
+            saved.destinationFolder = crashed
+            let after = DownloadStore(fileURL: crashed.appendingPathComponent("queue.json"))
+            await after.upsert(saved)
+            let relaunched = DownloadEngine(store: after, settings: settings, preferredEngine: { preferred })
+            await relaunched.loadPersistedAndResume()
+            let end = ContinuousClock().now + .seconds(60)
+            while await relaunched.currentDownloads().first?.status.isTerminal != true, ContinuousClock().now < end {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            let finalRows = await relaunched.currentDownloads()
+            try assertCompleted(try XCTUnwrap(finalRows.first), engine: engine, expectedSHA: bench.expectedSHA(Self.size))
+        }
+    }
+
     /// A server that never says how big the file is: Rust can't download it, so
     /// the Swift engine finishes it without the user noticing.
     func test_rustFallsBackToSwift() async throws {

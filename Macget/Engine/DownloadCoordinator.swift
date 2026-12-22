@@ -224,6 +224,7 @@ actor DownloadCoordinator: HTTPDownloadJob {
     private var resolvedCredential: URLCredential?
 
     var currentDownload: Download { download }
+    func currentRecord() -> Download { download }
     /// Why the run failed, for the stats file.
     private var failureKind: String?
 

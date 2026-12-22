@@ -190,6 +190,11 @@ actor RustDownloadJob: HTTPDownloadJob {
         return theirs
     }
 
+    func currentRecord() async -> Download {
+        if let fallback { return await fallback.currentRecord() }
+        return download
+    }
+
     func inspectionSnapshot() async -> DownloadInspection {
         if let fallback { return await fallback.inspectionSnapshot() }
         let active = Set((latest?.pieces ?? []).filter { $0.active == true }.compactMap { chunkIDs[$0.id] })

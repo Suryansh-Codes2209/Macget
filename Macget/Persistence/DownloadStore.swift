@@ -90,6 +90,15 @@ actor DownloadStore {
         saveAll(current)
     }
 
+    /// Save how far a running download has got. Ignored unless the stored row is
+    /// still downloading, so a save that arrives late can't undo a pause or
+    /// bring back a removed row.
+    func saveProgress(_ download: Download) {
+        guard download.status == .downloading,
+              load().first(where: { $0.id == download.id })?.status == .downloading else { return }
+        upsert(download)
+    }
+
     func delete(_ id: UUID) {
         var current = load()
         current.removeAll { $0.id == id }

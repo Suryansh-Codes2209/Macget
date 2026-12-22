@@ -122,6 +122,7 @@ UI mutations always go through engine actor methods (`pause/resume/cancel/remove
 `Download` persists `chunks: [Chunk]` with `bytesWritten` per chunk. On `loadPersistedAndResume`:
 
 - Nothing is running at load, so a row persisted as `downloading` (crash, force-quit, lost shutdown write) is normalised: to `queued` when `resumeOnLaunch` is true (default), to `paused` when false. The scheduler only starts `queued` rows; without this the row read "Downloading" forever.
+- **Progress is saved every 5 s while an HTTP download runs** (`DownloadEngine.startSavingProgress`, both engines), so a crash or force-quit loses seconds, not hours. Jobs otherwise report a state only when it changes. The order matters: take the record, `fsync` the partial, then save, so the queue never claims bytes that aren't on disk. `DownloadStore.saveProgress` ignores a save that arrives after a pause or removal.
 - The Coordinator skips the probe + plan steps when `totalBytes` is already known and `chunks` is non-empty.
 - Recorded progress counts only if the partial is on disk at full size. Otherwise the pieces are reset and re-downloaded — a recreated sparse partial would be zeros the records call downloaded. If every piece is complete, the partial is gone and the final file already sits at the destination with the right size (state write lost after the move), the record is marked completed instead of producing a "(2)" copy.
 - Workers send the recorded `etag` (or `lastModified`) as `If-Range` so a changed file fails-fast instead of corrupting the partial.

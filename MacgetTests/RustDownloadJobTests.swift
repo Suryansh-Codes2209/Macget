@@ -423,13 +423,46 @@ final class RustDownloadJobTests: XCTestCase {
         XCTAssertEqual(swift.download?.bytesDownloaded, 60)
     }
 
-    func test_unknownSizeFallsBack() async throws {
-        let session = ScriptedSession(), swift = FakeSwiftJob()
-        let job = job(download(), session, fallback: swift)
+    private func openProgress(_ bytes: Int64) -> RustEvent {
+        .progress(.init(bytes: bytes, total: nil, pieces: [], workers: 1, cap: 1, limitedBy: .userSetting, protocol: "h2"))
+    }
+
+    func test_unknownSizeCountsUpAndLearnsTheSizeAtTheEnd() async throws {
+        let session = ScriptedSession()
+        let job = job(download(), session)
         await job.start()
         session.emit(probed(total: nil))
-        try await waitForFallback(swift)
-        XCTAssertEqual(session.commands, [.cancel])
+        var d = try await state(.downloading)
+        XCTAssertFalse(d.supportsRange)
+        session.emit(openProgress(60))
+        try await eventually("progress") { await job.currentDownload.bytesDownloaded == 60 }
+        let first = await job.currentDownload
+        XCTAssertNil(first.totalBytes)
+        session.emit(openProgress(80))
+        try await eventually("more") { await job.currentDownload.bytesDownloaded == 80 }
+        let second = await job.currentDownload
+        XCTAssertEqual(second.chunks.map(\.id), first.chunks.map(\.id), "the periodic save needs stable pieces")
+        try writePartial(second, size: 100)
+        session.emit(.done(bytes: 100))
+        d = try await state(.completed)
+        XCTAssertEqual(d.totalBytes, 100)
+        XCTAssertEqual(d.bytesDownloaded, 100)
+    }
+
+    /// What a pause left behind can't be continued: the server only sends the
+    /// whole file.
+    func test_unknownSizeStartsFromTheBeginningAgain() async throws {
+        var paused = download()
+        paused.chunks = [Chunk(startByte: 0, endByte: -1, bytesWritten: 60)]
+        try writePartial(paused, size: 60)
+        let session = ScriptedSession()
+        let job = job(paused, session)
+        await job.start()
+        session.emit(probed(total: nil))
+        let d = try await state(.downloading)
+        XCTAssertEqual(d.bytesDownloaded, 0)
+        XCTAssertEqual(session.commands, [.begin(partialPath: paused.partialFileURL.path)])
+        await job.pause()
     }
 
     func test_sessionThatWontStartFallsBack() async throws {
@@ -682,15 +715,6 @@ final class RustDownloadJobTests: XCTestCase {
         _ = try await state(.failed)
         let run = await job.engineRun()
         XCTAssertEqual(run.failureKind, "network")
-    }
-
-    func test_unknownSizeWithoutFallbackFails() async throws {
-        let session = ScriptedSession()
-        let job = job(download(), session)
-        await job.start()
-        session.emit(probed(total: nil))
-        _ = try await state(.failed)
-        XCTAssertEqual(session.commands, [.cancel])
     }
 
     func test_stopNobodyAskedForIsAFailure() async throws {

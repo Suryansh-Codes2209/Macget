@@ -144,23 +144,3 @@ async fn a_server_that_keeps_cutting_a_single_stream_is_truncated() {
         }
     }
 }
-
-#[tokio::test(flavor = "multi_thread")]
-async fn an_unknown_size_is_unsupported() {
-    let addr = start(ServerConfig { no_ranges: true, no_length: true, ..Default::default() }).await;
-    let mut s = Session::start(spec(format!("http://{addr}/gen/{}.bin", 1u64 << 20)));
-    loop {
-        match next(&mut s).await {
-            Event::Probed(p) => {
-                assert_eq!(p.total, None);
-                s.begin(partial("nosize"), None, None)
-            }
-            Event::Failed { kind, .. } => {
-                assert_eq!(kind, FailureKind::Unsupported);
-                break;
-            }
-            ev if ev.is_terminal() => panic!("{ev:?}"),
-            _ => {}
-        }
-    }
-}

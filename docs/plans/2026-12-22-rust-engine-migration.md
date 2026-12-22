@@ -278,6 +278,7 @@ One PR at a time: PR, merge, pull main, next. Until PR 17 the Swift engine is th
 - As built: the default link stays unpinned (a pinned one would bypass a VPN), unlike the POC. `links` replaces `bond` in the spec. The Wi-Fi + iPhone run is still to do.
 
 **PR 17. Unknown-size streams, then default flip (1.9.0).** (1 to 2 d)
+- Split in two PRs: unknown sizes first, then the default.
 - Scope: unbounded single stream in Rust; app default becomes Rust; the toggle becomes "Use the classic download engine". Fallback stays.
 - Done: section 7 flip criteria met.
 

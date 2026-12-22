@@ -165,6 +165,17 @@ struct Ctx {
     heads_ok: AtomicU64,
 }
 
+impl Ctx {
+    /// Forgets what a single stream wrote.
+    fn start_over(&self, written: &AtomicU64) {
+        let w = written.swap(0, Ordering::AcqRel);
+        self.total_written.fetch_sub(w, Ordering::Relaxed);
+    }
+}
+
+/// The last byte of the only piece while the file's size isn't known.
+const OPEN_END: u64 = u64::MAX - 1;
+
 /// What a worker needs to use one link.
 struct LinkState {
     link: Link,
@@ -216,7 +227,7 @@ impl LinkState {
             }
             Err(_) => return Err(FetchErr::Retryable(format!("probe: no answer in {:?}", ctx.probe_deadline))),
         };
-        if pr.total != Some(ctx.total) || !pr.ranges || (ctx.etag.is_some() && pr.etag != ctx.etag) {
+        if pr.total.is_some_and(|t| t != ctx.total) || !pr.ranges || (ctx.etag.is_some() && pr.etag != ctx.etag) {
             return Err(FetchErr::Fatal(Fail::new(FailureKind::ValidatorChanged, "another file over this link", None)));
         }
         let dest = Arc::new(dest);
@@ -693,6 +704,11 @@ async fn write_out(ctx: &Ctx, link: &LinkState, buf: &mut Vec<u8>, pos: &mut u64
 
 async fn fetch(ctx: &Ctx, link: &LinkState, start: u64, end: u64, written: &AtomicU64) -> Result<(), FetchErr> {
     use FetchErr::*;
+    if !ctx.ranged {
+        // The server always sends the file from its beginning, also after a
+        // restart that left an earlier worker's count behind.
+        ctx.start_over(written);
+    }
     let offset = start + written.load(Ordering::Acquire);
     if offset > end {
         return Ok(());
@@ -858,7 +874,7 @@ async fn exchange(ctx: &Ctx, target: &Target, link: &LinkState, sender: &mut Sen
         }
     }
     write_out(ctx, link, &mut buf, &mut pos, written).await?;
-    if pos < limit {
+    if pos < limit && end != OPEN_END {
         return Err(Retryable(format!("short body: {} of {} bytes", pos - offset, limit - offset)));
     }
     Ok(clean_end)
@@ -940,8 +956,7 @@ async fn worker(ctx: Arc<Ctx>, id: u64, start: u64, end: u64, written: Arc<Atomi
                 let got = written.load(Ordering::Acquire).saturating_sub(before);
                 if !ctx.ranged {
                     // No-Range streams restart from byte 0.
-                    let w = written.swap(0, Ordering::AcqRel);
-                    ctx.total_written.fetch_sub(w, Ordering::Relaxed);
+                    ctx.start_over(&written);
                 }
                 // Only default-link workers feed demotion (pinned links say nothing about the host).
                 if !link.pinned && got < plan::PROGRESS_CUTOFF {
@@ -1075,11 +1090,13 @@ impl Coordinator {
         self.pieces.iter().map(Piece::span).collect()
     }
 
-    /// The piece table as the caller sees it, ordered by offset.
+    /// The piece table as the caller sees it, ordered by offset. Empty while
+    /// the size isn't known: there is nothing to resume from.
     fn piece_states(&self) -> Vec<PieceState> {
         let mut v: Vec<PieceState> = self
             .pieces
             .iter()
+            .filter(|p| p.end != OPEN_END)
             .map(|p| PieceState {
                 id: p.id,
                 start: p.start,
@@ -1090,6 +1107,16 @@ impl Coordinator {
             .collect();
         v.sort_by_key(|p| p.start);
         v
+    }
+
+    /// A piece's worker got everything. For one without an end, that says
+    /// where the file ends.
+    fn close(&mut self, id: u64) {
+        let Some(i) = self.pieces.iter().position(|p| p.id == id && p.end == OPEN_END) else { return };
+        match self.pieces[i].written.load(Ordering::Acquire) {
+            0 => drop(self.pieces.remove(i)),
+            n => self.pieces[i].end = n - 1,
+        }
     }
 
     fn all_complete(&self) -> bool {
@@ -1559,10 +1586,6 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
             Some(Command::Cancel) | None => return Event::Stopped { pieces: Vec::new() },
         }
     };
-    let Some(total) = pr.total else {
-        return failed(Fail::new(FailureKind::Unsupported, "server did not report a size", None), Vec::new());
-    };
-
     // A No-Range server can't continue from an offset: start over.
     let resume = match resume {
         Some(_) if !pr.ranges => {
@@ -1571,6 +1594,12 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
         }
         r => r,
     };
+    // A server that didn't give the size this time can still continue a file
+    // whose size an earlier run learned. Without any, it is one stream that
+    // ends where the server ends it.
+    let known = pr.total.or_else(|| resume.as_ref()?.pieces.last().map(|p| p.end + 1));
+    let total = known.unwrap_or(OPEN_END + 1);
+    let ranged = pr.ranges && known.is_some();
     if let Some(r) = &resume {
         if let Err(f) = check_resume(r, &pr, total) {
             return failed(f, Vec::new());
@@ -1589,7 +1618,9 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
                 next_id += 1;
                 next_id
             };
-            if pr.ranges {
+            if known.is_none() {
+                vec![Span { id: ids(), start: 0, end: OPEN_END, written: 0 }]
+            } else if ranged {
                 plan::plan(total, threads, Some(plan::TARGET_PIECE_BYTES), &mut ids)
             } else {
                 plan::plan(total, 1, None, &mut ids)
@@ -1621,7 +1652,7 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
             Ok(f) => f,
             Err(e) => return disk("open", e),
         };
-        if let Err(e) = file.set_len(total) {
+        if let Err(e) = file.set_len(known.unwrap_or(0)) {
             return disk("size", e);
         }
         file
@@ -1642,7 +1673,7 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
         file: Arc::new(file),
         slow_disk: AtomicBool::new(false),
         validator,
-        ranged: pr.ranges,
+        ranged,
         write_buf: spec.write_buf.max(16 * 1024),
         max_attempts: spec.max_attempts.max(1),
         http: spec.http,
@@ -1658,7 +1689,7 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let pieces_planned = spans.len();
-    let caps = Caps { user: threads, host: initial_cap.map(|c| c.clamp(1, plan::MAX_THREADS)), demoted: None, throttled: None, single: !pr.ranges };
+    let caps = Caps { user: threads, host: initial_cap.map(|c| c.clamp(1, plan::MAX_THREADS)), demoted: None, throttled: None, single: !ranged };
     let cap = caps.effective();
     let mut co = Coordinator {
         ctx: ctx.clone(),
@@ -1742,7 +1773,7 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
                             continue; // a worker we already cancelled (split/demotion)
                         };
                         match outcome {
-                            Outcome::Ok => {}
+                            Outcome::Ok => co.close(id),
                             Outcome::Link(trouble) => co.link_failed(link, trouble).await,
                             Outcome::Fatal(f) => break End::Fail(f),
                             Outcome::Moved(f) => {
@@ -1760,7 +1791,7 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
                                 let again = tokio::time::timeout(probe_deadline, probe(&target, &main.link, &main.pool, &main.policy, spec.http)).await;
                                 match again {
                                     Ok(Ok((p2, d2, r2))) => {
-                                        if p2.total != Some(total) || (pr.etag.is_some() && p2.etag != pr.etag) {
+                                        if p2.total != pr.total || (pr.etag.is_some() && p2.etag != pr.etag) {
                                             break End::Fail(Fail::new(FailureKind::ValidatorChanged, "the file changed on the server (re-resolve)", None));
                                         }
                                         for l in co.links.iter_mut().filter(|l| l.state.pinned) {
@@ -1854,7 +1885,7 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
                 }
                 let _ = events.send(Event::Progress(Progress {
                     bytes,
-                    total,
+                    total: known,
                     pieces: co.piece_states(),
                     workers: co.inflight.len(),
                     cap: co.limit(),
@@ -1869,6 +1900,9 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
                 if bytes > last_progress.1 {
                     last_progress = (now, bytes);
                     stall_restarts = 0;
+                } else if bytes < last_progress.1 {
+                    // A single stream started over: measure from there.
+                    last_progress = (now, bytes);
                 } else if now.duration_since(last_progress.0) >= spec.stall_timeout && !co.inflight.is_empty() {
                     if stall_restarts >= 3 {
                         // Swift parks the download ("Waiting to retry — no data
@@ -1902,6 +1936,12 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
     let pieces = co.piece_states();
     match end {
         End::Complete => {
+            // An earlier, longer try may have left bytes past the end.
+            if known.is_none() {
+                if let Err(e) = ctx.file.set_len(ctx.total_written.load(Ordering::Relaxed)) {
+                    return failed(Fail::new(FailureKind::Disk, format!("size: {e}"), None), pieces);
+                }
+            }
             // FileWriter.close(): synchronize() is fsync(2) (not F_FULLFSYNC).
             if unsafe { libc::fsync(ctx.file.as_raw_fd()) } != 0 {
                 let e = std::io::Error::last_os_error();
@@ -1910,7 +1950,7 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
             Event::Done {
                 bytes: ctx.total_written.load(Ordering::Relaxed),
                 stats: Stats {
-                    supports_range: pr.ranges,
+                    supports_range: ranged,
                     pieces_planned,
                     pieces_final: co.pieces.len(),
                     splits: co.splits,

@@ -98,6 +98,8 @@ actor RustDownloadJob: HTTPDownloadJob {
     private var currentLinks: [NetworkLink] = []
     private var offeredLinks: [RustLink] = []
     private var knownLinkNames: [String: (String, NetworkLink.Kind)] = [:]
+    /// The only piece of a file whose size isn't known.
+    private let openChunkID = UUID()
     private var linkMeters: [String: SpeedMeter] = [:]
     private let speedMeter = SpeedMeter()
     private var progressCount = 0
@@ -384,6 +386,7 @@ actor RustDownloadJob: HTTPDownloadJob {
             run.splits = stats.splits
             run.retries = stats.retries
             let total = download.totalBytes ?? bytes
+            download.totalBytes = total
             download.chunks = total > 0 ? [Chunk(startByte: 0, endByte: total - 1, bytesWritten: total)] : []
             // Stopped in the same instant: every byte is on disk, so the next
             // run finishes at once.
@@ -451,23 +454,24 @@ actor RustDownloadJob: HTTPDownloadJob {
                 contentDispositionFilename: RangeProbe.parseContentDispositionFilename(probed.contentDisposition),
                 mimeType: probed.contentType)
         }
-        download.supportsRange = probed.ranges
-        guard let serverTotal = probed.total else {
-            end(.fallBack(CoordinatorError.unknownContentLength))
-            return
-        }
-        // With bytes on disk the recorded size stands, and the engine compares
-        // it with the server's.
-        let total = download.bytesDownloaded > 0 ? download.totalBytes ?? serverTotal : serverTotal
+        // A server that doesn't say how big the file is can only send all of
+        // it, unless an earlier run learned the size.
+        let recorded = download.bytesDownloaded > 0 ? download.totalBytes : nil
+        download.supportsRange = probed.ranges && (probed.total ?? recorded) != nil
         do {
-            try DownloadFiles.checkDiskSpace(download, total: total)
-            if DownloadFiles.reconcilePartial(&download, total: total) == .alreadyFinished {
-                end(.adoptFinishedFile)
-                return
+            // With bytes on disk the recorded size stands, and the engine
+            // compares it with the server's.
+            let kept = probed.total != nil || probed.ranges ? recorded : nil
+            if let total = kept ?? probed.total {
+                try DownloadFiles.checkDiskSpace(download, total: total)
+                if DownloadFiles.reconcilePartial(&download, total: total) == .alreadyFinished {
+                    end(.adoptFinishedFile)
+                    return
+                }
             }
-            if download.bytesDownloaded == 0 {
+            if kept == nil || download.bytesDownloaded == 0 {
                 // Nothing to keep: take the file as the server has it now.
-                download.totalBytes = serverTotal
+                download.totalBytes = probed.total
                 download.etag = probed.etag
                 download.lastModified = probed.lastModified
                 download.chunks = []
@@ -504,7 +508,12 @@ actor RustDownloadJob: HTTPDownloadJob {
 
     private func apply(_ progress: RustEvent.Progress) async {
         latest = progress
-        record(progress.pieces)
+        if progress.total == nil {
+            // As in the Swift engine: one piece without an end holds the count.
+            download.chunks = [Chunk(id: openChunkID, startByte: 0, endByte: -1, bytesWritten: progress.bytes)]
+        } else {
+            record(progress.pieces)
+        }
         await speedMeter.record(totalBytes: progress.bytes)
         for link in progress.links {
             let meter = linkMeters[link.id] ?? SpeedMeter()

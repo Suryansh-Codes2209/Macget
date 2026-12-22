@@ -136,7 +136,8 @@ enum RustEvent: Equatable, Sendable {
 
     struct Progress: Decodable, Equatable, Sendable {
         var bytes: Int64
-        var total: Int64
+        /// Nil while the size isn't known. `pieces` is empty then.
+        var total: Int64?
         var pieces: [RustPiece]
         var workers: Int
         var cap: Int

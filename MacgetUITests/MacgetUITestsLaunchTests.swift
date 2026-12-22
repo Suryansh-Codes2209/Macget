@@ -20,6 +20,8 @@ final class MacgetUITestsLaunchTests: XCTestCase {
     @MainActor
     func testLaunch() throws {
         let app = XCUIApplication()
+        // Sample data, so the user's real files are never touched.
+        app.launchArguments += ["-MacgetDemoData", "YES", "-ApplePersistenceIgnoreState", "YES"]
         app.launch()
 
         // Insert steps here to perform after app launch but before taking a screenshot,

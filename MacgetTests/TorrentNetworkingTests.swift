@@ -34,10 +34,7 @@ final class TorrentNetworkingTests: XCTestCase {
         Aria2Daemon.arguments(port: 1, secret: "s", options: options, ipv6DHTAddress: ipv6)
     }
 
-    private var supportDir: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Macget", isDirectory: true)
-    }
+    private var supportDir: URL { AppSupport.directory }
 
     func test_dhtBootstrapsFromAKnownRouter() {
         XCTAssertTrue(args(TorrentEngineOptions(dhtEnabled: true)).contains("--dht-entry-point=router.bittorrent.com:6881"))

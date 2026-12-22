@@ -59,9 +59,7 @@ enum MediaToolLocator {
 
     /// Directory where a self-updated yt-dlp would live (writable, unlike the bundle).
     static var appSupportBinDirectory: URL {
-        let base = (try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: false))
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
-        return base.appendingPathComponent("Macget/bin", isDirectory: true)
+        AppSupport.directory.appendingPathComponent("bin", isDirectory: true)
     }
 
     private static func defaultDirectories() -> [URL] {

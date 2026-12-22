@@ -41,7 +41,9 @@ and queue state desync if shutdown skips it.
 ## The download pipeline
 
 `DownloadEngine` holds the queue and respects
-`AppSettings.maxConcurrentDownloads`. For each running download it spawns a
+`AppSettings.maxConcurrentDownloads`. HTTP downloads run on the Rust engine in
+`engine/` by default (`RustDownloadJob`; see the Rust engine section of
+`CLAUDE.md`). What that engine can't do runs on the Swift engine: a
 `DownloadCoordinator` (also an actor) that owns the full lifecycle:
 
 1. **Probe** — `RangeProbe.probe()` does a HEAD first, then falls back to

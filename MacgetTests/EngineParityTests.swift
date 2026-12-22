@@ -47,6 +47,55 @@ final class EngineParityTests: XCTestCase {
         try await runEveryEngine(serverArgs: ["--max-conns", "4", "--over-limit", "reject"], deadline: .seconds(150))
     }
 
+    /// Every connection is refused at first, then the server has room again.
+    /// It keeps refusing a connection it has refused once, so retries must move
+    /// to a new one. `URLSession` keeps the refused connection and reuses it,
+    /// which left the Swift engine retrying forever. Swift only: the Rust engine
+    /// closes refused connections itself, and probes first, so it ends up here
+    /// failing on the probe's 429 instead.
+    func test_refusedConnectionsAreNotReused() async throws {
+        let bench = try BenchServer(binary: requireServer(), args: ["--max-conns", "4", "--over-limit", "reject"])
+        defer { bench.stop() }
+        let dir = try scratchDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Someone else holds every slot.
+        let others = (0..<4).map { _ in
+            NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: UInt16(bench.port))!, using: .tcp)
+        }
+        defer { others.forEach { $0.cancel() } }
+        others.forEach { $0.start(queue: .global()) }
+        let ready = ContinuousClock().now + .seconds(5)
+        while !others.allSatisfy({ $0.state == .ready }) {
+            guard ContinuousClock().now < ready else { throw Timeout(what: "the server's slots to fill") }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        // Already planned, so the refusals hit the pieces and not the probe.
+        var download = newDownload(bench, dir: dir)
+        download.totalBytes = Self.size
+        download.supportsRange = true
+        download.chunks = ChunkPlanner.plan(totalBytes: Self.size, requestedThreads: 8)
+        let recorder = Recorder()
+        let job = makeJob(.swift, download: download, dir: dir, recorder: recorder)
+        await job.start()
+        try await Task.sleep(for: .milliseconds(1_500))
+        let early = await recorder.bytes
+        XCTAssertEqual(early, 0, "the server wasn't full")
+        others.forEach { $0.cancel() }
+
+        let final: Download
+        do {
+            final = try await recorder.waitForTerminal(deadline: .seconds(20))
+        } catch {
+            let report = await job.diagnosticsReport()
+            XCTFail("never got past the refusals.\n\(report)")
+            await job.cancelAndDiscard()
+            throw error
+        }
+        try assertCompleted(final, engine: .swift, expectedSHA: bench.expectedSHA(Self.size))
+    }
+
     /// At most 4 connections; extra ones are accepted and never answered.
     func test_connectionLimitSilent() async throws {
         try await runEveryEngine(serverArgs: ["--max-conns", "4", "--over-limit", "silent"], deadline: .seconds(150))

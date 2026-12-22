@@ -618,12 +618,13 @@ actor DownloadCoordinator: HTTPDownloadJob {
         while true {
             try Task.checkCancellation()
             attempt += 1
+            let afterRefusal = lastBusy != nil
             lastBusy = nil
             // Server-supplied backoff (Retry-After) for this attempt, if any.
             var retryAfter: TimeInterval?
             let bytesBefore = chunkBytesWritten(chunkID)
             do {
-                try await runChunkOnce(chunkID: chunkID, route: route)
+                try await runChunkOnce(chunkID: chunkID, route: route, closesConnection: afterRefusal)
                 return
             } catch is CancellationError {
                 throw CancellationError()
@@ -771,7 +772,7 @@ actor DownloadCoordinator: HTTPDownloadJob {
         }
     }
 
-    private func runChunkOnce(chunkID: UUID, route: WorkerRoute) async throws {
+    private func runChunkOnce(chunkID: UUID, route: WorkerRoute, closesConnection: Bool) async throws {
         guard let writer = self.writer else { throw ChunkError.writerUnavailable }
         guard let chunk = download.chunks.first(where: { $0.id == chunkID }) else {
             throw ChunkError.chunkNotFound
@@ -787,6 +788,7 @@ actor DownloadCoordinator: HTTPDownloadJob {
             headers: download.requestHeaders,
             rateLimiter: rateLimiter,
             credential: resolvedCredential,
+            closesConnection: closesConnection,
             report: { [weak self] id, bytes in
                 await self?.reportBytes(chunkID: id, bytes: bytes)
             }

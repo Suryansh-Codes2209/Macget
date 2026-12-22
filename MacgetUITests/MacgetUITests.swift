@@ -24,16 +24,16 @@ final class MacgetUITests: XCTestCase {
 
     @MainActor
     func testExample() throws {
-        // UI tests must launch the application that they test.
-        let app = XCUIApplication()
-        app.launch()
+        _ = launchDemo()
 
         // Use XCTAssert and related functions to verify your tests produce the correct results.
         // XCUIAutomation Documentation
         // https://developer.apple.com/documentation/xcuiautomation
     }
 
-    /// Launches with sample data so the real queue is never loaded.
+    /// Launches with sample data. Always launch this way: a UI test's app can't
+    /// tell it is being tested, and demo mode is what keeps it off the user's
+    /// real files (`AppSupport.isIsolated`).
     @MainActor
     private func launchDemo() -> XCUIApplication {
         let app = XCUIApplication()

@@ -76,9 +76,7 @@ actor EngineStatsLog {
     }
 
     private static var defaultURL: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
-        return base.appendingPathComponent("Macget/engine-stats.jsonl")
+        AppSupport.directory.appendingPathComponent("engine-stats.jsonl")
     }
 
     /// Best effort: a download never fails over its stats.

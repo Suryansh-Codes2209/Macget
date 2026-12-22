@@ -33,6 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Chrome Web Store page so the user can install it right away. A persisted
     /// flag guarantees this happens exactly once.
     private func openExtensionStoreOnFirstLaunch() {
+        guard !AppSupport.isIsolated else { return }
         let key = "Macget.didOpenExtensionStoreOnFirstLaunch"
         let defaults = UserDefaults.standard
         guard !defaults.bool(forKey: key) else { return }

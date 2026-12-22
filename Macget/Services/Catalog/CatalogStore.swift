@@ -41,18 +41,7 @@ enum CatalogStore {
         }
     }
 
-    static var fileURL: URL = {
-        let fm = FileManager.default
-        let appSupport = (try? fm.url(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: true
-        )) ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
-        let dir = appSupport.appendingPathComponent("Macget", isDirectory: true)
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("catalogs.json")
-    }()
+    static var fileURL = AppSupport.directory.appendingPathComponent("catalogs.json")
 
     /// All catalogs: built-ins (with their saved enabled state) followed by
     /// user-added ones, in the order the user added them.

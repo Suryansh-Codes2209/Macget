@@ -15,7 +15,7 @@ final class UpdaterController {
     init() {
         // startingUpdater = true → Sparkle starts its scheduled-check timer.
         self.controller = SPUStandardUpdaterController(
-            startingUpdater: true,
+            startingUpdater: !AppSupport.isIsolated,
             updaterDelegate: nil,
             userDriverDelegate: nil
         )

@@ -72,6 +72,24 @@ final class ValidatorChangeURLProtocol: URLProtocol {
     override func stopLoading() {}
 }
 
+/// Every ranged GET fails with "cancelled", although nobody cancelled it.
+final class SpuriousCancelURLProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard request.httpMethod == "HEAD" else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+            return
+        }
+        let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+                                   headerFields: ["Content-Length": "1000000", "Accept-Ranges": "bytes"])!
+        client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
 /// Coordinator-level reliability tests: transient failures must not fail a
 /// download. Reuses `PacedRangeURLProtocol` (EndgameStressTests) as the server.
 final class EngineReliabilityTests: XCTestCase {
@@ -264,6 +282,27 @@ final class EngineReliabilityTests: XCTestCase {
 
     /// A resume only needs room for what's left, not the whole file again —
     /// the partial already holds the rest.
+    /// A "cancelled" error nobody asked for used to end the run without changing
+    /// the status: the row read "Downloading" forever with no connections.
+    func test_unexpectedCancelledErrorDoesNotLeaveTheDownloadHanging() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [SpuriousCancelURLProtocol.self]
+        let ended = expectation(description: "terminal")
+        let coordinator = DownloadCoordinator(
+            download: Download(url: URL(string: "https://cancel.example.com/f.bin")!, destinationFolder: dir, filename: "f.bin"),
+            session: URLSession(configuration: config),
+            hostCapStore: HostCapStore(fileURL: dir.appendingPathComponent("caps.json")),
+            onStateChange: { if $0.status.isTerminal { ended.fulfill() } },
+            onSnapshot: { _ in }
+        )
+        await coordinator.start()
+        await fulfillment(of: [ended], timeout: 5)
+        let status = await coordinator.currentDownload.status
+        XCTAssertEqual(status, .failed)
+    }
+
     func test_resumeDiskPrecheckCountsOnlyRemainingBytes() {
         let gb: Int64 = 1_000_000_000
         XCTAssertNil(DownloadCoordinator.preflightDiskShortfall(total: 10 * gb, alreadyWritten: 9 * gb, available: 2 * gb))

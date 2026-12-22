@@ -656,6 +656,12 @@ actor DownloadCoordinator: HTTPDownloadJob {
                 return
             } catch is CancellationError {
                 throw CancellationError()
+            } catch where Task.isCancelled {
+                // We stopped this worker (split, demotion, stall restart), and
+                // URLSession's "cancelled" beat the stream's own ending. It says
+                // nothing about the piece or the host; read as a real error it
+                // ended the whole run.
+                throw CancellationError()
             } catch let err as ChunkError {
                 // Some errors are non-retryable: server lied about Range support,
                 // returned a wrong byte range, etc.
@@ -1138,10 +1144,12 @@ actor DownloadCoordinator: HTTPDownloadJob {
     /// Distinguish a user-initiated stop (which surfaces as `URLError.cancelled`
     /// once the URLSession task is cancelled) from a genuine failure. On a stop,
     /// the caller has already set `.paused`/`.cancelled`, so we leave it alone.
+    ///
+    /// Only `Task.isCancelled` proves a stop. A "cancelled" error without it is a
+    /// failure like any other: returning on it left the row "Downloading" with
+    /// nothing running.
     private func handleRunError(_ error: Error) async {
-        if Task.isCancelled || (error as? URLError)?.code == .cancelled {
-            return
-        }
+        if Task.isCancelled { return }
         // The server's copy changed under us (If-Range validator no longer
         // matches → it answered 200 to our ranged request). The partial is now
         // stale; restart once from byte 0 with a fresh probe rather than failing.

@@ -50,12 +50,16 @@ enum ThreadLimitReason: String, Sendable, Equatable {
     case learnedHostCap
     /// This download demoted itself after the host started refusing connections.
     case demoted
+    /// The host answered "too many connections" (429/503), so this download
+    /// keeps to as many as it did serve. Rust engine only.
+    case throttled
 
     var displayText: String {
         switch self {
         case .userSetting:    return "Running at your configured limit"
         case .learnedHostCap: return "Limited by a learned host limit"
         case .demoted:        return "Limited after this host refused connections"
+        case .throttled:      return "Limited because this website allows only a few connections"
         }
     }
 }

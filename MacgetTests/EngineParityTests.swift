@@ -159,7 +159,9 @@ final class EngineParityTests: XCTestCase {
         settings.completionNotificationsEnabled = false
         let store = DownloadStore(fileURL: dir.appendingPathComponent("queue.json"))
         await store.upsert(Download(url: URL(string: "http://127.0.0.1:\(port)/f.bin")!, destinationFolder: dir, filename: "f.bin"))
-        let engine = DownloadEngine(store: store, settings: settings, preferredEngine: { .rust })
+        let statsURL = dir.appendingPathComponent("stats.jsonl")
+        let engine = DownloadEngine(store: store, settings: settings, preferredEngine: { .rust },
+                                    statsLog: EngineStatsLog(fileURL: statsURL))
         await engine.loadPersistedAndResume()
         let end = ContinuousClock().now + .seconds(30)
         while await engine.currentDownloads().first?.status != .completed, ContinuousClock().now < end {
@@ -168,6 +170,17 @@ final class EngineParityTests: XCTestCase {
         let rows = await engine.currentDownloads()
         XCTAssertEqual(rows.first?.status, .completed, rows.first?.error ?? "")
         XCTAssertEqual(try rows.first.map { try Data(contentsOf: $0.destinationURL) }, body)
+
+        // The finished download still says which engine ran it, and why.
+        let id = try XCTUnwrap(rows.first?.id)
+        while !FileManager.default.fileExists(atPath: statsURL.path), ContinuousClock().now < end {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let report = await engine.diagnostics(for: id) ?? ""
+        XCTAssertTrue(report.contains("Engine: Swift (Rust handed over: "), report)
+        let stats = try String(contentsOf: statsURL, encoding: .utf8)
+        XCTAssertTrue(stats.contains(#""engine":"swift""#) && stats.contains(#""fallback":"#), stats)
+        XCTAssertFalse(stats.contains("127.0.0.1") || stats.contains("f.bin"), "stats must not say what was downloaded: \(stats)")
         await engine.suspendAllForShutdown()
     }
 

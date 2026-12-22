@@ -79,6 +79,7 @@ final class RustDownloadJobTests: XCTestCase {
         func updateBonding(_ settings: BondingSettings) { calls.append("bonding") }
         func adjustThreadCount(_ target: Int) { calls.append("threads \(target)") }
         func diagnosticsReport() -> String { "swift" }
+        func engineRun() -> EngineRun { EngineRun(engine: .swift, splits: 2) }
         func inspectionSnapshot() -> DownloadInspection {
             DownloadInspection(id: UUID(), totalBytes: nil, bytesDownloaded: 0, supportsRange: false, segments: [],
                                activeWorkers: 0, effectiveThreads: 1, requestedThreads: 1, perHostCap: nil,
@@ -446,7 +447,11 @@ final class RustDownloadJobTests: XCTestCase {
         let calls = await swift.calls
         XCTAssertEqual(calls, ["start", "threads 3", "bonding", "pause", "suspend", "cancel"])
         let report = await job.diagnosticsReport()
-        XCTAssertEqual(report, "swift")
+        XCTAssertTrue(report.hasPrefix("swift\nRust engine handed over: "), report)
+        let run = await job.engineRun()
+        XCTAssertEqual(run.engine, .swift)
+        XCTAssertEqual(run.splits, 2)
+        XCTAssertNotNil(run.fallback)
         let states = await log.states
         XCTAssertTrue(states.isEmpty, "the Swift job reports its own state")
     }
@@ -525,6 +530,40 @@ final class RustDownloadJobTests: XCTestCase {
         // Perhaps just a server too busy for anyone at that moment.
         let busy = try await cap(after: .throttled, 1, host: "c.example")
         XCTAssertNil(busy)
+    }
+
+    // MARK: Details and diagnostics
+
+    func test_detailsSayWhyConnectionsAreLimited() async throws {
+        for (limit, shown) in [(RustEvent.LimitedBy.userSetting, ThreadLimitReason.userSetting), (.learnedHostCap, .learnedHostCap),
+                               (.demoted, .demoted), (.throttled, .throttled)] {
+            let session = ScriptedSession()
+            let job = job(download(), session)
+            await job.start()
+            session.emit(probed())
+            session.emit(progress(half, limitedBy: limit))
+            try await eventually("progress") { await job.currentDownload.bytesDownloaded == 60 }
+            let i = await job.inspectionSnapshot()
+            XCTAssertEqual(i.limitedBy, shown)
+            XCTAssertEqual(i.effectiveThreads, 8)
+            XCTAssertEqual(i.activeWorkers, 2)
+            XCTAssertEqual(i.demotedTo, [.demoted, .throttled].contains(shown) ? 8 : nil)
+            await job.pause()
+        }
+    }
+
+    func test_diagnosticsNameTheEngine() async throws {
+        let session = ScriptedSession()
+        let job = job(download(), session)
+        await job.start()
+        session.emit(probed())
+        _ = try await state(.downloading)
+        let report = await job.diagnosticsReport()
+        XCTAssertTrue(report.contains("Engine: Rust \(RustEngine.version), h2"), report)
+        session.emit(.failed(.init(kind: .network, message: "x", httpStatus: nil, pieces: [])))
+        _ = try await state(.failed)
+        let run = await job.engineRun()
+        XCTAssertEqual(run.failureKind, "network")
     }
 
     func test_unknownSizeWithoutFallbackFails() async throws {

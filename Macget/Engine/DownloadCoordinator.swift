@@ -224,6 +224,12 @@ actor DownloadCoordinator: HTTPDownloadJob {
     private var resolvedCredential: URLCredential?
 
     var currentDownload: Download { download }
+    /// Why the run failed, for the stats file.
+    private var failureKind: String?
+
+    func engineRun() -> EngineRun {
+        EngineRun(engine: .swift, splits: splitCount, failureKind: failureKind)
+    }
 
     /// Live diagnostics snapshot including the current concurrency state, which
     /// only the coordinator knows (effective workers, demotion, adaptive ceiling).
@@ -235,7 +241,8 @@ actor DownloadCoordinator: HTTPDownloadJob {
             demotedTo: demotedThreadCount,
             perHostCap: perHostCap,
             limitedBy: bindingConstraint(),
-            splitCount: splitCount
+            splitCount: splitCount,
+            run: engineRun()
         )
     }
 
@@ -1123,6 +1130,7 @@ actor DownloadCoordinator: HTTPDownloadJob {
         writer = nil
         download.status = .failed
         download.error = error.localizedDescription
+        failureKind = EngineRun.failureKind(of: error)
         await publishSnapshot()
         await onStateChange(download)
     }

@@ -24,7 +24,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 use crate::net::HttpMode;
-pub use crate::net::{Proxy, Route};
+pub use crate::net::{Proxy, ProxyKind, Route};
 pub use crate::request::{Credential, Headers};
 
 /// Everything a session needs before it starts.

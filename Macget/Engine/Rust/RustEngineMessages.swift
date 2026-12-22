@@ -12,7 +12,10 @@ struct RustSpec: Encodable, Sendable {
         var password: String
     }
 
-    struct Proxy: Encodable, Sendable {
+    struct Proxy: Encodable, Equatable, Sendable {
+        enum Kind: String, Encodable, Sendable { case socks5 }
+        /// Nil means an HTTP proxy.
+        var kind: Kind?
         var host: String
         var port: Int
     }

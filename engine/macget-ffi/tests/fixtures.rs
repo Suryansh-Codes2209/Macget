@@ -2,7 +2,7 @@
 //! files). Regenerate with `UPDATE_FIXTURES=1 cargo test -p macget-ffi --test fixtures`
 //! and review the diff: a change here is a protocol change.
 
-use macget_core::session::{CapReason, Event, FailureKind, LimitedBy, LinkProgress, LinkRef, LinkStatus, PieceState, Probed, Progress, Resume, Stats};
+use macget_core::session::{CapReason, Event, FailureKind, LimitedBy, LinkProgress, LinkRef, LinkStatus, PieceState, Probed, Progress, Proxy, ProxyKind, Resume, Route, Stats};
 use macget_ffi::wire::{command_from_json, event_to_json, spec_from_json, WireCommand};
 use serde_json::Value;
 
@@ -106,10 +106,11 @@ fn commands_and_specs_in_the_fixture_parse() {
     for l in std::fs::read_to_string(dir.join("specs.jsonl")).unwrap().lines() {
         spec_from_json(&serde_json::from_str(l).unwrap()).unwrap_or_else(|e| panic!("{l}: {e}"));
     }
-    let proxied = std::fs::read_to_string(dir.join("specs.jsonl")).unwrap().lines().last().unwrap().to_string();
-    let route = spec_from_json(&serde_json::from_str(&proxied).unwrap()).unwrap().route;
-    assert_eq!(route.proxy.map(|p| (p.host, p.port)), Some(("proxy.local".into(), 8080)));
-    assert!(route.per_origin);
+    let specs = std::fs::read_to_string(dir.join("specs.jsonl")).unwrap();
+    let route = |line: usize| spec_from_json(&serde_json::from_str(specs.lines().nth(line).unwrap()).unwrap()).unwrap().route;
+    let proxy = |kind, port| Some(Proxy { kind, host: "proxy.local".into(), port });
+    assert_eq!(route(2), Route { proxy: proxy(ProxyKind::Http, 8080), per_origin: true });
+    assert_eq!(route(3), Route { proxy: proxy(ProxyKind::Socks5, 1080), per_origin: false });
 }
 
 #[test]
@@ -117,7 +118,7 @@ fn malformed_commands_are_errors() {
     for bad in [r#"{}"#, r#"{"type":"begin"}"#, r#"{"type":"fly"}"#, r#"{"type":"set_connections","n":-1}"#, r#"[]"#] {
         assert!(command_from_json(&serde_json::from_str(bad).unwrap()).is_err(), "{bad}");
     }
-    for bad in [r#"{}"#, r#"{"url":1}"#, r#"{"url":"x","http":"3"}"#, r#"{"url":"x","headers":[["a"]]}"#, r#"{"url":"x","proxy":{"host":"p"}}"#, r#"{"url":"x","proxy":{"host":"p","port":70000}}"#] {
+    for bad in [r#"{}"#, r#"{"url":1}"#, r#"{"url":"x","http":"3"}"#, r#"{"url":"x","headers":[["a"]]}"#, r#"{"url":"x","proxy":{"host":"p"}}"#, r#"{"url":"x","proxy":{"host":"p","port":70000}}"#, r#"{"url":"x","proxy":{"host":"p","port":1,"kind":"socks4"}}"#] {
         assert!(spec_from_json(&serde_json::from_str(bad).unwrap()).is_err(), "{bad}");
     }
 }

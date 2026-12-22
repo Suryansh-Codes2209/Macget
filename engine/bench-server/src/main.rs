@@ -68,10 +68,14 @@ enum Cmd {
         #[arg(long)]
         no_length: bool,
     },
-    /// A plain HTTP proxy on loopback, printing each connection's request line
+    /// A plain HTTP or SOCKS 5 proxy on loopback, printing what each
+    /// connection asks for
     Proxy {
         #[arg(long, default_value_t = 0)]
         port: u16,
+        /// Speak SOCKS 5 instead of HTTP
+        #[arg(long)]
+        socks: bool,
     },
     /// Print the SHA-256 of the generated file of this size
     Sha256 {
@@ -86,12 +90,12 @@ fn main() -> anyhow::Result<()> {
             println!("{}", sha256_hex(size));
             Ok(())
         }
-        Cmd::Proxy { port } => {
+        Cmd::Proxy { port, socks } => {
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             rt.block_on(async move {
                 let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
                 println!("listening {}", listener.local_addr()?);
-                let cfg = ProxyConfig::default();
+                let cfg = ProxyConfig { socks, ..Default::default() };
                 let heads = cfg.heads.clone();
                 tokio::spawn(async move {
                     loop {

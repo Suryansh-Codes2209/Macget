@@ -313,6 +313,9 @@ actor RustDownloadJob: HTTPDownloadJob {
         case let .http(host, port, perAddress):
             spec.proxy = .init(host: host, port: port)
             if perAddress { spec.proxyPerOrigin = true }
+        case let .socks(host, port, perAddress):
+            spec.proxy = .init(kind: .socks5, host: host, port: port)
+            if perAddress { spec.proxyPerOrigin = true }
         // Connecting directly would go around the user's proxy.
         case .other: throw Self.internalError("a proxy the engine can't use")
         }

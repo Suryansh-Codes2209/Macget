@@ -59,6 +59,8 @@ final class RustEngineMessagesTests: XCTestCase {
         XCTAssertEqual(try object(JSONEncoder().encode(full)), expected)
         let proxied = RustSpec(url: "https://example.com/f.bin", proxy: .init(host: "proxy.local", port: 8080), proxyPerOrigin: true)
         XCTAssertEqual(try object(JSONEncoder().encode(proxied)), lines[2])
+        let socks = RustSpec(url: "https://example.com/f.bin", proxy: .init(kind: .socks5, host: "proxy.local", port: 1080))
+        XCTAssertEqual(try object(JSONEncoder().encode(socks)), lines[3])
     }
 
     func test_printingASpecShowsNoSecrets() {

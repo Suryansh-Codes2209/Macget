@@ -5,7 +5,7 @@ All notable changes to Macget. Format follows [Keep a Changelog](https://keepach
 ## [Unreleased]
 
 ### Changed
-- **New download engine.** Downloads from websites now run on a new engine written in Rust. Your queue, settings and unfinished downloads carry over. If the new engine can't handle a download, such as one behind a SOCKS proxy, MacGet uses the previous engine for it.
+- **New download engine.** Downloads from websites now run on a new engine written in Rust. Your queue, settings and unfinished downloads carry over. If the new engine can't handle a download, such as one behind a proxy that needs a password, MacGet uses the previous engine for it.
 
 ### Fixed
 - **A crash no longer loses your progress.** MacGet now saves how far each download has got every few seconds. Before, a crash, force-quit or power cut meant starting the download again from where it last started or was paused.

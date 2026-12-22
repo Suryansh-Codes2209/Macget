@@ -132,7 +132,8 @@ pub struct Resume {
 /// The server's answer to the probe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Probed {
-    /// `None` when the server didn't say (unsupported for now).
+    /// `None` when the server didn't say: the file then comes in one stream
+    /// and can't be resumed.
     pub total: Option<u64>,
     pub ranges: bool,
     pub etag: Option<String>,
@@ -162,7 +163,8 @@ pub struct PieceState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Progress {
     pub bytes: u64,
-    pub total: u64,
+    /// `None` while the size isn't known. `pieces` is empty then.
+    pub total: Option<u64>,
     pub pieces: Vec<PieceState>,
     /// Workers in flight.
     pub workers: usize,
@@ -247,7 +249,7 @@ pub enum FailureKind {
     Disk,
     /// One piece failed too many times without progress.
     AttemptsExhausted,
-    /// Something this engine doesn't handle yet (e.g. unknown size).
+    /// Something this engine doesn't handle (e.g. Digest authentication).
     Unsupported,
     /// A bug: a panic or a broken invariant.
     Internal,

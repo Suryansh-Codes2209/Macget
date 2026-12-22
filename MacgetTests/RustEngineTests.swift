@@ -22,13 +22,14 @@ final class RustEngineMessagesTests: XCTestCase {
                             workers: 1, cap: 4, limitedBy: .learnedHostCap, protocol: "http/1.1",
                             links: [.init(id: "en0", bytes: 500, connections: 1, status: .active),
                                     .init(id: "en7", bytes: 100, connections: 0, status: .rejected)])),
+            .progress(.init(bytes: 700, total: nil, pieces: [], workers: 1, cap: 1, limitedBy: .userSetting, protocol: "h2")),
             .capLearned(cap: 2, reason: .throttled),
             .stalled,
             .done(bytes: 1000, stats: .init(splits: 1, retries: 0)),
             .stopped(pieces: [.init(id: 1, start: 0, end: 999, written: 10, active: false)]),
             .failed(.init(kind: .validatorChanged, message: "the file changed", httpStatus: 200, pieces: [])),
         ])
-        XCTAssertEqual(events.map(\.isTerminal), [false, false, false, false, true, true, true])
+        XCTAssertEqual(events.map(\.isTerminal), [false, false, false, false, false, true, true, true])
     }
 
     func test_commandsEncodeAsInFixture() throws {

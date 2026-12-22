@@ -293,11 +293,32 @@ final class EngineParityTests: XCTestCase {
         await app.suspendAllForShutdown()
     }
 
-    /// A server that never says how big the file is: Rust can't download it, so
-    /// the Swift engine finishes it without the user noticing.
+    /// A server that never says how big the file is.
+    func test_unknownSize() async throws {
+        let body = Data((0..<3_000_000).map { UInt8($0 % 251) })
+        let server = try NoLengthServer(body: body)
+        defer { server.stop() }
+        let port = try await server.port()
+        for engine in ParityEngine.allCases {
+            let dir = try scratchDirectory()
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let recorder = Recorder()
+            let download = Download(url: URL(string: "http://127.0.0.1:\(port)/f.bin")!, destinationFolder: dir, filename: "parity.bin")
+            let job = makeJob(engine, download: download, dir: dir, recorder: recorder)
+            await job.start()
+            let final = try await recorder.waitForTerminal(deadline: .seconds(20))
+            try assertCompleted(final, engine: engine, expectedSHA: SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined())
+            XCTAssertEqual(final.totalBytes, Int64(body.count), "\(engine)")
+            XCTAssertEqual(final.bytesDownloaded, Int64(body.count), "\(engine)")
+            XCTAssertFalse(final.supportsRange, "\(engine)")
+        }
+    }
+
+    /// Rust can't answer a Digest challenge, so the Swift engine takes over and
+    /// finishes without the user noticing.
     func test_rustFallsBackToSwift() async throws {
         let body = Data((0..<200_000).map { UInt8($0 % 251) })
-        let server = try NoLengthServer(body: body)
+        let server = try NoLengthServer(body: body, digestFirst: true)
         defer { server.stop() }
         let port = try await server.port()
         let dir = try scratchDirectory()
@@ -332,17 +353,28 @@ final class EngineParityTests: XCTestCase {
     }
 
     /// Answers every request with the whole body, no Content-Length, and closes.
+    /// `digestFirst`: asks for a Digest sign-in, but only the first time.
     private final class NoLengthServer: @unchecked Sendable {
         private let listener: NWListener
         private let queue = DispatchQueue(label: "no-length-server")
 
-        init(body: Data) throws {
+        private var challenge: Bool // only touched on `queue`
+
+        init(body: Data, digestFirst: Bool = false) throws {
+            challenge = digestFirst
             let parameters = NWParameters.tcp
             parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
             listener = try NWListener(using: parameters)
-            listener.newConnectionHandler = { [queue] connection in
+            listener.newConnectionHandler = { [weak self, queue] connection in
                 connection.start(queue: queue)
-                connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { data, _, _, _ in
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, _, _ in
+                    if let self, challenge {
+                        challenge = false
+                        let refusal = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"x\", nonce=\"n\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        connection.send(content: Data(refusal.utf8), contentContext: .finalMessage, isComplete: true,
+                                        completion: .contentProcessed { _ in })
+                        return
+                    }
                     var reply = Data("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".utf8)
                     if data?.starts(with: Data("HEAD".utf8)) != true { reply.append(body) }
                     connection.send(content: reply, contentContext: .finalMessage, isComplete: true,

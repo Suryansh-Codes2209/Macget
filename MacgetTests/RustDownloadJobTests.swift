@@ -94,10 +94,12 @@ final class RustDownloadJobTests: XCTestCase {
     }
 
     /// `sessions` are used in order, one per start.
-    private func job(_ d: Download, _ sessions: ScriptedSession..., fallback: FakeSwiftJob? = nil) -> RustDownloadJob {
+    private func job(_ d: Download, _ sessions: ScriptedSession..., proxy: ProxyRoute = .direct(perAddress: false),
+                     fallback: FakeSwiftJob? = nil) -> RustDownloadJob {
         let queue = Queue(sessions)
         return RustDownloadJob(
             download: d,
+            proxy: proxy,
             hostCapStore: caps,
             startSession: { spec in
                 guard let session = queue.next() else { throw RustEngineBusy() }
@@ -628,5 +630,26 @@ final class RustDownloadJobTests: XCTestCase {
         await job.adjustThreadCount(99)
         XCTAssertEqual(session.commands, [.setConnections(16)])
         await job.pause()
+    }
+
+    func test_specCarriesTheProxy() async throws {
+        let session = ScriptedSession()
+        let job = job(download(), session, proxy: .http(host: "proxy.local", port: 8080, perAddress: true))
+        await job.start()
+        try await eventually("a session") { session.spec != nil }
+        XCTAssertEqual(session.spec?.proxy?.host, "proxy.local")
+        XCTAssertEqual(session.spec?.proxy?.port, 8080)
+        XCTAssertEqual(session.spec?.proxyPerOrigin, true)
+        await job.pause()
+    }
+
+    /// Going ahead without a proxy the engine can't use would bypass it.
+    func test_aProxyTheEngineCannotUseGoesToSwift() async throws {
+        let session = ScriptedSession()
+        let swift = FakeSwiftJob()
+        let job = job(download(), session, proxy: .other, fallback: swift)
+        await job.start()
+        try await eventually("the fallback") { swift.download != nil }
+        XCTAssertNil(session.spec)
     }
 }

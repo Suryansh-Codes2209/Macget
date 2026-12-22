@@ -93,6 +93,7 @@ impl Options {
             user_agent: self.user_agent.clone(),
             headers: Default::default(),
             credential: None,
+            route: Default::default(),
             http: self.http,
             h2_conns: self.h2_conns,
             header_timeout: self.header_timeout,
@@ -287,7 +288,8 @@ fn request(target: &Target, policy: &Policy, method: Method, h2: bool) -> hyper:
     let b = if h2 {
         Request::builder().uri(target.absolute())
     } else {
-        Request::builder().uri(target.path_and_query()).header(header::HOST, target.authority())
+        let uri = if target.needs_absolute_form() { target.absolute() } else { target.path_and_query() };
+        Request::builder().uri(uri).header(header::HOST, target.authority())
     };
     policy.apply(b.method(method), target)
 }
@@ -334,7 +336,21 @@ fn http_date(v: &str) -> Option<u64> {
 
 const MAX_REDIRECTS: usize = 5;
 
+/// `Unsupported`, not `AuthRequired`: that would ask the user for the
+/// server's password and never send it to the proxy.
+fn proxy_auth() -> Fail {
+    Fail::new(FailureKind::Unsupported, net::ProxyAuthRequired.to_string(), Some(407))
+}
+
+/// Trying again can't help: a bad certificate, or a proxy that wants a password.
+fn is_final_connect_error(e: &anyhow::Error) -> bool {
+    request::is_certificate_error(e) || e.is::<net::ProxyAuthRequired>()
+}
+
 fn connect_fail(what: &str, e: anyhow::Error) -> Fail {
+    if e.is::<net::ProxyAuthRequired>() {
+        return proxy_auth();
+    }
     let kind = if request::is_certificate_error(&e) { FailureKind::TlsCertificate } else { FailureKind::Network };
     Fail::new(kind, format!("{what}: {e:#}"), None)
 }
@@ -358,6 +374,9 @@ fn follow(from: &Target, h: &hyper::HeaderMap) -> Result<Target, Fail> {
     if from.tls && !to.tls {
         return Err(Fail::new(FailureKind::Unsupported, "redirect from https to http", None));
     }
+    if from.route.per_origin && request::Origin::of(from) != request::Origin::of(&to) {
+        return Err(Fail::new(FailureKind::Unsupported, "redirect to another server, which may need another proxy", None));
+    }
     Ok(to)
 }
 
@@ -372,6 +391,9 @@ fn probe_status(t: &Target, policy: &Policy, st: StatusCode, h: &hyper::HeaderMa
             Challenge::Unsupported => Err(Fail::new(FailureKind::Unsupported, "authentication scheme other than Basic", Some(401))),
             Challenge::AuthRequired => Err(Fail::status(401)),
         };
+    }
+    if st == StatusCode::PROXY_AUTHENTICATION_REQUIRED && t.route.proxy.is_some() {
+        return Err(proxy_auth());
     }
     Err(Fail { retry_after: retry_after(h), ..Fail::status(st.as_u16()) })
 }
@@ -410,7 +432,7 @@ async fn probe_hop(t: &Target, addrs: &[SocketAddr], link: &Link, pool: &Pool, p
         }
         Ok((st, h)) if status_is_redirect(st) || st == StatusCode::UNAUTHORIZED => return probe_status(t, policy, st, &h),
         Ok((st, _)) => debug(format_args!("probe: HEAD returned {st}, trying a ranged GET")),
-        Err(e) if request::is_certificate_error(&e) => return Err(connect_fail("probe", e)),
+        Err(e) if is_final_connect_error(&e) => return Err(connect_fail("probe", e)),
         Err(e) => debug(format_args!("probe: HEAD failed ({e:#}), trying a ranged GET")),
     }
     // Fallback: tiny ranged GET. Only the head matters. An HTTP/1.1
@@ -595,7 +617,7 @@ async fn fetch(ctx: &Ctx, link: usize, start: u64, end: u64, written: &AtomicU64
     let mut sender: Sender = match pool.take() {
         Some(s) => s,
         None => pool.connect(&dest.target, &dest.addrs, &ctx.links[link], ctx.http).await.map_err(|e| {
-            if request::is_certificate_error(&e) {
+            if is_final_connect_error(&e) {
                 Fatal(connect_fail("connect", e))
             } else {
                 Retryable(format!("connect: {e:#}"))
@@ -680,6 +702,7 @@ async fn exchange(ctx: &Ctx, target: &Target, link: usize, sender: &mut Sender, 
     if !ok {
         // isTerminalHTTPStatus + auth; 429/503 and everything else retry.
         return Err(match st {
+            407 if target.route.proxy.is_some() => Fatal(proxy_auth()),
             401 | 403 | 404 | 407 | 410 | 451 => Fatal(Fail::status(st)),
             429 | 503 => Throttled { status: st, retry_after: retry_after(resp.headers()) },
             _ => Retryable(format!("HTTP {st}")),
@@ -1145,9 +1168,12 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
         panic!("test panic requested");
     }
     let target = match Target::parse(&spec.url) {
-        Ok(t) => t,
+        Ok(t) => t.via(spec.route.clone()),
         Err(e) => return failed(Fail::new(FailureKind::BadUrl, format!("{e:#}"), None), Vec::new()),
     };
+    if spec.route.proxy.is_some() && !spec.bond.is_empty() {
+        return failed(Fail::new(FailureKind::Unsupported, "a proxy with combined connections", None), Vec::new());
+    }
     let policy = Policy::new(&target, &spec.user_agent, &spec.headers, spec.credential.clone());
     let threads = spec.connections.clamp(1, plan::MAX_THREADS);
 

@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use macget_core::net::HttpMode;
-use macget_core::session::{CapReason, Credential, Event, FailureKind, Headers, LimitedBy, PieceState, Resume, Spec};
+use macget_core::session::{CapReason, Credential, Event, FailureKind, Headers, LimitedBy, PieceState, Proxy, Resume, Spec};
 use serde_json::{json, Map, Value};
 
 /// A command for a running session.
@@ -40,7 +40,8 @@ fn ms_field(o: &Map<String, Value>, k: &str) -> Result<Option<Duration>, String>
 
 /// The start spec:
 /// `{url, connections?, max_attempts?, user_agent?, headers?: [[name, value]],
-///   credential?: {user, password}, bond?: [interface], http?: "auto"|"1.1",
+///   credential?: {user, password}, bond?: [interface],
+///   proxy?: {host, port}, proxy_per_origin?: bool, http?: "auto"|"1.1",
 ///   stall_timeout_ms?, header_timeout_ms?, idle_timeout_ms?}`.
 pub fn spec_from_json(v: &Value) -> Result<Spec, String> {
     let o = v.as_object().ok_or("the spec must be an object")?;
@@ -75,6 +76,19 @@ pub fn spec_from_json(v: &Value) -> Result<Spec, String> {
     }
     if let Some(b) = o.get("bond").filter(|b| !b.is_null()) {
         s.bond = b.as_array().ok_or("`bond` must be an array")?.iter().map(|x| x.as_str().map(str::to_string).ok_or("`bond` entries must be strings")).collect::<Result<_, _>>()?;
+    }
+    if let Some(p) = o.get("proxy").filter(|p| !p.is_null()) {
+        let p = p.as_object().ok_or("`proxy` must be an object")?;
+        let port = u64_field(p, "port")?.and_then(|n| u16::try_from(n).ok()).filter(|n| *n > 0);
+        s.route.proxy = Some(Proxy {
+            host: str_field(p, "host")?.filter(|h| !h.is_empty()).ok_or("`proxy.host` is required")?,
+            port: port.ok_or("`proxy.port` must be 1 to 65535")?,
+        });
+    }
+    match o.get("proxy_per_origin") {
+        None | Some(Value::Null) => {}
+        Some(Value::Bool(b)) => s.route.per_origin = *b,
+        Some(_) => return Err("`proxy_per_origin` must be true or false".into()),
     }
     if let Some(h) = str_field(o, "http")? {
         s.http = match h.as_str() {

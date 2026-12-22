@@ -91,6 +91,10 @@ fn commands_and_specs_in_the_fixture_parse() {
     for l in std::fs::read_to_string(dir.join("specs.jsonl")).unwrap().lines() {
         spec_from_json(&serde_json::from_str(l).unwrap()).unwrap_or_else(|e| panic!("{l}: {e}"));
     }
+    let proxied = std::fs::read_to_string(dir.join("specs.jsonl")).unwrap().lines().last().unwrap().to_string();
+    let route = spec_from_json(&serde_json::from_str(&proxied).unwrap()).unwrap().route;
+    assert_eq!(route.proxy.map(|p| (p.host, p.port)), Some(("proxy.local".into(), 8080)));
+    assert!(route.per_origin);
 }
 
 #[test]
@@ -98,7 +102,7 @@ fn malformed_commands_are_errors() {
     for bad in [r#"{}"#, r#"{"type":"begin"}"#, r#"{"type":"fly"}"#, r#"{"type":"set_connections","n":-1}"#, r#"[]"#] {
         assert!(command_from_json(&serde_json::from_str(bad).unwrap()).is_err(), "{bad}");
     }
-    for bad in [r#"{}"#, r#"{"url":1}"#, r#"{"url":"x","http":"3"}"#, r#"{"url":"x","headers":[["a"]]}"#] {
+    for bad in [r#"{}"#, r#"{"url":1}"#, r#"{"url":"x","http":"3"}"#, r#"{"url":"x","headers":[["a"]]}"#, r#"{"url":"x","proxy":{"host":"p"}}"#, r#"{"url":"x","proxy":{"host":"p","port":70000}}"#] {
         assert!(spec_from_json(&serde_json::from_str(bad).unwrap()).is_err(), "{bad}");
     }
 }

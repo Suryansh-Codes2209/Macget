@@ -16,22 +16,21 @@ enum HTTPEngine: String, Sendable {
 /// Picks the engine for one run of a download. Both engines use the same
 /// partial file and pieces, so a download can change engine between runs.
 enum EngineRouter {
-    /// Rust only where it does everything Swift would: a proxy or connection
-    /// bonding stays on Swift. Bonding counts as soon as it is switched on, even
+    /// Rust only where it does everything Swift would: a SOCKS or scripted proxy
+    /// and connection bonding stay on Swift. Bonding counts as soon as it is switched on, even
     /// with one link up, because a phone plugged in mid-download must be able to
     /// join and a Rust session can't add a link.
     static func choose(
         preferred: HTTPEngine,
         download: Download,
         settings: AppSettings,
-        systemProxyActive: (URL) -> Bool
+        proxy: ProxyRoute
     ) -> HTTPEngine {
         guard preferred == .rust,
               download.kind == .httpFile,
               ["http", "https"].contains(download.url.scheme?.lowercased()),
-              settings.proxyHost == nil,
               !settings.bonding.enabled,
-              !systemProxyActive(download.url)
+              proxy != .other
         else { return .swift }
         return .rust
     }

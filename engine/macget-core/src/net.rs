@@ -90,12 +90,44 @@ impl Link {
     }
 }
 
+/// An HTTP proxy, spoken to in plain text: `CONNECT` for https, the whole URL
+/// on the request line for http.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proxy {
+    pub host: String,
+    pub port: u16,
+}
+
+/// How to reach a download's servers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Route {
+    /// `None` = connect directly.
+    pub proxy: Option<Proxy>,
+    /// `proxy` was worked out for the download's own server only (the system
+    /// settings can differ per address), so a redirect to another one can't be
+    /// followed: guessing could go around a proxy the user relies on.
+    pub per_origin: bool,
+}
+
+/// The proxy wants a password (407), which the engine doesn't have.
+#[derive(Debug)]
+pub struct ProxyAuthRequired;
+
+impl std::fmt::Display for ProxyAuthRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the proxy asks for a password")
+    }
+}
+
+impl std::error::Error for ProxyAuthRequired {}
+
 #[derive(Debug, Clone)]
 pub struct Target {
     pub uri: Uri,
     pub host: String,
     pub port: u16,
     pub tls: bool,
+    pub route: Route,
 }
 
 impl Target {
@@ -108,7 +140,18 @@ impl Target {
         };
         let host = uri.host().ok_or_else(|| anyhow!("URL has no host"))?.trim_matches(['[', ']']).to_string();
         let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
-        Ok(Target { uri, host, port, tls })
+        Ok(Target { uri, host, port, tls, route: Route::default() })
+    }
+
+    /// The same address reached over `route`.
+    pub fn via(self, route: Route) -> Self {
+        Target { route, ..self }
+    }
+
+    /// Requests go to a proxy that reads them, so they need the whole URL.
+    /// (An https request is inside a tunnel the proxy can't read.)
+    pub fn needs_absolute_form(&self) -> bool {
+        self.route.proxy.is_some() && !self.tls
     }
 
     /// `Host` header value.
@@ -144,12 +187,18 @@ fn tls_config(mode: HttpMode) -> anyhow::Result<Arc<rustls::ClientConfig>> {
     Ok(cfgs[if mode == HttpMode::Auto { 0 } else { 1 }].clone())
 }
 
-/// Resolves the target, preferring IPv4 (matches what a v4-bound interface can reach).
+/// Resolves what to connect to, preferring IPv4 (matches what a v4-bound
+/// interface can reach). Behind a proxy that is the proxy; it looks up the
+/// target itself, and the name is never sent to the local DNS.
 pub async fn resolve(target: &Target) -> anyhow::Result<Vec<SocketAddr>> {
-    let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host((target.host.as_str(), target.port)).await?.collect();
+    let (host, port) = match &target.route.proxy {
+        Some(p) => (p.host.trim_matches(['[', ']']), p.port),
+        None => (target.host.as_str(), target.port),
+    };
+    let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
     addrs.sort_by_key(|a| if a.is_ipv4() { 0 } else { 1 });
     if addrs.is_empty() {
-        bail!("{} did not resolve", target.host);
+        bail!("{host} did not resolve");
     }
     Ok(addrs)
 }
@@ -214,11 +263,39 @@ pub async fn connect_any(addrs: &[SocketAddr], link: &Link) -> anyhow::Result<to
     }
 }
 
+/// Asks the proxy on `tcp` for a tunnel to `target`. Sends nothing about the
+/// download but the server's name and port.
+async fn open_tunnel(tcp: &mut tokio::net::TcpStream, target: &Target) -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let host = if target.host.contains(':') { format!("[{}]", target.host) } else { target.host.clone() };
+    let to = format!("{host}:{}", target.port);
+    tcp.write_all(format!("CONNECT {to} HTTP/1.1\r\nHost: {to}\r\n\r\n").as_bytes()).await?;
+    // One byte at a time: whatever follows the head belongs to the tunnel.
+    let mut head = Vec::with_capacity(256);
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() >= 16 * 1024 {
+            bail!("proxy: the answer to CONNECT is too long");
+        }
+        head.push(tcp.read_u8().await.context("proxy: closed before answering CONNECT")?);
+    }
+    let line = String::from_utf8_lossy(&head);
+    let status = line.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok());
+    match status {
+        Some(200..=299) => Ok(()),
+        Some(407) => Err(ProxyAuthRequired.into()),
+        Some(st) => bail!("proxy: CONNECT answered {st}"),
+        None => bail!("proxy: unreadable answer to CONNECT"),
+    }
+}
+
 /// Opens a connection over `link` (HTTP/2 when ALPN says so) and spawns its driver task.
 pub async fn connect(target: &Target, addrs: &[SocketAddr], link: &Link, mode: HttpMode) -> anyhow::Result<Conn> {
-    let tcp = connect_any(addrs, link).await?;
+    let mut tcp = connect_any(addrs, link).await?;
     if !target.tls {
         return handshake_h1(tcp).await;
+    }
+    if target.route.proxy.is_some() {
+        open_tunnel(&mut tcp, target).await?;
     }
     let connector = tokio_rustls::TlsConnector::from(tls_config(mode)?);
     let name = rustls::pki_types::ServerName::try_from(target.host.clone())?;

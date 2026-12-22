@@ -136,7 +136,11 @@ struct Ctx {
     policy: Policy,
     links: Vec<Link>,
     pools: Vec<Pool>,
-    file: std::fs::File,
+    file: Arc<std::fs::File>,
+    /// A write took longer than [`SLOW_WRITE`]: from then on writes run on
+    /// the blocking pool so a slow disk can't stall the async workers (and
+    /// with them the 250 ms tick).
+    slow_disk: AtomicBool,
     /// Sent as `If-Range`: a strong ETag, else Last-Modified (`If-Range`
     /// can't carry a weak ETag). From the resumed run when resuming.
     validator: Option<String>,
@@ -467,6 +471,61 @@ fn debug(args: std::fmt::Arguments) {
 const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 
 /// One HTTP attempt for `[start+written, end]` (`ChunkWorker.run`).
+/// One `pwrite` that took longer than this moves the session's writes to the
+/// blocking pool (R4 in the plan).
+const SLOW_WRITE: Duration = Duration::from_millis(20);
+
+/// Test hook: every write first sleeps this long (nanoseconds).
+static TEST_WRITE_DELAY: AtomicU64 = AtomicU64::new(0);
+
+/// Simulates a slow disk in tests: every positional write first blocks its
+/// thread for `d`. Process-wide.
+#[doc(hidden)]
+pub fn set_test_write_delay(d: Duration) {
+    TEST_WRITE_DELAY.store(d.as_nanos() as u64, Ordering::Relaxed);
+}
+
+fn pwrite(file: &std::fs::File, buf: &[u8], at: u64) -> std::io::Result<()> {
+    let delay = TEST_WRITE_DELAY.load(Ordering::Relaxed);
+    if delay > 0 {
+        std::thread::sleep(Duration::from_nanos(delay));
+    }
+    // pwrite(2): positional, no shared seek, no lock between workers.
+    file.write_all_at(buf, at)
+}
+
+/// Writes `buf` at `pos` and counts it. Empties `buf`.
+async fn write_out(ctx: &Ctx, link: usize, buf: &mut Vec<u8>, pos: &mut u64, written: &AtomicU64) -> Result<(), FetchErr> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let disk = |e: std::io::Error| FetchErr::Fatal(Fail::new(FailureKind::Disk, format!("write: {e}"), None));
+    if ctx.slow_disk.load(Ordering::Relaxed) {
+        let (file, data, at) = (ctx.file.clone(), std::mem::take(buf), *pos);
+        let (data, r) = tokio::task::spawn_blocking(move || {
+            let r = pwrite(&file, &data, at);
+            (data, r)
+        })
+        .await
+        .map_err(|e| FetchErr::Fatal(Fail::new(FailureKind::Internal, format!("write task: {e}"), None)))?;
+        *buf = data;
+        r.map_err(disk)?;
+    } else {
+        let t = Instant::now();
+        pwrite(&ctx.file, buf, *pos).map_err(disk)?;
+        if t.elapsed() > SLOW_WRITE && !ctx.slow_disk.swap(true, Ordering::Relaxed) {
+            debug(format_args!("a write took {:?}: moving writes to the blocking pool", t.elapsed()));
+        }
+    }
+    let n = buf.len() as u64;
+    *pos += n;
+    written.fetch_add(n, Ordering::AcqRel);
+    ctx.total_written.fetch_add(n, Ordering::Relaxed);
+    ctx.link_bytes[link].fetch_add(n, Ordering::Relaxed);
+    buf.clear();
+    Ok(())
+}
+
 async fn fetch(ctx: &Ctx, link: usize, start: u64, end: u64, written: &AtomicU64) -> Result<(), FetchErr> {
     use FetchErr::*;
     let offset = start + written.load(Ordering::Acquire);
@@ -577,20 +636,6 @@ async fn exchange(ctx: &Ctx, target: &Target, link: usize, sender: &mut Sender, 
     let limit = end + 1;
     let mut pos = offset;
     let mut buf: Vec<u8> = Vec::with_capacity(ctx.write_buf);
-    let flush = |buf: &mut Vec<u8>, pos: &mut u64| -> Result<(), FetchErr> {
-        if buf.is_empty() {
-            return Ok(());
-        }
-        // pwrite(2): positional, no shared seek, no lock between workers.
-        ctx.file.write_all_at(buf, *pos).map_err(|e| Fatal(Fail::new(FailureKind::Disk, format!("write: {e}"), None)))?;
-        let n = buf.len() as u64;
-        *pos += n;
-        written.fetch_add(n, Ordering::AcqRel);
-        ctx.total_written.fetch_add(n, Ordering::Relaxed);
-        ctx.link_bytes[link].fetch_add(n, Ordering::Relaxed);
-        buf.clear();
-        Ok(())
-    };
 
     let mut body = resp.into_body();
     let mut last_flush = Instant::now();
@@ -599,7 +644,7 @@ async fn exchange(ctx: &Ctx, target: &Target, link: usize, sender: &mut Sender, 
         let next = match tokio::time::timeout(ctx.idle_timeout, body.frame()).await {
             Ok(n) => n,
             Err(_) => {
-                flush(&mut buf, &mut pos)?;
+                write_out(ctx, link, &mut buf, &mut pos, written).await?;
                 return Err(Retryable(format!("no body bytes in {:?}", ctx.idle_timeout)));
             }
         };
@@ -618,7 +663,7 @@ async fn exchange(ctx: &Ctx, target: &Target, link: usize, sender: &mut Sender, 
                 // watchdog, and every cancel (split, demotion, stall restart)
                 // throws the unflushed bytes away. Seen as "stalled" on OVH.
                 if buf.len() >= ctx.write_buf || last_flush.elapsed() >= FLUSH_INTERVAL {
-                    flush(&mut buf, &mut pos)?;
+                    write_out(ctx, link, &mut buf, &mut pos, written).await?;
                     last_flush = Instant::now();
                 }
                 if pos + buf.len() as u64 >= limit {
@@ -629,7 +674,7 @@ async fn exchange(ctx: &Ctx, target: &Target, link: usize, sender: &mut Sender, 
                 }
             }
             Some(Err(e)) => {
-                flush(&mut buf, &mut pos)?;
+                write_out(ctx, link, &mut buf, &mut pos, written).await?;
                 return Err(Retryable(format!("body: {e}")));
             }
             None => {
@@ -638,7 +683,7 @@ async fn exchange(ctx: &Ctx, target: &Target, link: usize, sender: &mut Sender, 
             }
         }
     }
-    flush(&mut buf, &mut pos)?;
+    write_out(ctx, link, &mut buf, &mut pos, written).await?;
     if pos < limit {
         return Err(Retryable(format!("short body: {} of {} bytes", pos - offset, limit - offset)));
     }
@@ -1185,7 +1230,8 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
         link_bytes: links.iter().map(|_| AtomicU64::new(0)).collect(),
         links,
         pools,
-        file,
+        file: Arc::new(file),
+        slow_disk: AtomicBool::new(false),
         validator,
         ranged: pr.ranges,
         write_buf: spec.write_buf.max(16 * 1024),
@@ -1407,6 +1453,15 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
                     }
                     stall_restarts += 1;
                     debug(format_args!("stall restart {stall_restarts}: {} workers in flight", co.inflight.len()));
+                    // The addresses may have gone stale (DNS failover, a
+                    // network change): look them up again before reconnecting.
+                    let cur = ctx.dest.read().unwrap().clone();
+                    if let Ok(Ok(addrs)) = tokio::time::timeout(Duration::from_secs(5), net::resolve(&cur.target)).await {
+                        if addrs != cur.addrs {
+                            debug(format_args!("stall restart: addresses changed"));
+                            *ctx.dest.write().unwrap() = Arc::new(Dest { target: cur.target.clone(), addrs });
+                        }
+                    }
                     last_progress.0 = now;
                     co.abort_all().await;
                     ctx.pools.iter().for_each(Pool::reset);

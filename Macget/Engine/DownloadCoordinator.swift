@@ -218,18 +218,6 @@ actor DownloadCoordinator: HTTPDownloadJob {
     /// (a completed download whose final state write was lost).
     private var adoptedFinishedFile = false
 
-    /// Bytes still needed when they don't fit in 95% of free space, else nil.
-    static func preflightDiskShortfall(total: Int64, alreadyWritten: Int64, available: Int64) -> Int64? {
-        let needed = max(0, total - max(0, alreadyWritten))
-        return needed > Int64(Double(available) * 0.95) ? needed : nil
-    }
-
-    static func fileSize(at url: URL) -> Int64? {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let size = attrs[.size] as? NSNumber else { return nil }
-        return size.int64Value
-    }
-
     /// When on, `complete()` files the result into a type-based subfolder.
     private let autoSortByType: Bool
     /// Credential for this host (Basic/Digest/NTLM), resolved at run start.
@@ -350,14 +338,8 @@ actor DownloadCoordinator: HTTPDownloadJob {
             download.etag = probe.etag
             download.lastModified = probe.lastModified
 
-            // Prefer the server's filename over the URL guess (signed/CDN links
-            // have junk paths), unless the user explicitly named the file. Then
-            // backfill a missing extension from the MIME type. Must happen before
-            // the writer opens — `partialFileURL` derives from `filename`.
-            if !download.userSpecifiedFilename, let cd = probe.contentDispositionFilename {
-                download.filename = FilenameResolver.sanitize(cd)
-            }
-            download.filename = FilenameResolver.ensuringExtension(download.filename, mimeType: probe.mimeType)
+            DownloadFiles.applyServerName(
+                &download, contentDispositionFilename: probe.contentDispositionFilename, mimeType: probe.mimeType)
         }
 
         guard let total = download.totalBytes else {
@@ -368,13 +350,7 @@ actor DownloadCoordinator: HTTPDownloadJob {
         }
 
         // 2. Disk space pre-check.
-        //    A resume needs room only for what's left — but recorded progress
-        //    counts only if its partial is really there (see step 4b).
-        let alreadyWritten = Self.fileSize(at: download.partialFileURL) == total ? download.bytesDownloaded : 0
-        if let available = DiskSpaceChecker.availableBytes(at: download.destinationFolder),
-           let required = Self.preflightDiskShortfall(total: total, alreadyWritten: alreadyWritten, available: available) {
-            throw CoordinatorError.insufficientDiskSpace(required: required, available: available)
-        }
+        try DownloadFiles.checkDiskSpace(download, total: total)
 
         // 2b. Size known, but the server refuses Range. Chunking is impossible:
         //     *every* worker — including a lone whole-file one — gets a 200 with
@@ -410,23 +386,10 @@ actor DownloadCoordinator: HTTPDownloadJob {
             download.chunks = ChunkPlanner.plan(totalBytes: total, requestedThreads: plannedThreads, maxPieceBytes: pieceCap)
         }
 
-        // 4b. Recorded progress is only real if the partial holding it is still
-        //     there. A missing (or wrong-sized) partial would be recreated as a
-        //     sparse file of zeros that the chunk records claim is downloaded.
-        if download.bytesDownloaded > 0, Self.fileSize(at: download.partialFileURL) != total {
-            if Self.fileSize(at: download.partialFileURL) == nil,
-               download.chunks.allSatisfy(\.isComplete),
-               Self.fileSize(at: download.destinationURL) == total {
-                // Finished and moved into place, but the state write was lost
-                // (crash/force-quit between the move and the save). Adopt it
-                // rather than "completing" a zero-filled "(2)" copy.
-                Log.engine.info("\(self.download.filename) is already at its destination — marking completed.")
-                adoptedFinishedFile = true
-                return
-            }
-            Log.engine.warning("Partial for \(self.download.filename) is missing or the wrong size — re-downloading its recorded progress.")
-            try? FileManager.default.removeItem(at: download.partialFileURL)
-            for i in download.chunks.indices { download.chunks[i].bytesWritten = 0 }
+        // 4b. Trust recorded progress only if the partial holding it is there.
+        if DownloadFiles.reconcilePartial(&download, total: total) == .alreadyFinished {
+            adoptedFinishedFile = true
+            return
         }
 
         // 5. Open writer over preallocated sparse file.
@@ -956,14 +919,8 @@ actor DownloadCoordinator: HTTPDownloadJob {
         guard diskCheckCounter >= Self.diskCheckEveryNTicks else { return }
         diskCheckCounter = 0
 
-        guard let total = download.totalBytes else { return }  // unknown size: nothing to compare
-        let remaining = max(0, total - download.bytesDownloaded)
-        guard remaining > 0 else { return }
-        guard let available = DiskSpaceChecker.availableBytes(at: download.destinationFolder) else { return }
-
-        if remaining > Int64(Double(available) * 0.98) {
-            Log.engine.warning("Low disk for \(self.download.filename): need \(remaining) more bytes, \(available) free. Pausing.")
-            download.error = CoordinatorError.insufficientDiskSpace(required: remaining, available: available).errorDescription
+        if let error = DownloadFiles.runningOutOfSpace(download) {
+            download.error = error.errorDescription
             await pause()
         }
     }
@@ -1046,99 +1003,18 @@ actor DownloadCoordinator: HTTPDownloadJob {
         await writer?.close()
         writer = nil
 
-        if adoptedFinishedFile {
-            if let expected = download.expectedChecksum, let alg = download.checksumAlgorithm {
-                do {
-                    try ChecksumVerifier.verify(fileAt: download.destinationURL, expectedHex: expected, algorithm: alg)
-                } catch {
-                    await fail(with: error)
-                    return
-                }
-            }
-            download.status = .completed
-            download.completedAt = download.completedAt ?? Date()
-            download.error = nil
-            collapseChunksForCompletion()
-            await publishSnapshot()
-            await onStateChange(download)
-            return
-        }
-
-        // Integrity gate: verify the finished partial against an expected digest
-        // before it's promoted to the final name. A mismatch fails the download
-        // and leaves the (corrupt) partial in place for inspection rather than
-        // handing the user a silently-wrong file.
-        if let expected = download.expectedChecksum, let alg = download.checksumAlgorithm {
-            do {
-                try ChecksumVerifier.verify(
-                    fileAt: download.partialFileURL,
-                    expectedHex: expected,
-                    algorithm: alg
-                )
-            } catch {
-                await fail(with: error)
-                return
-            }
-        }
-
-        // Pick the destination folder: optionally a type-based subfolder. If the
-        // subfolder can't be created, fall back to the root rather than failing.
-        let targetFolder = categorizedDestinationFolder()
-        // Resolve filename collision at the (possibly categorized) destination.
-        let finalURL = FilenameResolver.uniqueURL(
-            in: targetFolder,
-            preferredName: download.filename
-        )
         do {
-            if FileManager.default.fileExists(atPath: finalURL.path) {
-                try FileManager.default.removeItem(at: finalURL)
+            if adoptedFinishedFile {
+                try DownloadFiles.adoptFinishedFile(&download)
+            } else {
+                try DownloadFiles.finalize(&download, autoSortByType: autoSortByType)
             }
-            try FileManager.default.moveItem(at: download.partialFileURL, to: finalURL)
-            // Keep destinationFolder/filename consistent so destinationURL (Open /
-            // Reveal) points at the real location after categorization.
-            download.destinationFolder = targetFolder
-            download.filename = finalURL.lastPathComponent
         } catch {
-            await fail(with: CoordinatorError.finalizeFailed(error.localizedDescription))
+            await fail(with: error)
             return
         }
-        download.status = .completed
-        download.completedAt = Date()
-        download.error = nil
-        collapseChunksForCompletion()
         await publishSnapshot()
         await onStateChange(download)
-    }
-
-    /// Replace the per-piece array with a single complete chunk once the file has
-    /// been finalized.
-    ///
-    /// The pieces only exist to drive resume, and a finished download can't
-    /// resume. Keeping up to `ChunkPlanner.maxPieces` of them forever costs ~33 KB
-    /// of JSON *per completed download* in a queue file the store rewrites whole.
-    /// The replacement preserves `bytesDownloaded` exactly — it's derived by
-    /// summing `bytesWritten`, so the collapsed chunk has to carry the same total.
-    private func collapseChunksForCompletion() {
-        guard download.chunks.count > 1 else { return }
-        let total = download.bytesDownloaded
-        guard total > 0 else { return }
-        download.chunks = [Chunk(startByte: 0, endByte: total - 1, bytesWritten: total)]
-    }
-
-    /// The folder the completed file should land in: a type-based subfolder when
-    /// auto-sort is on and the file has a known category, else the destination root.
-    private func categorizedDestinationFolder() -> URL {
-        guard autoSortByType, let sub = CategoryFolder.subfolder(for: download.filename) else {
-            return download.destinationFolder
-        }
-        let folder = download.destinationFolder.appendingPathComponent(sub, isDirectory: true)
-        do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            return folder
-        } catch {
-            log.warning("Auto-sort: couldn't create \(sub, privacy: .public), using root: \(error.localizedDescription)")
-            return download.destinationFolder
-        }
     }
 
     /// Distinguish a user-initiated stop (which surfaces as `URLError.cancelled`

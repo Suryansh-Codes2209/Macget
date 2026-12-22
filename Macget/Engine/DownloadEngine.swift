@@ -64,6 +64,7 @@ actor DownloadEngine {
     private var activityToken: NSObjectProtocol?
 
     private let linkProvider: LinkProvider
+    private let preferredEngine: @Sendable () -> HTTPEngine
     /// Seconds without bytes before a coordinator restarts its workers.
     private let stallTimeout: TimeInterval
     /// Wait before each automatic retry of a download whose link went silent
@@ -91,8 +92,10 @@ actor DownloadEngine {
         linkProvider: LinkProvider = NetworkLinkMonitor.shared,
         pinnedTransport: any PinnedTransport = NWPinnedTransport.shared,
         stallTimeout: TimeInterval = 30,
-        stallRetryDelays: [TimeInterval] = DownloadEngine.defaultStallRetryDelays
+        stallRetryDelays: [TimeInterval] = DownloadEngine.defaultStallRetryDelays,
+        preferredEngine: @escaping @Sendable () -> HTTPEngine = { HTTPEngine.preferred }
     ) {
+        self.preferredEngine = preferredEngine
         self.stallTimeout = stallTimeout
         self.stallRetryDelays = stallRetryDelays.isEmpty ? Self.defaultStallRetryDelays : stallRetryDelays
         self.linkProvider = linkProvider
@@ -178,6 +181,7 @@ actor DownloadEngine {
             }
         }
         await rateLimiter.setLimit(settings.globalSpeedLimitBytesPerSec)
+        RustEngine.setRateLimit(bytesPerSecond: settings.globalSpeedLimitBytesPerSec.map(Int64.init))
         eventsContinuation.yield(.settingsChanged(settings))
         // Push seeding/bandwidth changes to a live aria2 daemon. Port changes are
         // launch-only and take effect the next time it starts.
@@ -924,34 +928,67 @@ actor DownloadEngine {
             Log.engine.error("Refusing to start a second job for \(download.filename, privacy: .public) — one is already running.")
             return
         }
-        let coord: any HTTPDownloadJob = DownloadCoordinator(
-            download: download,
-            session: session,
-            rateLimiter: rateLimiter,
-            maxAttemptsPerChunk: settings.maxRetriesPerChunk,
-            stallTimeout: stallTimeout,
-            autoSortByType: settings.autoSortByType,
-            linkProvider: linkProvider,
-            pinnedTransport: pinnedTransport,
-            bonding: settings.bonding,
-            appProxyConfigured: settings.proxyHost != nil,
-            onStateChange: { [weak self] updated in
-                await self?.handleStateChange(updated)
-            },
-            onSnapshot: { [weak self] snap in
-                await self?.handleSnapshot(snap)
-            },
-            onAuthRequired: { [weak self, host = download.url.host ?? ""] in
-                await self?.authHandler?(id, host)
-            },
-            onStalled: { [weak self] in
-                await self?.scheduleStallRetry(id)
-            }
-        )
+        let coord = makeJob(for: download)
         coordinators[id] = coord
         updateActivityState()
         Task {
             await coord.start()
+        }
+    }
+
+    private func makeJob(for download: Download) -> any HTTPDownloadJob {
+        let id = download.id
+        let onStateChange: @Sendable (Download) async -> Void = { [weak self] updated in
+            await self?.handleStateChange(updated)
+        }
+        let onSnapshot: @Sendable (DownloadSnapshot) async -> Void = { [weak self] snap in
+            await self?.handleSnapshot(snap)
+        }
+        let onAuthRequired: @Sendable () async -> Void = { [weak self, host = download.url.host ?? ""] in
+            await self?.authHandler?(id, host)
+        }
+        let onStalled: @Sendable () async -> Void = { [weak self] in
+            await self?.scheduleStallRetry(id)
+        }
+        // An injected URLSession means the caller controls the network; the
+        // Rust engine wouldn't go through it.
+        let engine = EngineRouter.choose(
+            preferred: ownsSession ? preferredEngine() : .swift,
+            download: download,
+            settings: settings,
+            systemProxyActive: BondingEligibility.systemProxyActive
+        )
+        switch engine {
+        case .rust:
+            log.info("Download \(id, privacy: .public) runs on the Rust engine \(RustEngine.version, privacy: .public)")
+            RustEngine.setRateLimit(bytesPerSecond: settings.globalSpeedLimitBytesPerSec.map(Int64.init))
+            return RustDownloadJob(
+                download: download,
+                maxAttemptsPerChunk: settings.maxRetriesPerChunk,
+                idleTimeout: TimeInterval(settings.requestTimeoutSeconds),
+                autoSortByType: settings.autoSortByType,
+                onStateChange: onStateChange,
+                onSnapshot: onSnapshot,
+                onAuthRequired: onAuthRequired,
+                onStalled: onStalled
+            )
+        case .swift:
+            return DownloadCoordinator(
+                download: download,
+                session: session,
+                rateLimiter: rateLimiter,
+                maxAttemptsPerChunk: settings.maxRetriesPerChunk,
+                stallTimeout: stallTimeout,
+                autoSortByType: settings.autoSortByType,
+                linkProvider: linkProvider,
+                pinnedTransport: pinnedTransport,
+                bonding: settings.bonding,
+                appProxyConfigured: settings.proxyHost != nil,
+                onStateChange: onStateChange,
+                onSnapshot: onSnapshot,
+                onAuthRequired: onAuthRequired,
+                onStalled: onStalled
+            )
         }
     }
 

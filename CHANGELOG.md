@@ -4,6 +4,9 @@ All notable changes to Macget. Format follows [Keep a Changelog](https://keepach
 
 ## [Unreleased]
 
+### Fixed
+- **Downloads no longer get stuck on servers that limit connections.** After a server refused a connection, MacGet could keep retrying on that same refused connection and never get through, even once the server had room.
+
 ## [1.7.0] — 2026-12-22
 
 Updates now come from MacGet's own website.

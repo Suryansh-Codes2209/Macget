@@ -79,6 +79,13 @@ struct ChunkWorker {
     /// URLSession path only: called with the local IP the connection used, so
     /// the coordinator can attribute default-link bytes to the right interface.
     var onLocalAddress: (@Sendable (String) -> Void)? = nil
+    /// URLSession path only: ask for the connection to be closed after this
+    /// request (`Connection: close`). Set on the attempt after a 429/503.
+    /// URLSession keeps a refused connection and hands it to the next request;
+    /// a server that refuses per connection then refuses it forever, even with
+    /// room for a new one. `URLSession.flush` and `reset` don't drop it. HTTP/2
+    /// and HTTP/3 ignore the header.
+    var closesConnection = false
     /// Called periodically with bytes flushed to disk for this chunk.
     let report: @Sendable (UUID, Int) async -> Void
 
@@ -116,6 +123,7 @@ struct ChunkWorker {
         if let pinned {
             try await streamPinned(route: pinned, request: req, expectedStart: requestStart, expectedEnd: requestEnd)
         } else {
+            if closesConnection { req.setValue("close", forHTTPHeaderField: "Connection") }
             try await stream(request: req, expectedStart: requestStart, expectedEnd: requestEnd, startingOffset: requestStart, unbounded: false)
         }
     }

@@ -25,7 +25,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpSocket;
 
 pub use crate::auth::Login;
-use crate::auth::Verdict;
+use crate::auth::{self, Verdict};
 
 /// Which HTTP versions to offer in ALPN.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,10 +138,15 @@ impl Proxy {
     /// What a 407 means: `Ok` to ask again, now signed. `sent`: the request's
     /// `Proxy-Authorization`. `offers`: the `Proxy-Authenticate` values.
     pub fn on_refused<'a>(&self, sent: Option<&HeaderValue>, offers: impl IntoIterator<Item = &'a str>) -> Result<(), ProxyRefused> {
-        let why = match self.login.as_ref().map(|l| l.on_refused(sent, offers)) {
-            Some(Verdict::Retry) => return Ok(()),
-            Some(Verdict::Refused) | None => Refusal::Password,
-            Some(Verdict::Unsupported) => Refusal::Scheme,
+        let why = match &self.login {
+            Some(login) => match login.on_refused(sent, offers) {
+                Verdict::Retry => return Ok(()),
+                Verdict::Refused => Refusal::Password,
+                Verdict::Unsupported => Refusal::Scheme,
+            },
+            None if auth::is_supported(offers) => Refusal::Password,
+            // Asking for a password wouldn't help.
+            None => Refusal::Scheme,
         };
         Err(ProxyRefused { host: self.host.clone(), port: self.port, why })
     }

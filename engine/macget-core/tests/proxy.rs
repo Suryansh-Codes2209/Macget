@@ -286,6 +286,15 @@ async fn a_proxy_that_wants_a_password_is_named() {
     }
 }
 
+/// So the app doesn't ask for a password that can't help.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proxy_that_only_speaks_ntlm_is_unsupported() {
+    for scheme in ["http", "https"] {
+        let (p, _) = locked(server(ServerConfig::default()).await, false, None, "NTLM").await;
+        assert_refused(run(spec(format!("{scheme}://{NAME}/gen/{SIZE}.bin"), p.clone()), &partial("ntlm-none")).await, FailureKind::Unsupported, &p);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn signs_in_to_the_proxy_once_it_asks() {
     let backend = server(ServerConfig { redirect_base: Some("http://other.invalid".into()), ..Default::default() }).await;

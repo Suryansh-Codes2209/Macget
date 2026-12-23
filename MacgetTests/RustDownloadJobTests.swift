@@ -753,6 +753,18 @@ final class RustDownloadJobTests: XCTestCase {
         await job.pause()
     }
 
+    func test_specCarriesASocksProxyAndNoLinks() async throws {
+        let session = ScriptedSession()
+        let job = job(download(), session, proxy: .socks(host: "socks.local", port: 1080, perAddress: true),
+                      links: StubLinkProvider([wifi, phone]))
+        await job.start()
+        try await eventually("a session") { session.spec != nil }
+        XCTAssertEqual(session.spec?.proxy, .init(kind: .socks5, host: "socks.local", port: 1080))
+        XCTAssertEqual(session.spec?.proxyPerOrigin, true)
+        XCTAssertNil(session.spec?.links)
+        await job.pause()
+    }
+
     /// Going ahead without a proxy the engine can't use would bypass it.
     func test_aProxyTheEngineCannotUseGoesToSwift() async throws {
         let session = ScriptedSession()

@@ -1,4 +1,4 @@
-//! Downloads through an HTTP proxy, checked against what the proxy saw.
+//! Downloads through an HTTP or SOCKS proxy, checked against what the proxy saw.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bench_server::{ProxyConfig, ServerConfig};
-use macget_core::session::{Credential, Event, FailureKind, Headers, LinkRef, Proxy, Route, Session, Spec};
+use macget_core::session::{Credential, Event, FailureKind, Headers, LinkRef, Proxy, ProxyKind, Route, Session, Spec};
 use sha2::Digest;
 
 const SIZE: u64 = 16 * 1024 * 1024 + 3;
@@ -31,7 +31,15 @@ async fn proxy(upstream: SocketAddr, wants_password: bool) -> (Proxy, Arc<Mutex<
     let cfg = ProxyConfig { upstream: Some(upstream), wants_password, ..Default::default() };
     let heads = cfg.heads.clone();
     tokio::spawn(bench_server::serve_proxy(l, cfg));
-    (Proxy { host: a.ip().to_string(), port: a.port() }, heads)
+    (Proxy { kind: ProxyKind::Http, host: a.ip().to_string(), port: a.port() }, heads)
+}
+
+async fn socks(upstream: Option<SocketAddr>, wants_password: bool) -> (Proxy, Arc<Mutex<Vec<String>>>) {
+    let (l, a) = listen().await;
+    let cfg = ProxyConfig { upstream, wants_password, socks: true, ..Default::default() };
+    let heads = cfg.heads.clone();
+    tokio::spawn(bench_server::serve_proxy(l, cfg));
+    (Proxy { kind: ProxyKind::Socks5, host: a.ip().to_string(), port: a.port() }, heads)
 }
 
 fn spec(url: String, proxy: Proxy) -> Spec {
@@ -165,7 +173,61 @@ async fn a_dead_proxy_fails_instead_of_connecting_directly() {
     let backend = server(cfg).await;
     let (l, dead) = listen().await;
     drop(l);
-    let ev = run(spec(format!("http://{backend}/gen/{SIZE}.bin"), Proxy { host: "127.0.0.1".into(), port: dead.port() }), &partial("dead")).await;
+    let ev = run(spec(format!("http://{backend}/gen/{SIZE}.bin"), Proxy { kind: ProxyKind::Http, host: "127.0.0.1".into(), port: dead.port() }), &partial("dead")).await;
     assert!(matches!(ev, Event::Failed { kind: FailureKind::Network, .. }), "{ev:?}");
     assert!(seen.lock().unwrap().is_empty());
+}
+
+/// A redirect to another server goes through the proxy as well, and the
+/// requests inside the tunnel are ordinary ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn socks_carries_everything_and_does_the_lookup() {
+    let cfg = ServerConfig { redirect_base: Some("http://other.invalid:8081".into()), ..Default::default() };
+    let (p, asked) = socks(Some(server(cfg).await), false).await;
+    let path = partial("socks");
+    assert_done(run(spec(format!("http://{NAME}/r/gen/{SIZE}.bin"), p), &path).await, &path);
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked[0], format!("{NAME}:80"));
+    assert!(asked.iter().skip(1).all(|a| a == "other.invalid:8081") && asked.len() > 2, "{asked:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn socks_takes_addresses_as_well_as_names() {
+    let backend = server(ServerConfig::default()).await;
+    let (p, asked) = socks(None, false).await;
+    let path = partial("socks-ip");
+    assert_done(run(spec(format!("http://{backend}/gen/{SIZE}.bin"), p), &path).await, &path);
+    assert_eq!(asked.lock().unwrap()[0], backend.to_string());
+    let (p, asked) = socks(Some(backend), false).await;
+    let path = partial("socks-ip6");
+    assert_done(run(spec(format!("http://[2001:db8::1]:99/gen/{SIZE}.bin"), p), &path).await, &path);
+    assert_eq!(asked.lock().unwrap()[0], "[2001:db8::1]:99");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn socks_that_wants_a_password_or_is_not_version_5_is_unsupported() {
+    let (p, _) = socks(None, true).await;
+    let ev = run(spec(format!("http://{NAME}/gen/{SIZE}.bin"), p), &partial("socks-auth")).await;
+    assert!(matches!(ev, Event::Failed { kind: FailureKind::Unsupported, http_status: Some(407), .. }), "{ev:?}");
+
+    // A web server answers the greeting with something else entirely.
+    let backend = server(ServerConfig::default()).await;
+    let p = Proxy { kind: ProxyKind::Socks5, host: "127.0.0.1".into(), port: backend.port() };
+    let ev = run(spec(format!("https://{NAME}/gen/{SIZE}.bin"), p), &partial("socks-not")).await;
+    assert!(matches!(ev, Event::Failed { kind: FailureKind::Unsupported | FailureKind::Network, .. }), "{ev:?}");
+}
+
+/// Nothing listens where the proxy is sent: the download fails, and is not
+/// tried without the proxy.
+#[tokio::test(flavor = "multi_thread")]
+async fn socks_that_cannot_reach_the_server_fails() {
+    let (l, closed) = listen().await;
+    drop(l);
+    let (p, asked) = socks(Some(closed), false).await;
+    let cfg = ServerConfig::default();
+    let seen = cfg.seen.clone();
+    let backend = server(cfg).await;
+    let ev = run(spec(format!("http://{backend}/gen/{SIZE}.bin"), p), &partial("socks-refused")).await;
+    assert!(matches!(ev, Event::Failed { kind: FailureKind::Network, .. }), "{ev:?}");
+    assert!(!asked.lock().unwrap().is_empty() && seen.lock().unwrap().is_empty());
 }

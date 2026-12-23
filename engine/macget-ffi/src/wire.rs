@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use macget_core::net::HttpMode;
-use macget_core::session::{CapReason, Credential, Event, FailureKind, Headers, LimitedBy, LinkRef, LinkStatus, PieceState, Proxy, Resume, Spec};
+use macget_core::session::{CapReason, Credential, Event, FailureKind, Headers, LimitedBy, LinkRef, LinkStatus, PieceState, Proxy, ProxyKind, Resume, Spec};
 use serde_json::{json, Map, Value};
 
 /// A command for a running session.
@@ -59,7 +59,7 @@ fn ms_field(o: &Map<String, Value>, k: &str) -> Result<Option<Duration>, String>
 /// The start spec:
 /// `{url, connections?, max_attempts?, user_agent?, headers?: [[name, value]],
 ///   credential?: {user, password}, links?: [{id, default?}],
-///   proxy?: {host, port}, proxy_per_origin?: bool, http?: "auto"|"1.1",
+///   proxy?: {host, port, kind?: "http"|"socks5"}, proxy_per_origin?: bool, http?: "auto"|"1.1",
 ///   stall_timeout_ms?, header_timeout_ms?, idle_timeout_ms?}`.
 pub fn spec_from_json(v: &Value) -> Result<Spec, String> {
     let o = v.as_object().ok_or("the spec must be an object")?;
@@ -98,7 +98,13 @@ pub fn spec_from_json(v: &Value) -> Result<Spec, String> {
     if let Some(p) = o.get("proxy").filter(|p| !p.is_null()) {
         let p = p.as_object().ok_or("`proxy` must be an object")?;
         let port = u64_field(p, "port")?.and_then(|n| u16::try_from(n).ok()).filter(|n| *n > 0);
+        let kind = match str_field(p, "kind")?.as_deref() {
+            None | Some("http") => ProxyKind::Http,
+            Some("socks5") => ProxyKind::Socks5,
+            Some(k) => return Err(format!("unknown proxy kind {k}")),
+        };
         s.route.proxy = Some(Proxy {
+            kind,
             host: str_field(p, "host")?.filter(|h| !h.is_empty()).ok_or("`proxy.host` is required")?,
             port: port.ok_or("`proxy.port` must be 1 to 65535")?,
         });

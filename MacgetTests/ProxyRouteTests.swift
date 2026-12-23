@@ -41,9 +41,15 @@ final class ProxyRouteTests: XCTestCase {
         XCTAssertEqual(route(URL(string: "https://files.internal.test/f")!, system: webProxies), .direct(perAddress: true))
     }
 
-    func test_socksAndScriptsAreLeftToURLSession() {
-        XCTAssertEqual(route(https, system: [kCFNetworkProxiesSOCKSEnable: 1, kCFNetworkProxiesSOCKSProxy: "socks.local",
-                                             kCFNetworkProxiesSOCKSPort: 1080]), .other)
+    func test_socks() {
+        let socks: [CFString: Any] = [kCFNetworkProxiesSOCKSEnable: 1, kCFNetworkProxiesSOCKSProxy: "socks.local",
+                                      kCFNetworkProxiesSOCKSPort: 1080]
+        for url in [http, https] {
+            XCTAssertEqual(route(url, system: socks), .socks(host: "socks.local", port: 1080, perAddress: true))
+        }
+    }
+
+    func test_scriptsAreLeftToURLSession() {
         XCTAssertEqual(route(https, system: [kCFNetworkProxiesProxyAutoConfigEnable: 1,
                                              kCFNetworkProxiesProxyAutoConfigURLString: "http://wpad.local/p.pac"]), .other)
     }

@@ -509,14 +509,18 @@ fn proxy_auth() -> Fail {
     Fail::new(FailureKind::Unsupported, net::ProxyAuthRequired.to_string(), Some(407))
 }
 
-/// Trying again can't help: a bad certificate, or a proxy that wants a password.
+/// Trying again can't help: a bad certificate, or a proxy that wants a password
+/// or speaks another protocol.
 fn is_final_connect_error(e: &anyhow::Error) -> bool {
-    request::is_certificate_error(e) || e.is::<net::ProxyAuthRequired>()
+    request::is_certificate_error(e) || e.is::<net::ProxyAuthRequired>() || e.is::<net::ProxyNotUnderstood>()
 }
 
 fn connect_fail(what: &str, e: anyhow::Error) -> Fail {
     if e.is::<net::ProxyAuthRequired>() {
         return proxy_auth();
+    }
+    if e.is::<net::ProxyNotUnderstood>() {
+        return Fail::new(FailureKind::Unsupported, net::ProxyNotUnderstood.to_string(), None);
     }
     let kind = if request::is_certificate_error(&e) { FailureKind::TlsCertificate } else { FailureKind::Network };
     Fail::new(kind, format!("{what}: {e:#}"), None)
@@ -559,7 +563,7 @@ fn probe_status(t: &Target, policy: &Policy, st: StatusCode, h: &hyper::HeaderMa
             Challenge::AuthRequired => Err(Fail::status(401)),
         };
     }
-    if st == StatusCode::PROXY_AUTHENTICATION_REQUIRED && t.route.proxy.is_some() {
+    if st == StatusCode::PROXY_AUTHENTICATION_REQUIRED && t.needs_absolute_form() {
         return Err(proxy_auth());
     }
     Err(Fail { retry_after: retry_after(h), ..Fail::status(st.as_u16()) })
@@ -598,6 +602,9 @@ async fn probe_hop(t: &Target, addrs: &[SocketAddr], link: &Link, pool: &Pool, p
             return Ok(Hop::Done(ProbeResult::from_headers(&h, total, ranges)));
         }
         Ok((st, h)) if status_is_redirect(st) || st == StatusCode::UNAUTHORIZED => return probe_status(t, policy, st, &h),
+        // The proxy's answer, which a GET won't change. Proxies often close
+        // the connection after it, and the GET would then report that instead.
+        Ok((st, h)) if st == StatusCode::PROXY_AUTHENTICATION_REQUIRED && t.needs_absolute_form() => return probe_status(t, policy, st, &h),
         Ok((st, _)) => debug(format_args!("probe: HEAD returned {st}, trying a ranged GET")),
         Err(e) if is_final_connect_error(&e) => return Err(connect_fail("probe", e)),
         Err(e) => debug(format_args!("probe: HEAD failed ({e:#}), trying a ranged GET")),
@@ -885,7 +892,7 @@ async fn exchange(ctx: &Ctx, target: &Target, link: &LinkState, sender: &mut Sen
     if !ok {
         // isTerminalHTTPStatus + auth; 429/503 and everything else retry.
         return Err(match st {
-            407 if target.route.proxy.is_some() => Fatal(proxy_auth()),
+            407 if target.needs_absolute_form() => Fatal(proxy_auth()),
             401 | 403 | 404 | 407 | 410 | 451 => Fatal(Fail::status(st)),
             429 | 503 => Throttled { status: st, retry_after: retry_after(resp.headers()) },
             // Over an extra link any other refusal is about the link.

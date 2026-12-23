@@ -511,15 +511,18 @@ mod tests {
 }
 
 /// A plain HTTP proxy for tests: tunnels `CONNECT`, and passes on requests
-/// that carry a whole URL.
+/// that carry a whole URL. Or a SOCKS 5 proxy.
 #[derive(Debug, Clone, Default)]
 pub struct ProxyConfig {
     /// Connect here whatever name was asked for, so tests can use names that
     /// don't resolve.
     pub upstream: Option<std::net::SocketAddr>,
-    /// Answer 407 to everything.
+    /// Answer 407 to everything (SOCKS: accept no way to sign in).
     pub wants_password: bool,
-    /// The head of the first request on every connection.
+    /// Speak SOCKS 5 instead of HTTP.
+    pub socks: bool,
+    /// The head of the first request on every connection; for SOCKS, the
+    /// `host:port` asked for.
     pub heads: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
@@ -528,9 +531,45 @@ pub async fn serve_proxy(listener: TcpListener, cfg: ProxyConfig) -> anyhow::Res
         let (client, _) = listener.accept().await?;
         let cfg = cfg.clone();
         tokio::spawn(async move {
-            let _ = proxy_connection(client, cfg).await;
+            let _ = if cfg.socks { socks_connection(client, cfg).await } else { proxy_connection(client, cfg).await };
         });
     }
+}
+
+async fn socks_connection(mut client: tokio::net::TcpStream, cfg: ProxyConfig) -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (version, methods) = (client.read_u8().await?, client.read_u8().await?);
+    let mut offered = vec![0u8; methods as usize];
+    client.read_exact(&mut offered).await?;
+    if version != 5 || cfg.wants_password || !offered.contains(&0) {
+        client.write_all(&[5, 0xff]).await?;
+        return Ok(());
+    }
+    client.write_all(&[5, 0]).await?;
+    let mut ask = [0u8; 4];
+    client.read_exact(&mut ask).await?;
+    let host = match ask[3] {
+        1 => std::net::Ipv4Addr::from(client.read_u32().await?).to_string(),
+        4 => format!("[{}]", std::net::Ipv6Addr::from(client.read_u128().await?)),
+        _ => {
+            let mut name = vec![0u8; client.read_u8().await? as usize];
+            client.read_exact(&mut name).await?;
+            String::from_utf8(name)?
+        }
+    };
+    let to = format!("{host}:{}", client.read_u16().await?);
+    cfg.heads.lock().unwrap().push(to.clone());
+    let server = match cfg.upstream {
+        Some(a) => tokio::net::TcpStream::connect(a).await,
+        None => tokio::net::TcpStream::connect(&to).await,
+    };
+    let Ok(mut server) = server else {
+        client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+        return Ok(());
+    };
+    client.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80]).await?;
+    tokio::io::copy_bidirectional(&mut client, &mut server).await?;
+    Ok(())
 }
 
 async fn proxy_connection(mut client: tokio::net::TcpStream, cfg: ProxyConfig) -> anyhow::Result<()> {

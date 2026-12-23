@@ -107,10 +107,19 @@ impl Link {
     }
 }
 
-/// An HTTP proxy, spoken to in plain text: `CONNECT` for https, the whole URL
-/// on the request line for http.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProxyKind {
+    /// Spoken to in plain text: `CONNECT` for https, the whole URL on the
+    /// request line for http.
+    #[default]
+    Http,
+    /// SOCKS version 5 (RFC 1928). Everything goes through a tunnel.
+    Socks5,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Proxy {
+    pub kind: ProxyKind,
     pub host: String,
     pub port: u16,
 }
@@ -126,7 +135,19 @@ pub struct Route {
     pub per_origin: bool,
 }
 
-/// The proxy wants a password (407), which the engine doesn't have.
+/// The proxy speaks something else, such as SOCKS 4.
+#[derive(Debug)]
+pub struct ProxyNotUnderstood;
+
+impl std::fmt::Display for ProxyNotUnderstood {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the proxy doesn't speak SOCKS 5")
+    }
+}
+
+impl std::error::Error for ProxyNotUnderstood {}
+
+/// The proxy wants a password, which the engine doesn't have.
 #[derive(Debug)]
 pub struct ProxyAuthRequired;
 
@@ -166,9 +187,9 @@ impl Target {
     }
 
     /// Requests go to a proxy that reads them, so they need the whole URL.
-    /// (An https request is inside a tunnel the proxy can't read.)
+    /// (Not inside a tunnel: https, or anything through SOCKS.)
     pub fn needs_absolute_form(&self) -> bool {
-        self.route.proxy.is_some() && !self.tls
+        self.route.proxy.as_ref().is_some_and(|p| p.kind == ProxyKind::Http) && !self.tls
     }
 
     /// `Host` header value.
@@ -295,7 +316,7 @@ pub async fn connect_any(addrs: &[SocketAddr], link: &Link) -> anyhow::Result<to
     }
 }
 
-/// Asks the proxy on `tcp` for a tunnel to `target`. Sends nothing about the
+/// Asks an HTTP proxy on `tcp` for a tunnel to `target`. Sends nothing about the
 /// download but the server's name and port.
 async fn open_tunnel(tcp: &mut tokio::net::TcpStream, target: &Target) -> anyhow::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -320,17 +341,78 @@ async fn open_tunnel(tcp: &mut tokio::net::TcpStream, target: &Target) -> anyhow
     }
 }
 
+/// Asks a SOCKS 5 proxy on `tcp` for a tunnel to `target`. The proxy looks the
+/// name up.
+async fn open_socks5(tcp: &mut tokio::net::TcpStream, target: &Target) -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // Version 5, one way to sign in: none.
+    tcp.write_all(&[5, 1, 0]).await?;
+    let mut chosen = [0u8; 2];
+    tcp.read_exact(&mut chosen).await.context("proxy: closed during the SOCKS greeting")?;
+    match chosen {
+        [5, 0] => {}
+        [5, _] => return Err(ProxyAuthRequired.into()),
+        _ => return Err(ProxyNotUnderstood.into()),
+    }
+    let mut ask = vec![5, 1, 0]; // connect
+    match target.host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            ask.push(1);
+            ask.extend(ip.octets());
+        }
+        Ok(std::net::IpAddr::V6(ip)) => {
+            ask.push(4);
+            ask.extend(ip.octets());
+        }
+        Err(_) => {
+            ask.push(3);
+            ask.push(u8::try_from(target.host.len()).context("the server's name is too long for SOCKS")?);
+            ask.extend(target.host.as_bytes());
+        }
+    }
+    ask.extend(target.port.to_be_bytes());
+    tcp.write_all(&ask).await?;
+    let mut answer = [0u8; 4];
+    tcp.read_exact(&mut answer).await.context("proxy: closed before opening the tunnel")?;
+    if answer[0] != 5 {
+        return Err(ProxyNotUnderstood.into());
+    }
+    if answer[1] != 0 {
+        let why = match answer[1] {
+            2 => "not allowed",
+            3 => "network unreachable",
+            4 => "host unreachable",
+            5 => "connection refused",
+            6 => "timed out",
+            _ => "failed",
+        };
+        bail!("proxy: SOCKS answered {} ({why})", answer[1]);
+    }
+    // The address it connected from, which says nothing useful. Whatever
+    // follows belongs to the tunnel.
+    let len = match answer[3] {
+        1 => 4,
+        4 => 16,
+        3 => tcp.read_u8().await? as usize,
+        t => bail!("proxy: unknown SOCKS address type {t}"),
+    };
+    tcp.read_exact(&mut vec![0u8; len + 2]).await?;
+    Ok(())
+}
+
 /// Opens a connection over `link` (HTTP/2 when ALPN says so) and spawns its driver task.
 pub async fn connect(target: &Target, addrs: &[SocketAddr], link: &Link, mode: HttpMode) -> anyhow::Result<Conn> {
     let mut tcp = connect_any(addrs, link).await?;
+    match target.route.proxy.as_ref().map(|p| p.kind) {
+        Some(ProxyKind::Socks5) => open_socks5(&mut tcp, target).await?,
+        Some(ProxyKind::Http) if target.tls => open_tunnel(&mut tcp, target).await?,
+        _ => {}
+    }
     if !target.tls {
         if mode == HttpMode::H2Plain {
             return handshake_h2(tcp).await;
         }
         return handshake_h1(tcp).await;
-    }
-    if target.route.proxy.is_some() {
-        open_tunnel(&mut tcp, target).await?;
     }
     let connector = tokio_rustls::TlsConnector::from(tls_config(mode)?);
     let name = rustls::pki_types::ServerName::try_from(target.host.clone())?;

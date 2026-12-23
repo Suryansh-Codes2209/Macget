@@ -28,7 +28,8 @@ final class EngineRouterTests: XCTestCase {
         XCTAssertEqual(choose(url: "HTTPS://example.com/f.bin"), .rust)
     }
 
-    func test_httpProxiesRunOnRust() {
+    func test_httpAndSocksProxiesRunOnRust() {
+        XCTAssertEqual(choose(proxy: .socks(host: "proxy.local", port: 1080, perAddress: true)), .rust)
         XCTAssertEqual(choose(proxy: .http(host: "proxy.local", port: 8080, perAddress: false)), .rust)
         XCTAssertEqual(choose(proxy: .direct(perAddress: true)), .rust)
     }

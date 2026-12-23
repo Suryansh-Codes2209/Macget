@@ -116,6 +116,7 @@ A Rust workspace the app links as a static library (`docs/plans/2026-12-22-rust-
 - `DownloadFiles` holds the steps on disk around a transfer.
 - `EngineRun` describes a run (engine version, protocol, failure kind); it feeds the "Engine:" line of Copy diagnostics and `EngineStatsLog`, which appends one line per finished or failed HTTP download to `engine-stats.jsonl` in Application Support/Macget (capped at 1 MB, never sent anywhere). It must never hold URLs, hosts or file names. Only `AppEnvironment` passes a log, so tests don't write to the user's file.
 - `RustEngineError` turns failure kinds into the wording `StatusCopy` matches on.
+- **Torrents, in progress** (`macget-torrent`, plan in `docs/plans/2026-12-23-rust-torrents-and-video.md`): will replace aria2; the app does not use it yet. It uses our copy of librqbit in `engine/vendor/`; keep changes there small and listed in its README.
 - The message format is pinned by `engine/macget-ffi/fixtures/`, which both the Rust and Swift tests check. Change `wire.rs`, the fixtures and the Swift types together.
 - Tests must not read files from the checkout at run time: the test host is the app, so macOS shows a folder-access prompt when the repo is in Documents, and the run hangs until someone answers. Bundle fixtures into the test target.
 

@@ -486,6 +486,9 @@ pub struct SessionOptions {
     /// Override the client name and version used in User-Agent headers and
     /// peer extended handshakes. Defaults to "rqbit X.Y.Z".
     pub client_name_and_version: Option<String>,
+
+    /// Encrypted peer connections, in both directions (added by MacGet).
+    pub encryption: crate::EncryptionMode,
 }
 
 impl Default for SessionOptions {
@@ -514,6 +517,7 @@ impl Default for SessionOptions {
             disable_local_service_discovery: false,
             ipv4_only: false,
             client_name_and_version: None,
+            encryption: Default::default(),
         }
     }
 }
@@ -738,6 +742,7 @@ impl Session {
                     utp_socket: listen_result.as_ref().and_then(|l| l.utp_socket.clone()),
                     bind_device: bind_device.clone(),
                     ipv4_only: opts.ipv4_only,
+                    encryption: opts.encryption,
                 })
                 .await
                 .context("error creating stream connector")?,
@@ -912,7 +917,7 @@ impl Session {
         self: Arc<Self>,
         addr: SocketAddr,
         kind: ConnectionKind,
-        mut reader: BoxAsyncReadVectored,
+        reader: BoxAsyncReadVectored,
         writer: BoxAsyncWrite,
     ) -> anyhow::Result<(Arc<TorrentStateLive>, CheckedIncomingConnection)> {
         let rwtimeout = self
@@ -935,6 +940,18 @@ impl Session {
                 .fetch_add(1, Ordering::Relaxed);
             bail!("Incoming ip {incoming_ip} is not in allowlist");
         }
+
+        let find_torrent = |matches: &dyn Fn(&Id20) -> bool| {
+            let db = self.db.read();
+            db.torrents.values().map(|t| t.info_hash()).find(|h| matches(h))
+        };
+        let (mut reader, writer) = tokio::time::timeout(
+            rwtimeout,
+            crate::mse::accept(reader, writer, self.connector.encryption(), find_torrent),
+        )
+        .await
+        .context("timeout in the encrypted handshake")?
+        .context("error in the encrypted handshake")?;
 
         let mut read_buf = ReadBuf::new();
         let h = read_buf
@@ -1574,7 +1591,7 @@ impl Session {
                 "private trackers are not fully implemented, so using only the first tracker"
             );
             trackers.truncate(1);
-        } else if !self.disable_trackers {
+        } else if !is_private && !self.disable_trackers {
             trackers.extend(self.trackers.iter().cloned());
         }
 

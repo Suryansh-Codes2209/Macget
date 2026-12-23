@@ -7,7 +7,7 @@ use serde::Serialize;
 use tracing::debug;
 
 use crate::{
-    Error, PeerConnectionOptions, Result,
+    EncryptionMode, Error, PeerConnectionOptions, Result,
     type_aliases::{BoxAsyncReadVectored, BoxAsyncWrite},
     vectored_traits::AsyncReadVectoredIntoCompat,
 };
@@ -65,6 +65,7 @@ pub(crate) struct StreamConnectorArgs {
     pub utp_socket: Option<Arc<UtpSocketUdp>>,
     pub bind_device: Option<BindDevice>,
     pub ipv4_only: bool,
+    pub encryption: EncryptionMode,
 }
 
 impl SocksProxyConfig {
@@ -135,6 +136,7 @@ pub(crate) struct StreamConnector {
     utp_socket: Option<Arc<librqbit_utp::UtpSocketUdp>>,
     stats: ConnectStatsAtomic,
     ipv4_only: bool,
+    encryption: EncryptionMode,
 }
 
 impl StreamConnector {
@@ -160,6 +162,7 @@ impl StreamConnector {
             bind_device: config.bind_device,
             stats: Default::default(),
             ipv4_only: config.ipv4_only,
+            encryption: config.encryption,
         })
     }
 
@@ -203,6 +206,10 @@ impl StreamConnector {
             ),
         )
         .await
+    }
+
+    pub fn encryption(&self) -> EncryptionMode {
+        self.encryption
     }
 
     pub fn stats(&self) -> &ConnectStatsAtomic {

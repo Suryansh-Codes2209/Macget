@@ -15,7 +15,8 @@ Date: 2026-12-23. Status: plan. Starts after the Swift HTTP engine is removed.
 | `kill -9` mid-download, then resume | Existing data re-checked in 0.8 s, finished, checksum right |
 | Debian torrent, real network, no incoming connections | About 10 MB/s, 80 peers (stopped after 40 s, not completed) |
 | Same torrent as a magnet link, DHT only | Details found in under 3 s |
-| Seeder that only accepts encrypted connections | **librqbit gets nothing**; aria2 downloads it |
+| Seeder that only accepts encrypted connections | librqbit as published gets nothing; aria2 downloads it. **With our change it works**, in both directions with aria2 |
+| Debian torrent, encrypted peers only | Same speed once running (about 10 MB/s), but up to 15 s slower to start |
 | YouTube 1080p stream (282 MB, open licence), our engine | Same file as yt-dlp's, 24 s; yt-dlp took about the same without its look-up |
 | yt-dlp 2026.06.09, the bundled version | **HTTP 403 on 3 of 3 YouTube videos**; 2026.12.12 works on all 3 |
 
@@ -25,10 +26,10 @@ There is no fair speed comparison with aria2 yet: it found no peers in the bare 
 
 | Gap | Plan |
 |---|---|
-| Encrypted connections (upstream issue 617, open). MacGet has a setting to require them, and aria2 reaches encrypted-only peers even with it off | Add the handshake to a pinned copy of the library and offer it upstream. Needed before aria2 goes |
+| Encrypted connections (upstream issue 617, open). MacGet has a setting to require them, and aria2 reaches encrypted-only peers even with it off | **Done** in our copy, `engine/vendor/librqbit` (see `engine/vendor/README.md`). Could be offered upstream |
 | Seeding limits (ratio, time) | The engine watches the upload count and stops the torrent |
-| Private torrents use only their first tracker | Fix in the same copy |
-| Session-wide trackers are added to a private torrent that has one tracker | Never set session trackers. Add public ones per torrent, only once it is known not to be private |
+| Private torrents use only their first tracker, even if it is down | Try the others in turn, in our copy. Never several at once: private trackers forbid it |
+| Session-wide trackers are added to a private torrent that has one tracker | **Fixed** in our copy, and MacGet sets none. Add public ones per torrent, only once it is known not to be private |
 | Torrents over several links at once (one interface per session) | Drop `bondTorrents`. It was off by default and never verified on hardware |
 | Web seeds | Not supported. Accept for now |
 | NAT-PMP port mapping (it has UPnP only) | Keep `PortMapper` and pass the mapped port as `announce_port` |
@@ -44,7 +45,7 @@ There is no fair speed comparison with aria2 yet: it found no peers in the bare 
 
 1. **T1** `macget-torrent` crate: add, progress, pause, resume, remove, limits. Tests against a local seeder, no live network.
 2. **T2** Messages through `macget-ffi`, with fixtures.
-3. **T3** Encrypted connections and all trackers for private torrents, in the pinned copy.
+3. **T3** Encrypted connections (done first, with the start of the crate); fallback trackers for private torrents.
 4. **T4** `TorrentJob` runs on it. Existing aria2 downloads carry on by re-checking their data **(to be tested: aria2 preallocates files)**.
 5. **T5** Remove aria2: daemon, RPC, Homebrew installer, `nettop` attribution, bonding for torrents.
 6. **V1** yt-dlp keeps itself up to date (official release, checksum verified, in Application Support, where `MediaToolLocator` already looks first). A bundled copy goes stale within months.
@@ -53,6 +54,6 @@ There is no fair speed comparison with aria2 yet: it found no peers in the bare 
 ## To measure
 
 - App size: the spike program is 11 MB; the increase in the linked app is unknown.
-- Build: librqbit brings `aws-lc-sys` (C code) next to our `ring`. Check that a clean Mac and CI can build it.
+- Build: our copy avoids `aws-lc-sys` (C code). Check that a clean Mac and CI can build the rest.
 - Licences of all new dependencies.
 - Speed against aria2 on the same real torrent.

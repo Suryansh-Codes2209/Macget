@@ -53,9 +53,9 @@ postgres = [
 ]
 prometheus = ["metrics-exporter-prometheus"]
 rust-tls = [
-    "reqwest/rustls",
-    "sha1w/sha1-ring",
-    "librqbit-core/sha1-ring",
+    "reqwest/rustls-no-provider",
+    "sha1w/sha1-crypto-hash",
+    "librqbit-core/sha1-crypto-hash",
 ]
 storage_examples = []
 storage_middleware = ["lru"]
@@ -208,6 +208,9 @@ features = ["uio"]
 [dependencies.notify]
 version = "8"
 optional = true
+
+[dependencies.num-bigint]
+version = "0.4"
 
 [dependencies.parking_lot]
 version = "0.12"

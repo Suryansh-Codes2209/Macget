@@ -562,21 +562,23 @@ fn status_is_redirect(st: StatusCode) -> bool {
     matches!(st.as_u16(), 301 | 302 | 303 | 307 | 308)
 }
 
-/// Follows `Location`, refusing https → http (the Swift pinned path does).
-fn follow(from: &Target, h: &hyper::HeaderMap) -> Result<Target, Fail> {
+/// Follows `Location`. From https to http too, as some mirrors ask: that is
+/// another origin, so no password or cookie goes along. `pinned`: not on an
+/// extra link, which the download can do without.
+fn follow(from: &Target, h: &hyper::HeaderMap, pinned: bool) -> Result<Target, Fail> {
     let loc = header_str(h, header::LOCATION).ok_or_else(|| Fail::new(FailureKind::HttpStatus, "redirect without Location", None))?;
     let to = request::redirect_target(from, &loc).map_err(|e| Fail::new(FailureKind::BadUrl, format!("redirect: {e:#}"), None))?;
-    if from.tls && !to.tls {
-        return Err(Fail::new(FailureKind::Unsupported, "redirect from https to http", None));
+    if pinned && from.tls && !to.tls {
+        return Err(Fail::new(FailureKind::Unsupported, "redirect from https to http on an extra link", None));
     }
     Ok(to)
 }
 
 /// Classifies a non-success probe status (`Ok(Hop::Again)` to retry).
 /// `sent`: the request's headers.
-fn probe_status(t: &Target, policy: &Policy, sent: &hyper::HeaderMap, st: StatusCode, h: &hyper::HeaderMap) -> Result<Hop, Fail> {
+fn probe_status(t: &Target, link: &Link, policy: &Policy, sent: &hyper::HeaderMap, st: StatusCode, h: &hyper::HeaderMap) -> Result<Hop, Fail> {
     if status_is_redirect(st) {
-        return follow(t, h).map(Hop::Redirect);
+        return follow(t, h, link.is_pinned()).map(Hop::Redirect);
     }
     if st == StatusCode::UNAUTHORIZED {
         return match policy.on_unauthorized(t, sent.get(header::AUTHORIZATION), h) {
@@ -629,9 +631,9 @@ async fn probe_hop(t: &Target, others: bool, addrs: &[SocketAddr], link: &Link, 
             let ranges = header_str(&h, header::ACCEPT_RANGES).map(|v| v.eq_ignore_ascii_case("bytes")).unwrap_or(false);
             return Ok(Hop::Done(ProbeResult::from_headers(&h, total, ranges)));
         }
-        Ok((st, h, sent)) if status_is_redirect(st) || st == StatusCode::UNAUTHORIZED => return probe_status(t, policy, &sent, st, &h),
+        Ok((st, h, sent)) if status_is_redirect(st) || st == StatusCode::UNAUTHORIZED => return probe_status(t, link, policy, &sent, st, &h),
         // The proxy's answer, which a GET won't change.
-        Ok((st, h, sent)) if st == StatusCode::PROXY_AUTHENTICATION_REQUIRED && t.needs_absolute_form() => return probe_status(t, policy, &sent, st, &h),
+        Ok((st, h, sent)) if st == StatusCode::PROXY_AUTHENTICATION_REQUIRED && t.needs_absolute_form() => return probe_status(t, link, policy, &sent, st, &h),
         Ok((st, _, _)) => debug(format_args!("probe: HEAD returned {st}, trying a ranged GET")),
         Err(e) if is_final_connect_error(&e) || (others && e.is::<net::NotReached>()) => return Err(connect_fail("probe", e)),
         Err(e) => debug(format_args!("probe: HEAD failed ({e:#}), trying a ranged GET")),
@@ -660,7 +662,7 @@ async fn probe_hop(t: &Target, others: bool, addrs: &[SocketAddr], link: &Link, 
         let total = header_str(&h, header::CONTENT_LENGTH).and_then(|v| v.parse().ok());
         Ok(Hop::Done(ProbeResult::from_headers(&h, total, false)))
     } else {
-        probe_status(t, policy, &sent, st, &h)
+        probe_status(t, link, policy, &sent, st, &h)
     }
 }
 
@@ -2266,13 +2268,15 @@ mod tests {
     }
 
     #[test]
-    fn redirects_never_downgrade_https() {
+    fn only_the_default_link_follows_https_to_http() {
         let from = Target::parse("https://a.example/f").unwrap();
-        let err = follow(&from, &loc("http://a.example/f")).unwrap_err();
+        let err = follow(&from, &loc("http://a.example/f"), true).unwrap_err();
         assert_eq!(err.kind, FailureKind::Unsupported);
-        assert!(follow(&from, &loc("https://b.example/g")).is_ok());
+        let to = follow(&from, &loc("http://a.example/f"), false).unwrap();
+        assert!(!to.tls && request::Origin::of(&to) != request::Origin::of(&from), "another origin gets no password");
+        assert!(follow(&from, &loc("https://b.example/g"), true).is_ok());
         let plain = Target::parse("http://a.example/f").unwrap();
-        assert!(follow(&plain, &loc("https://a.example/f")).is_ok(), "upgrades are fine");
-        assert_eq!(follow(&from, &hyper::HeaderMap::new()).unwrap_err().kind, FailureKind::HttpStatus);
+        assert!(follow(&plain, &loc("https://a.example/f"), true).is_ok(), "upgrades are fine");
+        assert_eq!(follow(&from, &hyper::HeaderMap::new(), false).unwrap_err().kind, FailureKind::HttpStatus);
     }
 }

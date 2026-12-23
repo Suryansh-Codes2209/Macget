@@ -1,8 +1,7 @@
 //! What goes on every request of one download: the caller's headers, the
 //! user agent, the sign-in and cookies, and the rules for when they
-//! may cross to another origin. Mirrors the Swift pinned transport's rules
-//! (`ChunkWorker.swift`): `Authorization` and `Cookie` go only to the origin
-//! the download started at, and https never downgrades to http.
+//! may cross to another origin: `Authorization` and `Cookie` go only to the
+//! one the download started at. The same host over http is another origin.
 //!
 //! Nothing here logs a header value.
 

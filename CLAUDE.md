@@ -71,7 +71,7 @@ The download engine is the heart of the app. Everything else is glue around it.
 
 `AppEnvironment` (`Macget/App/AppEnvironment.swift`) is the DI container. It owns:
 
-- `DownloadStore` — actor; persists the queue as `~/Library/Application Support/Macget/queue.json`. It loads the file once and keeps the queue in memory; upserts mutate memory and only the file write is debounced 500ms (re-reading the file per upsert lost updates inside the window). `flushIfNeeded()` is called explicitly at app shutdown.
+- `DownloadStore` — actor; persists the queue as `~/Library/Application Support/Macget/queue.json`. It loads the file once and keeps the queue in memory; upserts mutate memory and only the file write is debounced 500ms, and a failed one (full disk) is repeated every 5 s until it works (re-reading the file per upsert lost updates inside the window). `flushIfNeeded()` is called explicitly at app shutdown.
 - `DownloadEngine` — top-level actor; owns all `Download` models and an `AsyncStream<EngineEvent>` that the UI subscribes to.
 - `UpdaterController` — Sparkle wrapper, gated by `#if canImport(Sparkle)` so the app still builds before the SPM dep is added.
 - `ClipboardWatcher` — `@MainActor`; polls `NSPasteboard.general` 1Hz, fires a callback when a new http(s) URL appears.

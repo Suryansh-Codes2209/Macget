@@ -15,7 +15,11 @@ actor DownloadStore {
     /// inside the 500 ms window lost the first one.
     private var cache: [Download]?
 
-    init(fileURL: URL? = nil) {
+    /// Wait before a failed write is tried again.
+    private let retryDelay: Duration
+
+    init(fileURL: URL? = nil, retryDelay: Duration = .seconds(5)) {
+        self.retryDelay = retryDelay
         if let fileURL {
             self.fileURL = fileURL
         } else {
@@ -107,7 +111,8 @@ actor DownloadStore {
         await flushIfNeeded()
     }
 
-    /// Write any pending state immediately (used at app shutdown).
+    /// Write any pending state immediately (used at app shutdown). A failed
+    /// write, such as on a full disk, stays pending and is tried again.
     func flushIfNeeded() async {
         guard let pending = pendingWrite else { return }
         pendingWrite = nil
@@ -125,6 +130,12 @@ actor DownloadStore {
             try data.write(to: fileURL, options: .atomic)
         } catch {
             log.error("Failed to write queue.json: \(error.localizedDescription)")
+            pendingWrite = pending
+            debounceTask?.cancel()
+            debounceTask = Task { [weak self, retryDelay] in
+                do { try await Task.sleep(for: retryDelay) } catch { return }
+                await self?.flushIfNeeded()
+            }
         }
     }
 }

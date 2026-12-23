@@ -18,6 +18,7 @@ All notable changes to Macget. Format follows [Keep a Changelog](https://keepach
 
 ### Fixed
 - **A video could stay on "Downloading" forever** although it had finished.
+- **Your download list is saved even after the disk was full.** MacGet now tries again until it works, instead of waiting for the next change.
 - **Pausing a video no longer shows it as failed.**
 - **Servers that limit how often MacGet may ask.** A few refusals could leave a download on a single connection until the end. MacGet now keeps the connections it has, waits as long as the server says, and then tries for more.
 - **Adding the same file twice is safe.** Both downloads used one hidden file, so removing one of them destroyed the other.

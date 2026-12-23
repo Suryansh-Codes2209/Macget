@@ -69,8 +69,7 @@ actor MediaToolInstaller {
         let unzip = Process()
         unzip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
         unzip.arguments = ["-o", "-q", tmpZip.path, "-d", work.path]
-        try unzip.run()
-        unzip.waitUntilExit()
+        try await RunningProcess(unzip).ended()
         guard unzip.terminationStatus == 0 else { throw InstallError.unzipFailed(unzip.terminationStatus) }
 
         let extracted = work.appendingPathComponent("deno")
@@ -81,16 +80,15 @@ actor MediaToolInstaller {
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dest.path)
         // Deno's release is notarized; clearing quarantine avoids a Gatekeeper prompt
         // when we exec it via Process.
-        stripQuarantine(dest)
+        await stripQuarantine(dest)
         return dest
     }
 
-    private static func stripQuarantine(_ url: URL) {
+    private static func stripQuarantine(_ url: URL) async {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
         p.arguments = ["-dr", "com.apple.quarantine", url.path]
         p.standardError = FileHandle.nullDevice
-        try? p.run()
-        p.waitUntilExit()
+        try? await RunningProcess(p).ended()
     }
 }

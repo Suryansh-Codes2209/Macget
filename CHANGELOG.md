@@ -14,8 +14,10 @@ All notable changes to Macget. Format follows [Keep a Changelog](https://keepach
 - **A torrent never replaces a file you already have.** If a file with the same name is in the folder, MacGet stops and tells you.
 
 - **Video downloads keep working when sites change.** MacGet now gets newer versions of yt-dlp, the tool that finds the videos, from its official page, at most once a day and only if you download videos. If a video fails and there is a newer version, MacGet tries again with it. You can turn this off in Settings.
+- **Videos download on MacGet's own engine.** Most videos now pause and carry on where they stopped, also after a restart, and follow your speed limit and combined connections. Live videos and sites that send video in small pieces still work as before.
 
 ### Fixed
+- **A video could stay on "Downloading" forever** although it had finished.
 - **Pausing a video no longer shows it as failed.**
 - **Servers that limit how often MacGet may ask.** A few refusals could leave a download on a single connection until the end. MacGet now keeps the connections it has, waits as long as the server says, and then tries for more.
 - **Adding the same file twice is safe.** Both downloads used one hidden file, so removing one of them destroyed the other.

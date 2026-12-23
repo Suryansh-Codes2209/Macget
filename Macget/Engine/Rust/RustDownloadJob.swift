@@ -203,6 +203,18 @@ actor RustDownloadJob {
 
     func engineRun() -> EngineRun { run }
 
+    /// The record to save while running, once what it claims is on the disk.
+    /// Nil when there is nothing new beyond `bytes`, or nothing to keep.
+    func flushedRecord(newerThan bytes: Int64) async -> Download? {
+        let record = download
+        // Without Range support a resume starts over, so there's nothing to keep.
+        guard record.status == .downloading, record.supportsRange, record.totalBytes != nil,
+              record.bytesDownloaded > bytes, await DownloadFiles.flushPartial(record) else { return nil }
+        // Started over while flushing (the file changed on the server): the
+        // record describes a partial that is gone. New pieces have new ids.
+        return Set(record.chunks.map(\.id)).isSubset(of: download.chunks.map(\.id)) ? record : nil
+    }
+
     /// Live per-piece state for the inspector's segment map.
     func inspectionSnapshot() -> DownloadInspection {
         let active = Set((latest?.pieces ?? []).filter { $0.active == true }.compactMap { chunkIDs[$0.id] })

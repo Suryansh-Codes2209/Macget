@@ -138,6 +138,7 @@ engine:
 - `MediaToolLocator` / `MediaToolInstaller` find or install the bundled
   `yt-dlp` + `ffmpeg`/`ffprobe` (shipped under `Contents/Resources/bin` by the
   release build's "Embed Media Tools" phase).
+- The Rust engine downloads the streams yt-dlp finds, except those in fragments.
 - `YtDlpRunner` drives the tool; `MediaExtractionJob` turns a page URL into
   selectable `MediaFormat`s, surfaced through `MediaPickModel` / `MediaPickSheet`.
 

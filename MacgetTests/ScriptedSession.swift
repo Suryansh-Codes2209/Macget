@@ -40,7 +40,7 @@ final class ScriptedSession: RustSessionHandle, @unchecked Sendable {
 /// Stands in for the Rust engine behind a whole `DownloadEngine`: every
 /// download is `body`, and arrives as soon as the app says where to put it.
 final class ScriptedDownloads: @unchecked Sendable {
-    enum Answer { case file, stall, hang }
+    enum Answer { case file, stall, hang, refuse }
 
     let body: Data
     private let probeDelay: TimeInterval
@@ -75,6 +75,8 @@ final class ScriptedDownloads: @unchecked Sendable {
             case .stall:
                 session.emit(.stalled)
                 session.emit(.stopped(pieces: []))
+            case .refuse:
+                session.emit(.failed(.init(kind: .httpStatus, message: "HTTP 403", httpStatus: 403, pieces: [])))
             case .hang:
                 break
             }

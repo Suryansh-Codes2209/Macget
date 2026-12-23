@@ -86,8 +86,8 @@ enum MediaToolLocator {
         proc.standardOutput = pipe
         proc.standardError = FileHandle.nullDevice
         do {
-            try proc.run()
-            proc.waitUntilExit()
+            let running = try RunningProcess(proc)
+            running.waitUntilEnded()
         } catch { return nil }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         guard let path = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),

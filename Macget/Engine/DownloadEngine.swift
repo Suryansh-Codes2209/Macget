@@ -16,8 +16,8 @@ enum EngineEvent: Sendable {
 actor DownloadEngine {
     private var downloads: [UUID: Download] = [:]
     private var coordinators: [UUID: RustDownloadJob] = [:]
-    /// Media (`kind == .media`) downloads run via yt-dlp instead of the chunked
-    /// coordinator. Tracked separately but surfaced through the same events.
+    /// Media (`kind == .media`) downloads: yt-dlp finds the streams, the Rust
+    /// engine moves them. Surfaced through the same events.
     private var extractors: [UUID: MediaExtractionJob] = [:]
     /// Torrents (`kind == .torrent`), counted in the same
     /// `maxConcurrentDownloads` budget until they only seed.
@@ -29,6 +29,8 @@ actor DownloadEngine {
     /// Starts a transfer in the Rust engine. Tests put a script here.
     private let startSession: RustDownloadJob.StartSession
     private let torrentEngine: any TorrentEngine
+    /// Where yt-dlp and ffmpeg are. Tests put a script here.
+    private let mediaTools: @Sendable () -> MediaTools?
     private let log = Logger(subsystem: "com.macget", category: "Engine")
 
     /// Watches network reachability so a dropped connection pauses active
@@ -87,6 +89,7 @@ actor DownloadEngine {
         settings: AppSettings,
         startSession: @escaping RustDownloadJob.StartSession = { try RustSession($0) },
         torrentEngine: any TorrentEngine = RustTorrents.shared,
+        mediaTools: @escaping @Sendable () -> MediaTools? = { MediaToolLocator.locate() },
         linkProvider: LinkProvider = NetworkLinkMonitor.shared,
         stallRetryDelays: [TimeInterval] = DownloadEngine.defaultStallRetryDelays,
         statsLog: EngineStatsLog? = nil,
@@ -96,6 +99,7 @@ actor DownloadEngine {
         self.statsLog = statsLog
         self.startSession = startSession
         self.torrentEngine = torrentEngine
+        self.mediaTools = mediaTools
         self.stallRetryDelays = stallRetryDelays.isEmpty ? Self.defaultStallRetryDelays : stallRetryDelays
         self.linkProvider = linkProvider
         self.store = store
@@ -145,6 +149,9 @@ actor DownloadEngine {
         if newSettings.bonding != oldBonding {
             for coordinator in coordinators.values {
                 await coordinator.updateBonding(settings.bonding)
+            }
+            for job in extractors.values {
+                await job.updateBonding(settings.bonding)
             }
         }
         RustEngine.setRateLimit(bytesPerSecond: settings.globalSpeedLimitBytesPerSec.map(Int64.init))
@@ -217,6 +224,7 @@ actor DownloadEngine {
             url: mediaURL ?? pageURL,
             destinationFolder: destinationFolder,
             filename: provisionalName,
+            threadCount: settings.defaultThreadCount,
             requestHeaders: RequestHeaderPolicy.sanitizeInbound(requestHeaders),
             kind: .media,
             pageURL: pageURL,
@@ -372,8 +380,9 @@ actor DownloadEngine {
             await job.cancel()
         } else if var d = downloads[id] {
             d.status = .cancelled
+            d.mediaParts = nil
             downloads[id] = d
-            try? FileManager.default.removeItem(at: d.partialFileURL)
+            removeUnfinishedData(of: d)
             await store.upsert(d)
             eventsContinuation.yield(.stateChanged(d))
         }
@@ -398,7 +407,7 @@ actor DownloadEngine {
                 try? FileManager.default.removeItem(at: d.destinationURL)
             }
             if d.kind == .torrent, isOurs, let hash = d.torrentInfoHash { await torrentEngine.forget(infoHash: hash) }
-            try? FileManager.default.removeItem(at: d.partialFileURL)
+            removeUnfinishedData(of: d)
         }
         downloads.removeValue(forKey: id)
         insertionOrder.removeAll { $0 == id }
@@ -411,6 +420,11 @@ actor DownloadEngine {
         await store.delete(id)
         eventsContinuation.yield(.removed(id))
         await scheduleNextDownloads()
+    }
+
+    private func removeUnfinishedData(of d: Download) {
+        try? FileManager.default.removeItem(at: d.partialFileURL)
+        if d.kind == .media { try? FileManager.default.removeItem(at: MediaExtractionJob.workFolder(of: d)) }
     }
 
     func pauseAll() async {
@@ -528,13 +542,15 @@ actor DownloadEngine {
 
         if !satisfied {
             // Snapshot ids first — pausing mutates `coordinators` via its callback.
+            // A video yt-dlp downloads itself would start over: leave it running.
             let activeIDs = coordinators.keys.filter { downloads[$0]?.status == .downloading }
+                + extractors.keys.filter { downloads[$0]?.status == .downloading && downloads[$0]?.mediaParts != nil }
             guard !activeIDs.isEmpty else { return }
             log.warning("Network lost — pausing \(activeIDs.count) active download(s) until it returns.")
             for id in activeIDs {
-                guard let coord = coordinators[id] else { continue }
                 networkPausedIDs.insert(id)
-                await coord.pause()
+                await coordinators[id]?.pause()
+                await extractors[id]?.pause()
                 // The download may have finished while we awaited the pause; a
                 // completed row must not be labelled (or held) as waiting.
                 guard var d = downloads[id], d.status == .paused else {
@@ -745,7 +761,7 @@ actor DownloadEngine {
             Log.engine.error("Refusing to start a second job for \(download.filename, privacy: .public) — one is already running.")
             return
         }
-        guard let tools = MediaToolLocator.locate() else {
+        guard let tools = mediaTools() else {
             var d = download
             d.status = .failed
             d.error = MediaError.toolsUnavailable.localizedDescription
@@ -760,15 +776,20 @@ actor DownloadEngine {
             updater: settings.mediaUpdateTools ? .shared : nil,
             options: settings.mediaOptions,
             autoSortByType: settings.autoSortByType,
+            makePart: { [weak self] in await self?.makePart($0, events: $1) },
             onStateChange: { [weak self] updated in
                 await self?.handleStateChange(updated)
             },
             onSnapshot: { [weak self] snap in
                 await self?.handleSnapshot(snap)
+            },
+            onStalled: { [weak self] in
+                await self?.scheduleStallRetry(id)
             }
         )
         extractors[id] = job
         updateActivityState()
+        startSavingProgress()
         Task {
             await job.start()
         }
@@ -812,7 +833,7 @@ actor DownloadEngine {
 
     /// Jobs report a state only when it changes, which for a long download can
     /// be hours apart. Without this, a crash or force-quit in between lost
-    /// everything since the start. Runs while any HTTP download does.
+    /// everything since the start. Runs while any HTTP or video download does.
     private func startSavingProgress() {
         guard progressSaveTask == nil else { return }
         progressSaveTask = Task { [weak self, progressSaveInterval] in
@@ -825,30 +846,49 @@ actor DownloadEngine {
 
     /// False once nothing is running, which ends the loop.
     private func saveProgressOfRunning() async -> Bool {
-        guard !coordinators.isEmpty, !isShuttingDown else {
+        guard !(coordinators.isEmpty && extractors.isEmpty), !isShuttingDown else {
             progressSaveTask = nil
             return false
         }
         for (id, job) in coordinators { await saveProgress(id, of: job) }
+        for (id, job) in extractors { await saveProgress(id, of: job) }
         return true
     }
 
     private func saveProgress(_ id: UUID, of job: RustDownloadJob) async {
-        let record = await job.download
-        // Without Range support a resume starts over, so there's nothing to keep.
-        guard record.status == .downloading, record.supportsRange, record.totalBytes != nil,
-              record.bytesDownloaded > (downloads[id]?.bytesDownloaded ?? 0),
-              await DownloadFiles.flushPartial(record) else { return }
-        // Started over while flushing (the file changed on the server): the
-        // record describes a partial that is gone. New pieces have new ids.
-        let now = await job.download
-        guard Set(record.chunks.map(\.id)).isSubset(of: now.chunks.map(\.id)) else { return }
+        guard let record = await job.flushedRecord(newerThan: downloads[id]?.bytesDownloaded ?? 0) else { return }
         // No suspension from here to the assignment: a pause, cancel or finish
         // that got in first wins.
         guard downloads[id]?.status == .downloading, coordinators[id] === job else { return }
         downloads[id]?.chunks = record.chunks
         guard let updated = downloads[id] else { return }
         await store.saveProgress(updated)
+    }
+
+    private func saveProgress(_ id: UUID, of job: MediaExtractionJob) async {
+        guard let record = await job.flushedRecord() else { return }
+        guard downloads[id]?.status == .downloading, extractors[id] === job else { return }
+        downloads[id]?.chunks = record.chunks
+        downloads[id]?.totalBytes = record.totalBytes
+        downloads[id]?.mediaParts = record.mediaParts
+        guard let updated = downloads[id] else { return }
+        await store.saveProgress(updated)
+    }
+
+    /// One stream of a video. Its states go to the video's job.
+    private func makePart(_ part: Download, events: MediaExtractionJob.PartEvents) -> RustDownloadJob {
+        RustEngine.setRateLimit(bytesPerSecond: settings.globalSpeedLimitBytesPerSec.map(Int64.init))
+        return RustDownloadJob(
+            download: part,
+            maxAttemptsPerChunk: settings.maxRetriesPerChunk,
+            idleTimeout: TimeInterval(settings.requestTimeoutSeconds),
+            resolveProxy: { [settings] in await ProxyRoute.resolve(for: $0, settings: settings) },
+            linkProvider: linkProvider,
+            bonding: settings.bonding,
+            startSession: startSession,
+            onStateChange: events.onStateChange,
+            onSnapshot: events.onSnapshot
+        )
     }
 
     private func makeJob(for download: Download) -> RustDownloadJob {

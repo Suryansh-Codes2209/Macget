@@ -87,6 +87,16 @@ pub struct ServerConfig {
     /// proof.ovh.net, which allows ~4 per IP.
     pub max_conns: Option<usize>,
     pub over_limit: OverLimit,
+    /// Requests (HEAD too) answered per sliding window; the rest get 429 with
+    /// the window as `Retry-After`. Models proof.ovh.net, which allows ~4 per
+    /// 10 s even one after another.
+    pub max_requests: Option<(usize, Duration)>,
+    /// When the requests that count were answered.
+    pub answered: Arc<std::sync::Mutex<std::collections::VecDeque<std::time::Instant>>>,
+    /// Requests refused by `max_requests`.
+    pub refused: Arc<AtomicUsize>,
+    /// Speak HTTP/2 without TLS, to a client that expects it.
+    pub h2: bool,
     /// Once this many body bytes have been served in total (all connections),
     /// every body goes silent: connections stay open, no more bytes. Models a
     /// dead link or a host that stops sending.
@@ -179,6 +189,7 @@ pub async fn serve(listener: TcpListener, cfg: Arc<ServerConfig>) -> anyhow::Res
             open.fetch_add(1, Ordering::SeqCst);
         }
         let open = open.clone();
+        let h2 = cfg.h2;
         tokio::spawn(async move {
             let svc = hyper::service::service_fn(move |req| {
                 let cfg = cfg.clone();
@@ -188,12 +199,31 @@ pub async fn serve(listener: TcpListener, cfg: Arc<ServerConfig>) -> anyhow::Res
                         r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
                         return Ok::<_, Infallible>(r);
                     }
+                    if let Some((max, window)) = cfg.max_requests {
+                        let mut answered = cfg.answered.lock().unwrap();
+                        while answered.front().is_some_and(|t| t.elapsed() >= window) {
+                            answered.pop_front();
+                        }
+                        if answered.len() >= max {
+                            cfg.refused.fetch_add(1, Ordering::SeqCst);
+                            let mut r = status(StatusCode::TOO_MANY_REQUESTS);
+                            r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(window.as_secs().max(1)));
+                            return Ok(r);
+                        }
+                        answered.push_back(std::time::Instant::now());
+                    }
                     handle(req, cfg, rate).await
                 }
             });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(TokioIo::new(stream), svc)
-                .await;
+            if h2 {
+                let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            } else {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            }
             if !over {
                 open.fetch_sub(1, Ordering::SeqCst);
             }

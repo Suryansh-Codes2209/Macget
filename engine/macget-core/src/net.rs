@@ -30,6 +30,9 @@ pub enum HttpMode {
     Auto,
     /// Offer `http/1.1` only (the 2026-12-08 POC behaviour).
     H1,
+    /// HTTP/2 without TLS, for tests: plain `http://` servers don't speak it.
+    #[doc(hidden)]
+    H2Plain,
 }
 
 /// A ready-to-use request sender on one connection.
@@ -307,6 +310,9 @@ async fn open_tunnel(tcp: &mut tokio::net::TcpStream, target: &Target) -> anyhow
 pub async fn connect(target: &Target, addrs: &[SocketAddr], link: &Link, mode: HttpMode) -> anyhow::Result<Conn> {
     let mut tcp = connect_any(addrs, link).await?;
     if !target.tls {
+        if mode == HttpMode::H2Plain {
+            return handshake_h2(tcp).await;
+        }
         return handshake_h1(tcp).await;
     }
     if target.route.proxy.is_some() {

@@ -86,8 +86,7 @@ fn bytes(n: usize) -> Vec<u8> {
 }
 
 fn partial(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("macget-single-test-{}-{name}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = bench_server::test_dir(name);
     dir.join(".out.bin.macget-partial")
 }
 

@@ -17,8 +17,7 @@ async fn progress_keeps_ticking_while_writes_are_slow() {
     tokio::spawn(bench_server::serve(listener, Arc::new(ServerConfig { rate_per_conn: Some(4 << 20), ..Default::default() })));
     set_test_write_delay(Duration::from_millis(100));
 
-    let dir = std::env::temp_dir().join(format!("macget-slowdisk-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = bench_server::test_dir("slowdisk");
     let mut sp = Spec::new(format!("http://{addr}/gen/{}.bin", 1u64 << 30));
     sp.stagger = Duration::from_millis(1);
     sp.connections = 8;

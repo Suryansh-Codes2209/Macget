@@ -53,9 +53,7 @@ fn spec(url: String, proxy: Proxy) -> Spec {
 }
 
 fn partial(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("macget-proxy-test-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = bench_server::test_dir(name);
     dir.join(".out.bin.macget-partial")
 }
 

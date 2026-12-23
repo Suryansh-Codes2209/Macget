@@ -16,8 +16,7 @@ async fn start(cfg: ServerConfig) -> std::net::SocketAddr {
 }
 
 fn tmp(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("macget-core-test-{}-{}", std::process::id(), name));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = bench_server::test_dir(name);
     dir.join("out.bin")
 }
 
@@ -115,7 +114,8 @@ async fn throttled_host_drops_to_its_connection_limit() {
     let r = download(o).await.unwrap();
     assert_eq!(sha_file(&out), bench_server::sha256_hex(size));
     assert!(r.throttled > 0, "the server must have answered 429");
-    assert!(r.final_workers <= 4, "cap should fall to the limit, got {}", r.final_workers);
+    // One more while the engine checks whether the host takes it now.
+    assert!(r.final_workers <= 5, "cap should fall to the limit, got {}", r.final_workers);
     assert!(r.pieces_final < r.pieces_planned, "unstarted pieces should be merged once throttled");
     // The ramp (2 → 4 → 8) meets the limit at 8, so most connections never ask.
     assert!(r.throttled <= 8, "ramp should avoid a burst of 429s, got {}", r.throttled);

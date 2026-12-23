@@ -14,6 +14,7 @@ All notable changes to Macget. Format follows [Keep a Changelog](https://keepach
 - **A torrent never replaces a file you already have.** If a file with the same name is in the folder, MacGet stops and tells you.
 
 ### Fixed
+- **Servers that limit how often MacGet may ask.** A few refusals could leave a download on a single connection until the end. MacGet now keeps the connections it has, waits as long as the server says, and then tries for more.
 - **Adding the same file twice is safe.** Both downloads used one hidden file, so removing one of them destroyed the other.
 - **Private torrents reach their other trackers** when the first one is down.
 - **Seeding limits work as described.** Setting the time limit to 0 now skips that limit instead of ending the seeding at once.

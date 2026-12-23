@@ -16,8 +16,7 @@ async fn two_sessions_share_one_limit() {
 
     const LIMIT: u64 = 4 << 20;
     set_rate_limit(Some(LIMIT));
-    let dir = std::env::temp_dir().join(format!("macget-rate-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = bench_server::test_dir("rate");
 
     // Each session reports its own bytes; the sum is what the limit governs.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(usize, u64)>();

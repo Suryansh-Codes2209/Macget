@@ -312,6 +312,8 @@ enum FetchErr {
     LostToo(String),
     /// The server answered and may do better next time.
     Again(String),
+    /// A 401 or 407 that the same request, signed again, can get past.
+    SignIn(String),
     /// 429 / 503: the host wants fewer connections from us (`Retry-After`, if sent).
     Throttled { status: u16, retry_after: Option<Duration> },
 }
@@ -464,8 +466,9 @@ fn request(target: &Target, policy: &Policy, method: Method, h2: bool) -> hyper:
         let uri = if target.needs_absolute_form() { target.absolute() } else { target.path_and_query() };
         Request::builder().uri(uri).header(header::HOST, target.authority())
     };
+    let for_proxy = target.proxy_authorization(method.as_str());
     let b = policy.apply(b.method(method), target);
-    match target.proxy_authorization() {
+    match for_proxy {
         Some(a) => b.header(header::PROXY_AUTHORIZATION, a),
         None => b,
     }
@@ -524,10 +527,10 @@ fn proxy_auth(r: &net::ProxyRefused) -> Fail {
 
 /// What a 407 to a request for `t` means: `Ok` to send it again. `None`: it
 /// came through a tunnel, so it isn't the proxy's.
-fn proxy_refused(t: &Target, signed: bool, h: &hyper::HeaderMap) -> Option<Result<(), Fail>> {
+fn proxy_refused(t: &Target, sent: &hyper::HeaderMap, h: &hyper::HeaderMap) -> Option<Result<(), Fail>> {
     let proxy = t.proxy.as_ref().filter(|_| t.needs_absolute_form())?;
     let offers = h.get_all(header::PROXY_AUTHENTICATE).iter().filter_map(|v| v.to_str().ok());
-    Some(proxy.on_refused(signed, offers).map_err(|r| proxy_auth(&r)))
+    Some(proxy.on_refused(sent.get(header::PROXY_AUTHORIZATION), offers).map_err(|r| proxy_auth(&r)))
 }
 
 /// Trying again can't help: a bad certificate, or a proxy that wants a password
@@ -570,20 +573,20 @@ fn follow(from: &Target, h: &hyper::HeaderMap) -> Result<Target, Fail> {
 }
 
 /// Classifies a non-success probe status (`Ok(Hop::Again)` to retry).
-/// `signed`: the request carried the proxy's password.
-fn probe_status(t: &Target, policy: &Policy, signed: bool, st: StatusCode, h: &hyper::HeaderMap) -> Result<Hop, Fail> {
+/// `sent`: the request's headers.
+fn probe_status(t: &Target, policy: &Policy, sent: &hyper::HeaderMap, st: StatusCode, h: &hyper::HeaderMap) -> Result<Hop, Fail> {
     if status_is_redirect(st) {
         return follow(t, h).map(Hop::Redirect);
     }
     if st == StatusCode::UNAUTHORIZED {
-        return match policy.on_unauthorized(t, h) {
+        return match policy.on_unauthorized(t, sent.get(header::AUTHORIZATION), h) {
             Challenge::Retry => Ok(Hop::Again),
-            Challenge::Unsupported => Err(Fail::new(FailureKind::Unsupported, "authentication scheme other than Basic", Some(401))),
+            Challenge::Unsupported => Err(Fail::new(FailureKind::Unsupported, "authentication scheme other than Basic or Digest", Some(401))),
             Challenge::AuthRequired => Err(Fail::status(401)),
         };
     }
     if st == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
-        if let Some(refused) = proxy_refused(t, signed, h) {
+        if let Some(refused) = proxy_refused(t, sent, h) {
             return refused.map(|()| Hop::Again);
         }
     }
@@ -598,7 +601,6 @@ fn is_busy(st: u16) -> bool {
 /// One hop: HEAD, then `GET Range: bytes=0-0` if HEAD fails or isn't allowed.
 /// `others`: there is another way to this server.
 async fn probe_hop(t: &Target, others: bool, addrs: &[SocketAddr], link: &Link, pool: &Pool, policy: &Policy, mode: HttpMode) -> Result<Hop, Fail> {
-    let signed = t.proxy_authorization().is_some();
     let head = async {
         let mut s = match pool.take() {
             Some(s) => s,
@@ -606,7 +608,9 @@ async fn probe_hop(t: &Target, others: bool, addrs: &[SocketAddr], link: &Link, 
         };
         s.ready().await?;
         let h2 = s.is_h2();
-        let resp = s.send_request(request(t, policy, Method::HEAD, h2).body(Empty::new())?).await?;
+        let req = request(t, policy, Method::HEAD, h2).body(Empty::new())?;
+        let sent = req.headers().clone();
+        let resp = s.send_request(req).await?;
         policy.store_cookies(t, resp.headers());
         let st = resp.status();
         let h = resp.headers().clone();
@@ -617,18 +621,18 @@ async fn probe_hop(t: &Target, others: bool, addrs: &[SocketAddr], link: &Link, 
         if !is_busy(st.as_u16()) && st != StatusCode::PROXY_AUTHENTICATION_REQUIRED {
             pool.put(s);
         }
-        Ok::<_, anyhow::Error>((st, h))
+        Ok::<_, anyhow::Error>((st, h, sent))
     };
     match head.await {
-        Ok((st, h)) if st.is_success() => {
+        Ok((st, h, _)) if st.is_success() => {
             let total = header_str(&h, header::CONTENT_LENGTH).and_then(|v| v.parse().ok());
             let ranges = header_str(&h, header::ACCEPT_RANGES).map(|v| v.eq_ignore_ascii_case("bytes")).unwrap_or(false);
             return Ok(Hop::Done(ProbeResult::from_headers(&h, total, ranges)));
         }
-        Ok((st, h)) if status_is_redirect(st) || st == StatusCode::UNAUTHORIZED => return probe_status(t, policy, signed, st, &h),
+        Ok((st, h, sent)) if status_is_redirect(st) || st == StatusCode::UNAUTHORIZED => return probe_status(t, policy, &sent, st, &h),
         // The proxy's answer, which a GET won't change.
-        Ok((st, h)) if st == StatusCode::PROXY_AUTHENTICATION_REQUIRED && t.needs_absolute_form() => return probe_status(t, policy, signed, st, &h),
-        Ok((st, _)) => debug(format_args!("probe: HEAD returned {st}, trying a ranged GET")),
+        Ok((st, h, sent)) if st == StatusCode::PROXY_AUTHENTICATION_REQUIRED && t.needs_absolute_form() => return probe_status(t, policy, &sent, st, &h),
+        Ok((st, _, _)) => debug(format_args!("probe: HEAD returned {st}, trying a ranged GET")),
         Err(e) if is_final_connect_error(&e) || (others && e.is::<net::NotReached>()) => return Err(connect_fail("probe", e)),
         Err(e) => debug(format_args!("probe: HEAD failed ({e:#}), trying a ranged GET")),
     }
@@ -643,11 +647,12 @@ async fn probe_hop(t: &Target, others: bool, addrs: &[SocketAddr], link: &Link, 
         s.ready().await?;
         let h2 = s.is_h2();
         let req = request(t, policy, Method::GET, h2).header(header::RANGE, "bytes=0-0").body(Empty::new())?;
+        let sent = req.headers().clone();
         let resp = s.send_request(req).await?;
         policy.store_cookies(t, resp.headers());
-        Ok::<_, anyhow::Error>((resp.status(), resp.headers().clone()))
+        Ok::<_, anyhow::Error>((resp.status(), resp.headers().clone(), sent))
     };
-    let (st, h) = get.await.map_err(|e| connect_fail("probe", e))?;
+    let (st, h, sent) = get.await.map_err(|e| connect_fail("probe", e))?;
     if st == StatusCode::PARTIAL_CONTENT {
         let total = header_str(&h, header::CONTENT_RANGE).and_then(|cr| cr.rsplit('/').next().and_then(|t| t.parse().ok()));
         Ok(Hop::Done(ProbeResult::from_headers(&h, total, true)))
@@ -655,7 +660,7 @@ async fn probe_hop(t: &Target, others: bool, addrs: &[SocketAddr], link: &Link, 
         let total = header_str(&h, header::CONTENT_LENGTH).and_then(|v| v.parse().ok());
         Ok(Hop::Done(ProbeResult::from_headers(&h, total, false)))
     } else {
-        probe_status(t, policy, signed, st, &h)
+        probe_status(t, policy, &sent, st, &h)
     }
 }
 
@@ -903,7 +908,6 @@ async fn exchange(ctx: &Ctx, target: &Target, link: &LinkState, sender: &mut Sen
 
     // Stopping early costs an HTTP/1.1 connection but only a stream on HTTP/2.
     let end = if sender.is_h2() { slice.end().max(reach) } else { slice.end() };
-    let signed = target.proxy_authorization().is_some();
     let mut rb = request(target, &link.policy, Method::GET, sender.is_h2());
     if ctx.ranged {
         rb = rb.header(header::RANGE, format!("bytes={offset}-{end}"));
@@ -912,6 +916,7 @@ async fn exchange(ctx: &Ctx, target: &Target, link: &LinkState, sender: &mut Sen
         }
     }
     let req = rb.body(Empty::<Bytes>::new()).map_err(|e| Fatal(Fail::new(FailureKind::Internal, format!("request: {e}"), None)))?;
+    let sent = req.headers().clone();
     let resp = match tokio::time::timeout(ctx.header_timeout, sender.send_request(req)).await {
         Ok(r) => r.map_err(|e| Retryable(format!("send: {e}")))?,
         Err(_) => return Err(Retryable(format!("no response head in {:?}", ctx.header_timeout))),
@@ -924,16 +929,16 @@ async fn exchange(ctx: &Ctx, target: &Target, link: &LinkState, sender: &mut Sen
         return Err(Moved(Fail::new(FailureKind::HttpStatus, format!("HTTP {st}: the URL moved"), Some(st))));
     }
     if st == 401 {
-        return Err(match link.policy.on_unauthorized(target, resp.headers()) {
-            Challenge::Retry => Again("HTTP 401: answering the Basic challenge".into()),
-            Challenge::Unsupported => Fatal(Fail::new(FailureKind::Unsupported, "authentication scheme other than Basic", Some(401))),
+        return Err(match link.policy.on_unauthorized(target, sent.get(header::AUTHORIZATION), resp.headers()) {
+            Challenge::Retry => SignIn("HTTP 401: signing in".into()),
+            Challenge::Unsupported => Fatal(Fail::new(FailureKind::Unsupported, "authentication scheme other than Basic or Digest", Some(401))),
             Challenge::AuthRequired if ctx.redirected.load(Ordering::Acquire) => Moved(Fail::status(401)),
             Challenge::AuthRequired => Fatal(Fail::status(401)),
         });
     }
     if st == 407 {
-        if let Some(refused) = proxy_refused(target, signed, resp.headers()) {
-            return Err(refused.map_or_else(Fatal, |()| Again("HTTP 407: signing in to the proxy".into())));
+        if let Some(refused) = proxy_refused(target, &sent, resp.headers()) {
+            return Err(refused.map_or_else(Fatal, |()| SignIn("HTTP 407: signing in to the proxy".into())));
         }
     }
     if matches!(st, 403 | 404) && ctx.redirected.load(Ordering::Acquire) {
@@ -1064,7 +1069,7 @@ fn link_trouble(e: &FetchErr) -> Option<LinkTrouble> {
         FetchErr::Moved(_) => Some(LinkTrouble::Moved),
         FetchErr::Retryable(_) => Some(LinkTrouble::Lost),
         FetchErr::LostToo(_) => Some(LinkTrouble::LostToo),
-        FetchErr::Again(_) | FetchErr::Throttled { .. } => None,
+        FetchErr::Again(_) | FetchErr::SignIn(_) | FetchErr::Throttled { .. } => None,
     }
 }
 
@@ -1075,10 +1080,23 @@ async fn worker(ctx: Arc<Ctx>, id: u64, slice: Arc<Slice>, reach: u64, link: Arc
     let mut attempt = 0u32;
     // Attempts that count toward the piece's cap (not 429/503).
     let mut counted = 0u32;
+    let mut sign_ins = 0;
     loop {
         attempt += 1;
         let before = written.load(Ordering::Acquire);
-        match fetch(&ctx, &link, &slice, reach).await {
+        let got = fetch(&ctx, &link, &slice, reach).await;
+        match &got {
+            // An expired nonce, usually. Says nothing about the connection or
+            // the host, so it costs neither a wait nor an attempt.
+            Err(FetchErr::SignIn(m)) if sign_ins < net::MAX_SIGN_INS => {
+                debug(format_args!("piece {id}: {m}"));
+                sign_ins += 1;
+                attempt -= 1;
+                continue;
+            }
+            _ => sign_ins = 0,
+        }
+        match got {
             Ok(()) => {
                 let _ = tx.send(Ev::Done { id, outcome: Outcome::Ok });
                 return;
@@ -1099,7 +1117,7 @@ async fn worker(ctx: Arc<Ctx>, id: u64, slice: Arc<Slice>, reach: u64, link: Arc
                 let _ = tx.send(Ev::Done { id, outcome: Outcome::Moved(m) });
                 return;
             }
-            Err(e @ (FetchErr::Retryable(_) | FetchErr::LostToo(_) | FetchErr::Again(_) | FetchErr::Throttled { .. })) => {
+            Err(e @ (FetchErr::Retryable(_) | FetchErr::LostToo(_) | FetchErr::Again(_) | FetchErr::SignIn(_) | FetchErr::Throttled { .. })) => {
                 let mut floor = Duration::ZERO;
                 match e {
                     FetchErr::Throttled { status, retry_after } => {
@@ -1110,7 +1128,7 @@ async fn worker(ctx: Arc<Ctx>, id: u64, slice: Arc<Slice>, reach: u64, link: Arc
                             let _ = tx.send(Ev::Throttled { id });
                         }
                     }
-                    FetchErr::Retryable(m) | FetchErr::LostToo(m) | FetchErr::Again(m) => {
+                    FetchErr::Retryable(m) | FetchErr::LostToo(m) | FetchErr::Again(m) | FetchErr::SignIn(m) => {
                         counted += 1;
                         debug(format_args!("piece {id} attempt {attempt}: {m}"));
                     }

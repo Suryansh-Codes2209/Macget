@@ -314,11 +314,11 @@ final class EngineParityTests: XCTestCase {
         }
     }
 
-    /// Rust can't answer a Digest challenge, so the Swift engine takes over and
+    /// Rust doesn't speak NTLM, so the Swift engine takes over and
     /// finishes without the user noticing.
     func test_rustFallsBackToSwift() async throws {
         let body = Data((0..<200_000).map { UInt8($0 % 251) })
-        let server = try NoLengthServer(body: body, digestFirst: true)
+        let server = try NoLengthServer(body: body, ntlmFirst: true)
         defer { server.stop() }
         let port = try await server.port()
         let dir = try scratchDirectory()
@@ -353,15 +353,15 @@ final class EngineParityTests: XCTestCase {
     }
 
     /// Answers every request with the whole body, no Content-Length, and closes.
-    /// `digestFirst`: asks for a Digest sign-in, but only the first time.
+    /// `ntlmFirst`: asks for an NTLM sign-in, but only the first time.
     private final class NoLengthServer: @unchecked Sendable {
         private let listener: NWListener
         private let queue = DispatchQueue(label: "no-length-server")
 
         private var challenge: Bool // only touched on `queue`
 
-        init(body: Data, digestFirst: Bool = false) throws {
-            challenge = digestFirst
+        init(body: Data, ntlmFirst: Bool = false) throws {
+            challenge = ntlmFirst
             let parameters = NWParameters.tcp
             parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
             listener = try NWListener(using: parameters)
@@ -370,7 +370,7 @@ final class EngineParityTests: XCTestCase {
                 connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, _, _ in
                     if let self, challenge {
                         challenge = false
-                        let refusal = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"x\", nonce=\"n\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        let refusal = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: NTLM\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                         connection.send(content: Data(refusal.utf8), contentContext: .finalMessage, isComplete: true,
                                         completion: .contentProcessed { _ in })
                         return

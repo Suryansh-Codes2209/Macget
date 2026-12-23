@@ -252,7 +252,7 @@ pub enum FailureKind {
     Disk,
     /// One piece failed too many times without progress.
     AttemptsExhausted,
-    /// Something this engine doesn't handle (e.g. Digest authentication).
+    /// Something this engine doesn't handle (e.g. NTLM authentication).
     Unsupported,
     /// A bug: a panic or a broken invariant.
     Internal,

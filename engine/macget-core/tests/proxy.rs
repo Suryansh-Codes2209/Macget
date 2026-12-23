@@ -2,10 +2,11 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bench_server::{ProxyConfig, ServerConfig};
+use bench_server::{DigestAuth, ProxyConfig, ServerConfig};
 use macget_core::session::{Credential, Event, FailureKind, Headers, LinkRef, Login, Proxy, ProxyKind, Route, Session, Spec};
 use sha2::Digest;
 
@@ -322,14 +323,47 @@ async fn a_wrong_proxy_password_is_tried_once() {
     }
 }
 
-/// Basic would show the password to anyone listening, so it isn't tried.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_proxy_that_does_not_offer_basic_never_sees_the_password() {
+async fn a_proxy_with_a_scheme_the_engine_does_not_speak_never_sees_the_password() {
     for scheme in ["http", "https"] {
-        let (mut p, heads) = locked(server(ServerConfig::default()).await, false, Some(PASS), "Digest realm=\"p\", nonce=\"n\"").await;
+        let (mut p, heads) = locked(server(ServerConfig::default()).await, false, Some(PASS), "NTLM").await;
         p.login = login("pass:word");
-        assert_refused(run(spec(format!("{scheme}://{NAME}/gen/{SIZE}.bin"), p.clone()), &partial("digest")).await, FailureKind::Unsupported, &p);
+        assert_refused(run(spec(format!("{scheme}://{NAME}/gen/{SIZE}.bin"), p.clone()), &partial("ntlm")).await, FailureKind::Unsupported, &p);
         assert!(heads.lock().unwrap().iter().all(|h| !h.to_lowercase().contains("proxy-authorization")));
+    }
+}
+
+/// `uses` 2: the nonce runs out all the time, for tunnels too.
+#[tokio::test(flavor = "multi_thread")]
+async fn digest_for_a_proxy_and_the_server_behind_it() {
+    let auth = |password: &str, uses| DigestAuth { user: "me".into(), password: password.into(), uses, ..Default::default() };
+    let theirs = auth("server", 2);
+    let backend = server(ServerConfig { digest: Some(theirs.clone()), ..Default::default() }).await;
+    let ours = auth("pass:word", 2);
+    let (l, a) = listen().await;
+    let cfg = ProxyConfig { upstream: Some(backend), digest: Some(ours.clone()), ..Default::default() };
+    let heads = cfg.heads.clone();
+    tokio::spawn(bench_server::serve_proxy(l, cfg));
+    let p = Proxy { kind: ProxyKind::Http, host: a.ip().to_string(), port: a.port(), login: login("pass:word") };
+
+    let mut sp = spec(format!("http://{NAME}/gen/{SIZE}.bin"), p.clone());
+    sp.credential = Some(Credential { user: "me".into(), password: "server".into() });
+    let path = partial("digest-both");
+    assert_done(run(sp, &path).await, &path);
+    assert_eq!((ours.wrong.load(Ordering::SeqCst), theirs.wrong.load(Ordering::SeqCst)), (0, 0));
+
+    // A tunnel: the server doesn't speak TLS, so only getting through counts.
+    heads.lock().unwrap().clear();
+    let ev = run(spec(format!("https://{NAME}/gen/{SIZE}.bin"), p.clone()), &partial("digest-tunnel")).await;
+    assert!(matches!(ev, Event::Failed { kind: FailureKind::Network, .. }), "{ev:?}");
+    assert!(heads.lock().unwrap().iter().any(|h| h.contains(&format!("uri=\"{NAME}:443\""))));
+    assert_eq!(ours.wrong.load(Ordering::SeqCst), 0);
+
+    for scheme in ["http", "https"] {
+        let before = ours.wrong.load(Ordering::SeqCst);
+        let wrong = Proxy { login: login("wrong"), ..p.clone() };
+        assert_refused(run(spec(format!("{scheme}://{NAME}/gen/{SIZE}.bin"), wrong), &partial("digest-wrong")).await, FailureKind::AuthRequired, &p);
+        assert_eq!(ours.wrong.load(Ordering::SeqCst), before + 1, "{scheme}");
     }
 }
 

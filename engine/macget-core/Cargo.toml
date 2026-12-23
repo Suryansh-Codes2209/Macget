@@ -7,19 +7,21 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 bytes.workspace = true
+getrandom.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 libc.workspace = true
+md-5.workspace = true
 rustls.workspace = true
 rustls-platform-verifier.workspace = true
+sha2.workspace = true
 socket2.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 
 [dev-dependencies]
 bench-server = { path = "../bench-server" }
-sha2.workspace = true
 [dev-dependencies.socket2]
 workspace = true
 [dev-dependencies.tokio]

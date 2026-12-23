@@ -2,10 +2,11 @@
 //! the bench server actually received.
 
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bench_server::{Seen, ServerConfig};
+use bench_server::{DigestAuth, Seen, ServerConfig};
 use macget_core::session::{Credential, Event, FailureKind, Headers, Session, Spec};
 use sha2::Digest;
 
@@ -130,17 +131,59 @@ async fn missing_or_wrong_credentials_are_auth_required() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_non_basic_challenge_is_unsupported() {
-    let (addr, _) = start(ServerConfig {
-        basic_auth: Some("Basic dXNlcjpwYXNz".into()),
-        challenge: Some("Digest realm=\"bench\", nonce=\"abc\"".into()),
-        ..Default::default()
-    })
-    .await;
+async fn a_scheme_the_engine_does_not_speak_is_unsupported() {
+    let (addr, _) = start(ServerConfig { basic_auth: Some("Basic dXNlcjpwYXNz".into()), challenge: Some("NTLM".into()), ..Default::default() }).await;
     let mut sp = spec(format!("http://{addr}/gen/{SIZE}.bin"));
     sp.credential = Some(Credential { user: "user".into(), password: "pass".into() });
-    let ev = run(sp, &partial("digest")).await;
+    let ev = run(sp, &partial("ntlm")).await;
     assert!(matches!(ev, Event::Failed { kind: FailureKind::Unsupported, .. }), "{ev:?}");
+}
+
+fn digest(uses: usize) -> DigestAuth {
+    DigestAuth { user: "user".into(), password: "pass".into(), uses, ..Default::default() }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn digest_signs_every_request() {
+    let d = digest(0);
+    let (addr, seen) = start(ServerConfig { digest: Some(d.clone()), ..Default::default() }).await;
+    let path = partial("digest");
+    let mut sp = spec(format!("http://{addr}/gen/{SIZE}.bin?a=1&b=%20"));
+    sp.credential = Some(Credential { user: "user".into(), password: "pass".into() });
+    assert_done(run(sp, &path).await, &path, SIZE);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0].authorization, None);
+    assert!(seen.len() > 2 && seen[1..].iter().all(|s| s.authorization.is_some()));
+    assert_eq!((d.nonces.lock().unwrap().len(), d.wrong.load(Ordering::SeqCst)), (1, 0));
+}
+
+/// Several workers find out at once that the nonce ran out. It must not look
+/// like a server that refuses connections.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nonce_that_runs_out_is_replaced_without_waiting() {
+    let d = digest(2);
+    let (addr, _) = start(ServerConfig { digest: Some(d.clone()), ..Default::default() }).await;
+    let path = partial("digest-stale");
+    let mut sp = spec(format!("http://{addr}/gen/{SIZE}.bin"));
+    sp.credential = Some(Credential { user: "user".into(), password: "pass".into() });
+    let ev = run(sp, &path).await;
+    assert!(matches!(&ev, Event::Done { stats, .. } if stats.retries == 0), "{ev:?}");
+    assert_done(ev, &path, SIZE);
+    assert!(d.nonces.lock().unwrap().len() > 2);
+    assert_eq!(d.wrong.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_digest_password_is_tried_once() {
+    for cred in [None, Some(Credential { user: "user".into(), password: "wrong".into() })] {
+        let d = digest(0);
+        let (addr, _) = start(ServerConfig { digest: Some(d.clone()), ..Default::default() }).await;
+        let mut sp = spec(format!("http://{addr}/gen/{SIZE}.bin"));
+        sp.credential = cred.clone();
+        let ev = run(sp, &partial("digest-wrong")).await;
+        assert!(matches!(ev, Event::Failed { kind: FailureKind::AuthRequired, http_status: Some(401), .. }), "{cred:?}: {ev:?}");
+        assert_eq!(d.wrong.load(Ordering::SeqCst), usize::from(cred.is_some()));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

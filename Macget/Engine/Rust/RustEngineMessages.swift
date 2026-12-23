@@ -13,11 +13,13 @@ struct RustSpec: Encodable, Sendable {
     }
 
     struct Proxy: Encodable, Equatable, Sendable {
-        enum Kind: String, Encodable, Sendable { case socks5 }
-        /// Nil means an HTTP proxy.
+        enum Kind: String, Encodable, Sendable { case direct, socks5 }
+        /// Nil means an HTTP proxy. `direct` has no host and port.
         var kind: Kind?
-        var host: String
-        var port: Int
+        var host: String?
+        var port: Int?
+
+        static let direct = Proxy(kind: .direct)
     }
 
     var url: String
@@ -30,17 +32,28 @@ struct RustSpec: Encodable, Sendable {
     /// The network links to combine, preferred first.
     var links: [RustLink]?
     var idleTimeoutMs: Int?
-    var proxy: Proxy?
-    /// The proxy (or its absence) holds for this address only, so the engine
-    /// refuses a redirect to another server.
+    /// What to try, in order. Nil: connect directly.
+    var proxies: [Proxy]?
+    /// `proxies` hold for this address only, so the engine asks about any
+    /// other server a redirect leads to (`RustEvent.routeNeeded`).
     var proxyPerOrigin: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case url, connections, headers, credential, links, proxy
+        case url, connections, headers, credential, links, proxies
         case maxAttempts = "max_attempts"
         case userAgent = "user_agent"
         case idleTimeoutMs = "idle_timeout_ms"
         case proxyPerOrigin = "proxy_per_origin"
+    }
+}
+
+extension RustSpec.Proxy {
+    init(_ hop: ProxyRoute.Hop) {
+        switch hop {
+        case .direct: self = .direct
+        case let .http(host, port): self.init(host: host, port: port)
+        case let .socks(host, port): self.init(kind: .socks5, host: host, port: port)
+        }
     }
 }
 
@@ -87,10 +100,12 @@ enum RustCommand: Encodable, Equatable, Sendable {
     case setConnections(Int)
     /// The links that can be used now. Fewer than two: the default route only.
     case setLinks([RustLink])
+    /// Answers `RustEvent.routeNeeded`. Without proxies: there is no telling.
+    case setRoute(origin: String, proxies: [RustSpec.Proxy])
     case cancel
 
     private enum CodingKeys: String, CodingKey {
-        case type, resume, n, links
+        case type, resume, n, links, origin, proxies
         case partialPath = "partial_path"
         case initialCap = "initial_cap"
     }
@@ -109,6 +124,10 @@ enum RustCommand: Encodable, Equatable, Sendable {
         case let .setLinks(links):
             try c.encode("set_links", forKey: .type)
             try c.encode(links, forKey: .links)
+        case let .setRoute(origin, proxies):
+            try c.encode("set_route", forKey: .type)
+            try c.encode(origin, forKey: .origin)
+            try c.encode(proxies, forKey: .proxies)
         case .cancel:
             try c.encode("cancel", forKey: .type)
         }
@@ -209,6 +228,9 @@ enum RustEvent: Equatable, Sendable {
     }
 
     case probed(Probed)
+    /// A redirect led to a server the spec's proxies may not hold for. The
+    /// session waits for `RustCommand.setRoute` with this `origin`.
+    case routeNeeded(origin: String)
     case progress(Progress)
     case capLearned(cap: Int, reason: CapReason)
     /// No data after three restarts. `stopped` follows.
@@ -220,20 +242,21 @@ enum RustEvent: Equatable, Sendable {
     var isTerminal: Bool {
         switch self {
         case .done, .stopped, .failed: true
-        case .probed, .progress, .capLearned, .stalled: false
+        case .probed, .routeNeeded, .progress, .capLearned, .stalled: false
         }
     }
 }
 
 extension RustEvent: Decodable {
     private enum CodingKeys: String, CodingKey {
-        case type, cap, reason, bytes, pieces, stats
+        case type, cap, reason, bytes, pieces, stats, origin
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         switch try c.decode(String.self, forKey: .type) {
         case "probed": self = .probed(try Probed(from: decoder))
+        case "route_needed": self = .routeNeeded(origin: try c.decode(String.self, forKey: .origin))
         case "progress": self = .progress(try Progress(from: decoder))
         case "cap_learned":
             self = .capLearned(cap: try c.decode(Int.self, forKey: .cap), reason: try c.decode(CapReason.self, forKey: .reason))

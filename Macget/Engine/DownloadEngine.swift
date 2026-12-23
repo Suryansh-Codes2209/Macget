@@ -1035,11 +1035,9 @@ actor DownloadEngine {
         }
         // An injected URLSession means the caller controls the network; the
         // Rust engine wouldn't go through it.
-        let proxy = ProxyRoute.resolve(for: download.url, settings: settings)
         let engine = EngineRouter.choose(
             preferred: ownsSession ? preferredEngine() : .swift,
-            download: download,
-            proxy: proxy
+            download: download
         )
         guard engine == .rust else { return makeSwiftJob(download) }
         log.info("Download \(id, privacy: .public) runs on the Rust engine \(RustEngine.version, privacy: .public)")
@@ -1049,7 +1047,7 @@ actor DownloadEngine {
             maxAttemptsPerChunk: settings.maxRetriesPerChunk,
             idleTimeout: TimeInterval(settings.requestTimeoutSeconds),
             autoSortByType: settings.autoSortByType,
-            proxy: proxy,
+            resolveProxy: { [settings] in await ProxyRoute.resolve(for: $0, settings: settings) },
             linkProvider: linkProvider,
             bonding: settings.bonding,
             makeFallback: makeSwiftJob,

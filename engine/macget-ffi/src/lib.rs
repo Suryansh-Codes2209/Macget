@@ -106,6 +106,7 @@ pub unsafe extern "C" fn mg_start(spec_json: *const c_char, callback: MgEventCal
                         Some(WireCommand::Begin { partial_path, initial_cap, resume }) => session.begin(partial_path, initial_cap, resume),
                         Some(WireCommand::SetConnections(n)) => session.set_connections(n),
                         Some(WireCommand::SetLinks(l)) => session.set_links(l),
+                        Some(WireCommand::SetRoute { origin, proxies }) => session.set_route(&origin, proxies),
                         Some(WireCommand::Cancel) => session.cancel(),
                         None => {
                             open = false;
@@ -121,7 +122,7 @@ pub unsafe extern "C" fn mg_start(spec_json: *const c_char, callback: MgEventCal
     .unwrap_or(0)
 }
 
-/// Sends a command (`begin`, `set_connections`, `set_links`, `cancel`) to a session.
+/// Sends a command (`begin`, `set_connections`, `set_links`, `set_route`, `cancel`) to a session.
 ///
 /// # Safety
 /// `command_json` is a NUL-terminated UTF-8 string.

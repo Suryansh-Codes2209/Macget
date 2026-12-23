@@ -19,17 +19,15 @@ enum HTTPEngine: String, Sendable {
 /// Picks the engine for one run of a download. Both engines use the same
 /// partial file and pieces, so a download can change engine between runs.
 enum EngineRouter {
-    /// Rust only where it does everything Swift would: downloads through a
-    /// scripted proxy stay on Swift.
+    /// Rust for every http(s) file. What turns out to be beyond it, the job
+    /// hands to Swift itself.
     static func choose(
         preferred: HTTPEngine,
-        download: Download,
-        proxy: ProxyRoute
+        download: Download
     ) -> HTTPEngine {
         guard preferred == .rust,
               download.kind == .httpFile,
-              ["http", "https"].contains(download.url.scheme?.lowercased()),
-              proxy != .other
+              ["http", "https"].contains(download.url.scheme?.lowercased())
         else { return .swift }
         return .rust
     }

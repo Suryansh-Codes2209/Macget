@@ -94,12 +94,12 @@ final class RustDownloadJobTests: XCTestCase {
     }
 
     /// `sessions` are used in order, one per start.
-    private func job(_ d: Download, _ sessions: ScriptedSession..., proxy: ProxyRoute = .direct(perAddress: false),
+    private func job(_ d: Download, _ sessions: ScriptedSession..., proxy: ProxyRoute? = .direct, routes: [String: ProxyRoute] = [:],
                      links: StubLinkProvider? = nil, bonding: BondingSettings = BondingSettings(enabled: true), fallback: FakeSwiftJob? = nil) -> RustDownloadJob {
         let queue = Queue(sessions)
         return RustDownloadJob(
             download: d,
-            proxy: proxy,
+            resolveProxy: { $0.host == d.url.host ? proxy : routes[$0.absoluteString] },
             linkProvider: links,
             bonding: bonding,
             hostCapStore: caps,
@@ -624,7 +624,7 @@ final class RustDownloadJobTests: XCTestCase {
 
     func test_noLinksWhenOffOrThroughAProxy() async throws {
         let proxied = ScriptedSession(), off = ScriptedSession()
-        let first = job(download(), proxied, proxy: .http(host: "p", port: 1, perAddress: false), links: StubLinkProvider([wifi, phone]))
+        let first = job(download(), proxied, proxy: ProxyRoute(hops: [.http(host: "p", port: 1)], perAddress: false), links: StubLinkProvider([wifi, phone]))
         let second = job(download("g.bin"), off, links: StubLinkProvider([wifi, phone]), bonding: BondingSettings())
         for (job, session) in [(first, proxied), (second, off)] {
             await job.start()
@@ -744,24 +744,50 @@ final class RustDownloadJobTests: XCTestCase {
 
     func test_specCarriesTheProxy() async throws {
         let session = ScriptedSession()
-        let job = job(download(), session, proxy: .http(host: "proxy.local", port: 8080, perAddress: true))
+        let job = job(download(), session, proxy: ProxyRoute(hops: [.http(host: "proxy.local", port: 8080), .direct], perAddress: true))
         await job.start()
         try await eventually("a session") { session.spec != nil }
-        XCTAssertEqual(session.spec?.proxy?.host, "proxy.local")
-        XCTAssertEqual(session.spec?.proxy?.port, 8080)
+        XCTAssertEqual(session.spec?.proxies, [.init(host: "proxy.local", port: 8080), .direct])
         XCTAssertEqual(session.spec?.proxyPerOrigin, true)
         await job.pause()
     }
 
     func test_specCarriesASocksProxyAndNoLinks() async throws {
         let session = ScriptedSession()
-        let job = job(download(), session, proxy: .socks(host: "socks.local", port: 1080, perAddress: true),
+        let job = job(download(), session, proxy: ProxyRoute(hops: [.socks(host: "socks.local", port: 1080)], perAddress: true),
                       links: StubLinkProvider([wifi, phone]))
         await job.start()
         try await eventually("a session") { session.spec != nil }
-        XCTAssertEqual(session.spec?.proxy, .init(kind: .socks5, host: "socks.local", port: 1080))
+        XCTAssertEqual(session.spec?.proxies, [.init(kind: .socks5, host: "socks.local", port: 1080)])
         XCTAssertEqual(session.spec?.proxyPerOrigin, true)
         XCTAssertNil(session.spec?.links)
+        await job.pause()
+    }
+
+    /// Without a proxy setting anywhere the engine gets none, and never asks.
+    func test_specWithoutAProxy() async throws {
+        let session = ScriptedSession()
+        let job = job(download(), session)
+        await job.start()
+        try await eventually("a session") { session.spec != nil }
+        XCTAssertNil(session.spec?.proxies)
+        XCTAssertNil(session.spec?.proxyPerOrigin)
+        await job.pause()
+    }
+
+    func test_answersWhichProxyLeadsToARedirectsServer() async throws {
+        let session = ScriptedSession()
+        let job = job(download(), session, proxy: ProxyRoute(hops: [.direct], perAddress: true),
+                      routes: ["https://cdn.test:443": ProxyRoute(hops: [.http(host: "p", port: 1), .direct], perAddress: true)])
+        await job.start()
+        try await eventually("a session") { session.spec != nil }
+        XCTAssertNil(session.spec?.proxies)
+        XCTAssertEqual(session.spec?.proxyPerOrigin, true)
+        session.emit(.routeNeeded(origin: "https://cdn.test:443"))
+        try await eventually("an answer") { session.commands == [.setRoute(origin: "https://cdn.test:443", proxies: [.init(host: "p", port: 1), .direct])] }
+        // No telling: the engine must hear that too, instead of waiting.
+        session.emit(.routeNeeded(origin: "https://other.test:443"))
+        try await eventually("an answer") { session.commands.last == .setRoute(origin: "https://other.test:443", proxies: []) }
         await job.pause()
     }
 
@@ -769,7 +795,7 @@ final class RustDownloadJobTests: XCTestCase {
     func test_aProxyTheEngineCannotUseGoesToSwift() async throws {
         let session = ScriptedSession()
         let swift = FakeSwiftJob()
-        let job = job(download(), session, proxy: .other, fallback: swift)
+        let job = job(download(), session, proxy: nil, fallback: swift)
         await job.start()
         try await eventually("the fallback") { swift.download != nil }
         XCTAssertNil(session.spec)

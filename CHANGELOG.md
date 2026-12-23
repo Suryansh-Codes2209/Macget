@@ -5,6 +5,7 @@ All notable changes to Macget. Format follows [Keep a Changelog](https://keepach
 ## [Unreleased]
 
 ### Changed
+- **New installs use up to 16 connections per download instead of 8.** Many servers limit the speed of each connection, so this can be much faster. MacGet still starts with 2 and backs off when a server refuses. If you already use MacGet, your number stays as it is: change it in Settings › Downloads.
 - **New download engine.** Downloads from websites now run on a new engine written in Rust. Your queue, settings and unfinished downloads carry over. Servers and proxies that only accept NTLM sign-in are no longer supported; MacGet says so when it meets one.
 - **Automatic proxies are followed exactly.** If your network uses an automatic proxy setup and its proxy is down, MacGet no longer connects around it. If the setup itself can't be loaded, such as a work network's at home, MacGet still connects directly.
 - **Proxies that need a password.** MacGet now asks for your proxy's user name and password when the proxy wants them, and can remember them in the Keychain. A proxy is never sent a website's password.

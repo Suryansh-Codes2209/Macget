@@ -7,10 +7,6 @@ struct TorrentSettingsView: View {
     @Bindable var vm: SettingsViewModel
     @Bindable var setup: TorrentSetupModel
 
-    /// Recomputed when the view appears rather than stored, so installing aria2
-    /// in another window is reflected without a relaunch.
-    @State private var aria2Installed = TorrentToolInstaller.isInstalled
-
     var body: some View {
         Form {
             Section {
@@ -18,29 +14,9 @@ struct TorrentSettingsView: View {
                 Text("BitTorrent uploads while it downloads and opens a listening port. MacGet doesn't search for or index torrents.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-
-                HStack(spacing: 6) {
-                    Image(systemName: aria2Installed ? "checkmark.circle.fill" : "exclamationmark.circle")
-                        .foregroundStyle(aria2Installed ? theme.blueInk : theme.warn)
-                    Text(aria2Installed
-                         ? "aria2 engine installed"
-                         : "aria2 engine not installed — needed for torrents")
-                        .font(.caption)
-                    Spacer()
-                    if !aria2Installed {
-                        Button("Install…") {
-                            setup.present(alreadyAcknowledged: vm.settings.torrentsEnabled) {
-                                aria2Installed = TorrentToolInstaller.isInstalled
-                            }
-                        }
-                        .controlSize(.small)
-                    }
-                }
             }
 
             Section("Seeding") {
-                // 0 disables the corresponding limit; aria2 stops at whichever
-                // limit is reached first.
                 HStack {
                     Text("Seed until ratio")
                     Spacer()
@@ -93,7 +69,7 @@ struct TorrentSettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                Text("Maximum peers and encryption take effect the next time the torrent engine starts.")
+                Text("A change to encryption takes effect once no torrent is running.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -121,14 +97,13 @@ struct TorrentSettingsView: View {
                 Text("Every piece is checked as it arrives regardless. This re-checks data already on disk each time a torrent resumes, which guards against damage from outside MacGet but re-reads the whole file — slow on large torrents.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Text("Port changes take effect the next time the torrent engine starts.")
+                Text("Port and DHT changes take effect once no torrent is running.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             .disabled(!vm.settings.torrentsEnabled)
         }
         .formStyle(.grouped)
-        .onAppear { aria2Installed = TorrentToolInstaller.isInstalled }
     }
 
     /// Turning the switch on routes through the acknowledgement sheet rather than
@@ -141,10 +116,7 @@ struct TorrentSettingsView: View {
                     vm.settings.torrentsEnabled = false
                     return
                 }
-                setup.present(alreadyAcknowledged: false) {
-                    vm.settings.torrentsEnabled = true
-                    aria2Installed = TorrentToolInstaller.isInstalled
-                }
+                setup.present { vm.settings.torrentsEnabled = true }
             }
         )
     }
@@ -158,10 +130,7 @@ struct TorrentSettingsView: View {
     }
 
     /// `AppSettings` only clamps this on decode/init, so typing 9000 here would
-    /// otherwise persist as 9000 while the engine (clamped in
-    /// `TorrentEngineOptions.init`) actually runs at 500 — the field would then
-    /// silently show the clamped value after the next launch. Clamping on write
-    /// keeps what's displayed and what's stored in agreement immediately.
+    /// otherwise persist as 9000 until the next launch.
     private var maxPeersBinding: Binding<Int> {
         Binding(
             get: { vm.settings.torrentMaxPeers },

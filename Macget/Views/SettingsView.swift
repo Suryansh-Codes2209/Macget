@@ -7,7 +7,6 @@ struct SettingsView: View {
     @State private var mediaToolStatus: String?
     /// nil until the first read of `HostCapStore` lands.
     @State private var learnedHostCount: Int?
-    @State private var torrentBondingFallback = false
     @AppStorage(AppearanceOverride.storageKey) private var appearance = AppearanceOverride.system.rawValue
     /// Lets the main window open a particular tab ("Network settings…", "Learn how").
     @AppStorage(SettingsTab.storageKey) private var tab = SettingsTab.general.rawValue
@@ -229,15 +228,6 @@ struct SettingsView: View {
         Form {
             Section {
                 Toggle("Combine internet connections", isOn: $vm.settings.bonding.enabled)
-                if let bondTorrents = TrackDBridge.bondTorrentsBinding(vm) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Toggle("Also combine connections for torrents", isOn: bondTorrents)
-                        Text("Off by default. Changing links restarts running torrents.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .disabled(!vm.settings.bonding.enabled)
-                }
                 if vm.settings.bonding.enabled {
                     if connections.links.isEmpty {
                         Text("Looking for connections…").foregroundStyle(.secondary)
@@ -256,16 +246,11 @@ struct SettingsView: View {
                             }
                         }
                     }
-                    if torrentBondingFallback {
-                        Label("Torrents are using only the default connection — the torrent engine couldn't bind to every link.", systemImage: "exclamationmark.triangle")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
                 }
             } header: {
                 Text("Combine connections")
             } footer: {
-                Text("Uses every enabled connection at once for multi-connection downloads and torrents — for example Wi-Fi plus a USB-tethered phone. Data from a tethered phone counts against your mobile plan. Downloads through a proxy, and servers that don't support resuming, use only the default connection.")
+                Text("Uses every enabled connection at once for multi-connection downloads — for example Wi-Fi plus a USB-tethered phone. Data from a tethered phone counts against your mobile plan. Torrents, downloads through a proxy, and servers that don't support resuming use only the default connection.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -356,10 +341,6 @@ struct SettingsView: View {
         .task {
             learnedHostCount = await HostCapStore.shared.learnedHostCount()
             connections.start()
-            torrentBondingFallback = await Aria2Daemon.shared.isBondingFallbackActive
-        }
-        .task(id: connections.links.map(\.id)) {
-            torrentBondingFallback = await Aria2Daemon.shared.isBondingFallbackActive
         }
     }
 

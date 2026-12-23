@@ -2,13 +2,13 @@ import Foundation
 import Network
 import OSLog
 
-/// Whether peers outside the router can reach aria2's listen port. Surfaced on
+/// Whether peers outside the router can reach the torrent engine's port. Surfaced on
 /// torrent snapshots so the UI can say "Port closed — fewer peers".
 enum TorrentPortStatus: String, Sendable, Codable, Equatable {
     /// The router forwarded the listen port (TCP and UDP) via NAT-PMP.
     case open
     /// Mapping was attempted and failed: no gateway, no NAT-PMP answer, an
-    /// error result, or a different external port than aria2 can announce.
+    /// error result, or a different external port than the engine announces.
     case closedNoMapping
     /// Not attempted (auto port mapping off) or not yet known.
     case unknown
@@ -103,8 +103,7 @@ protocol PortMappingTransport: Sendable {
     func exchange(_ request: Data, gateway: String) async throws -> Data
 }
 
-/// Keeps aria2's listen port forwarded on the router for as long as the daemon
-/// runs: maps TCP and UDP, renews at half the granted lifetime, deletes both
+/// Keeps the torrent engine's port forwarded on the router while it is open: maps TCP and UDP, renews at half the granted lifetime, deletes both
 /// on shutdown.
 actor PortMapper {
     static let shared = PortMapper(transport: UDPPortMappingTransport(), gateway: { await DefaultGateway.lookup() })
@@ -142,7 +141,7 @@ actor PortMapper {
                 return settle(.closedNoMapping, port: nil, gateway: nil)
             }
             guard response.externalPort == internalPort else {
-                // aria2 announces the port it listens on; a different external
+                // The engine announces the port it listens on; a different external
                 // port would send every inbound peer to a closed one.
                 log.info("Router offered external port \(response.externalPort) for \(internalPort); releasing it.")
                 await delete(internalPort: internalPort, gateway: gw)
@@ -155,7 +154,7 @@ actor PortMapper {
         return settle(.open, port: internalPort, gateway: gw)
     }
 
-    /// Delete both mappings and forget them. Called when aria2 shuts down.
+    /// Delete both mappings and forget them. Called when the engine closes.
     func unmapAll() async {
         renewTask?.cancel()
         renewTask = nil
@@ -223,7 +222,7 @@ enum DefaultGateway {
 
 /// NAT-PMP over UDP to `gateway:5351`, retransmitting at 250 ms, 500 ms and
 /// 1 s (RFC 6886 §3.1 doubles from 250 ms; three tries keeps a router without
-/// NAT-PMP from delaying aria2's launch by more than ~1.75 s).
+/// NAT-PMP from holding things up by more than ~1.75 s).
 struct UDPPortMappingTransport: PortMappingTransport {
     var timeouts: [TimeInterval] = [0.25, 0.5, 1.0]
 

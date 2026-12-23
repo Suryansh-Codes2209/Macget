@@ -29,11 +29,6 @@ final class LinkFilterTests: XCTestCase {
         XCTAssertEqual(LinkFilter.sorted([tether, eth, wifi]).map(\.id), ["en0", "en5", "en7"])
     }
 
-    func test_ipv4AddressesExcludeIPv6() {
-        let l = NetworkLink(id: "en0", displayName: "Wi-Fi", kind: .wifi, addresses: ["192.168.0.5", "2001:db8::1"], isDefaultRoute: true)
-        XCTAssertEqual(l.ipv4Addresses, ["192.168.0.5"])
-    }
-
     func test_aggregateSumsPerLinkAcrossDownloads() {
         func stat(_ id: String, _ kind: NetworkLink.Kind, _ speed: Double, estimate: Bool = false) -> LinkStat {
             LinkStat(linkID: id, displayName: id, kind: kind, speedBytesPerSec: speed, bytesThisSession: 10,

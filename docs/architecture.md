@@ -65,7 +65,7 @@ name, the disk checks, the record and the final move.
 
 ### Connection bonding
 
-When the user has two usable internet links (for example Wi-Fi plus a USB-tethered phone) and has enabled bonding, the engine splits the existing thread budget across the links of a range-capable download, and the normal piece scheduler lets the faster link finish more pieces. `BondingPolicy` decides which links may be used. Extra links are pinned with `IP_BOUND_IF`; the default route is left alone. A failure on an extra link only removes that link from that download. Host demotion judges the default link on its own throughput while bonding is active. Torrents use aria2's launch-only `--multiple-interface`, so a link change restarts the daemon. See the [design spec](superpowers/specs/2026-10-03-connection-bonding-design.md).
+When the user has two usable internet links (for example Wi-Fi plus a USB-tethered phone) and has enabled bonding, the engine splits the existing thread budget across the links of a range-capable download, and the normal piece scheduler lets the faster link finish more pieces. `BondingPolicy` decides which links may be used. Extra links are pinned with `IP_BOUND_IF`; the default route is left alone. A failure on an extra link only removes that link from that download. Host demotion judges the default link on its own throughput while bonding is active. Torrents use the default route only. See the [design spec](superpowers/specs/2026-10-03-connection-bonding-design.md).
 
 ### Adaptive parallelism
 
@@ -145,56 +145,27 @@ engine:
 
 ## BitTorrent
 
-`Macget/Engine/Torrent/` adds the third `DownloadKind`, layered the same way
-media is:
+`Macget/Engine/Torrent/` adds the third `DownloadKind`. The Rust engine does the
+work (`engine/macget-torrent`, on our copy of
+[librqbit](https://github.com/ikatson/rqbit) in `engine/vendor/`): finding
+peers, moving and checking the data, seeding.
 
-- `TorrentToolLocator` / `TorrentToolInstaller` find or install `aria2c`.
-  Unlike `yt-dlp`/`ffmpeg`, aria2 is **not** bundled — it links against
-  `openssl@3`, `libssh2`, `c-ares`, `sqlite`, and `gettext`, so vendoring it
-  would mean re-pathing and notarizing five dylibs. It's installed via Homebrew
-  on demand instead, which also means MacGet never redistributes GPL software.
-- `Aria2Daemon` owns a single `aria2c` process shared by every torrent: lazy
-  start, RPC on **loopback only** with an ephemeral port and a fresh 256-bit
-  secret per launch, and a clean `aria2.shutdown` on app termination.
-- `Aria2RPCClient` speaks JSON-RPC (`addUri`, `addTorrent`, `tellStatus`,
-  `pause`/`unpause`/`forceRemove`, `changeGlobalOption`). Every numeric field on
-  the wire is a decimal *string*.
-- `TorrentJob` is the structural twin of `MediaExtractionJob`, reporting through
-  the same `onStateChange`/`onSnapshot` callbacks so the list renders torrent
-  rows unchanged.
+- `RustTorrents` opens it with the first torrent, on one port with one DHT for
+  all of them, and closes it when the app quits.
+- `TorrentJob` runs one torrent and keeps its `Download` record, as
+  `RustDownloadJob` does for a file, so the list renders torrent rows unchanged.
+- `PortMapper` asks the router to forward the port (NAT-PMP).
 
-Two invariants worth knowing before touching this code:
+Worth knowing before touching this code:
 
-- **MacGet owns the queue, not aria2.** `--save-session`/`--input-file` are
-  deliberately unused: `queue.json` is the source of truth and MacGet re-adds
-  torrents itself, so letting aria2 restore its own session registers each info
-  hash twice and aria2 rejects the duplicate. Resume comes from `--continue`
-  plus the `.aria2` control file.
-- **A magnet has a metadata phase.** Its first GID downloads only the metainfo
-  and reaches `complete` with `completedLength == totalLength` — identical in
-  shape to a finished download. `TorrentJob.isAwaitingMetadata` suppresses
-  progress and completion until `followedBy` hands off to the real GID.
-
-Peer discovery, IPv6 DHT, and private-tracker handling each needed tuning that
-isn't obvious from the flag names alone. `--bt-request-peer-speed-limit` is a
-discovery ceiling, not a bandwidth cap — aria2 stops looking for new peers once
-it's above that number — so the old `10M` (~80 Mbps) was silently capping
-discovery at 8% of a gigabit link; it's now `100M`, and `--bt-max-peers` tracks
-`AppSettings.torrentMaxPeers` (default 200) instead of the hardcoded 100 it
-used before `TorrentEngineOptions.init(settings:)` started threading it
-through. IPv6 DHT is all-or-nothing: `--enable-dht6` and `--dht-listen-addr6`
-are emitted together or not at all, gated on both `torrentDHTEnabled` and a
-global-unicast IPv6 address actually being present, because `Aria2Daemon`
-has to discover that address itself via `getifaddrs` — there is no
-`--dht-listen-port6` in aria2, so `--dht-listen-port` alone covers IPv4 DHT,
-IPv6 DHT, and UDP trackers. Private torrents get an explicit gate rather than
-trusting aria2 to keep them off public trackers: aria2 turns off DHT for a
-`private` torrent on its own but still honors `--bt-tracker` unconditionally,
-and `tellStatus` never reports the flag back, so `TorrentMetainfo` reads it
-directly out of the bencode (deliberately as a structural parser, since
-`info.pieces` is raw SHA-1 that can itself contain the literal bytes
-`7:privatei1e`) and `TorrentTrackers` uses that to decide whether MacGet's
-compiled-in public tracker list gets appended at all.
+- **MacGet owns the queue.** The engine remembers no torrents. A pause ends the
+  torrent there, and a resume starts it again from what is on disk.
+- **A magnet has a metadata phase.** The engine reports `resolving` until peers
+  have sent the details; they are saved, so this happens once.
+- **Data counts as ours only once the engine has reported progress on it**
+  (`TorrentJob.ownsFiles`). Until then a file with the same name is the user's.
+- **Private torrents** only use their own trackers, one at a time in the
+  torrent's order, and never the DHT or MacGet's public tracker list.
 
 ---
 

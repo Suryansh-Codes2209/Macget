@@ -1,6 +1,6 @@
 # Torrents and video on Rust
 
-Date: 2026-12-23. Status: plan. Starts after the Swift HTTP engine is removed.
+Date: 2026-12-23. Status: torrents are done (T1 to T5); video is next.
 
 ## Decisions
 
@@ -19,9 +19,9 @@ Date: 2026-12-23. Status: plan. Starts after the Swift HTTP engine is removed.
 | Debian torrent, encrypted peers only | Same speed once running (about 10 MB/s), but up to 15 s slower to start |
 | YouTube 1080p stream (282 MB, open licence), our engine | Same file as yt-dlp's, 24 s; yt-dlp took about the same without its look-up |
 | yt-dlp 2026.06.09, the bundled version | **HTTP 403 on 3 of 3 YouTube videos**; 2026.12.12 works on all 3 |
-
 | A download aria2 left half done (killed, preallocated files, 3 files) | 62 of 70 MB found by re-checking, the rest downloaded, all files right |
 | Debian magnet through `macget-torrent`, 20 s, stop, resume | Details in 4 s, about 10 MB/s, stopped in 0.1 s, carried on at 125 MB at once |
+| The same through the app's queue (`DownloadEngine`), 20 s, pause, resume | 101 MB, carried on, 134 MB after 8 s more |
 
 There is no fair speed comparison with aria2 yet: it found no peers in the bare test set-up.
 
@@ -34,9 +34,9 @@ There is no fair speed comparison with aria2 yet: it found no peers in the bare 
 | Private torrents use only their first tracker, even if it is down | **Done** in our copy: the others in turn. Never several at once: private trackers forbid it |
 | Resumed data was reported to trackers as downloaded again, which counts against people on private trackers | **Fixed** in our copy |
 | Session-wide trackers are added to a private torrent that has one tracker | **Fixed** in our copy, and MacGet sets none. Add public ones per torrent, only once it is known not to be private |
-| Torrents over several links at once (one interface per session) | Drop `bondTorrents`. It was off by default and never verified on hardware |
+| Torrents over several links at once (one interface per session) | **Dropped** (`bondTorrents`). It was off by default and never verified on hardware |
 | Web seeds | Not supported. Accept for now |
-| NAT-PMP port mapping (it has UPnP only) | Keep `PortMapper` and pass the mapped port as `announce_port` |
+| NAT-PMP port mapping (it has UPnP only) | **Done:** `PortMapper` maps the port the engine listens on |
 
 ## Rules that carry over
 
@@ -50,10 +50,9 @@ There is no fair speed comparison with aria2 yet: it found no peers in the bare 
 1. **T1** `macget-torrent` crate: add, progress, pause, resume, remove, limits. Tests against a local seeder, no live network.
 2. **T2** Messages through `macget-ffi`, with fixtures.
 3. **T3** Encrypted connections (done first, with the start of the crate); fallback trackers for private torrents.
-4. **T4** `TorrentJob` runs on it. Existing aria2 downloads carry on by re-checking their data (tested, works).
-5. **T5** Remove aria2: daemon, RPC, Homebrew installer, `nettop` attribution, bonding for torrents.
-6. **V1** yt-dlp keeps itself up to date (official release, checksum verified, in Application Support, where `MediaToolLocator` already looks first). A bundled copy goes stale within months.
-7. **V2** Plain https streams download through the Rust engine: real resume, speed limit, combined links. Addresses expire, so a resume asks yt-dlp again. Streams in fragments (HLS, DASH) stay with yt-dlp.
+4. **T4 and T5**, together: `TorrentJob` runs on it. Existing aria2 downloads carry on by re-checking their data (tested, works). aria2 is gone: daemon, RPC, Homebrew installer, `nettop` attribution, bonding for torrents.
+5. **V1** yt-dlp keeps itself up to date (official release, checksum verified, in Application Support, where `MediaToolLocator` already looks first). A bundled copy goes stale within months.
+6. **V2** Plain https streams download through the Rust engine: real resume, speed limit, combined links. Addresses expire, so a resume asks yt-dlp again. Streams in fragments (HLS, DASH) stay with yt-dlp.
 
 ## To measure
 

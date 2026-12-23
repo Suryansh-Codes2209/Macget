@@ -47,7 +47,7 @@ final class TorrentPerformanceSettingsTests: XCTestCase {
     }
 
     /// A clamp applied in `init` but not in `init(from:)` lets a hand-edited
-    /// settings.json smuggle an out-of-range value straight into aria2.
+    /// settings.json smuggle an out-of-range value straight into the engine.
     func test_decodeClampsOutOfRangeMaxPeers() throws {
         let json = Data(#"{"torrentMaxPeers":9000}"#.utf8)
         XCTAssertEqual(try JSONDecoder().decode(AppSettings.self, from: json).torrentMaxPeers, 500)

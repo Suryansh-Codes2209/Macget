@@ -43,14 +43,13 @@ struct Download: Identifiable, Codable, Sendable, Equatable {
     /// For `.torrent`: lowercase hex info hash, known up-front for magnets and
     /// after metadata for `.torrent` files.
     var torrentInfoHash: String?
-    /// For `.torrent`: the file list, once aria2 has resolved metadata. Drives the
-    /// selection sheet and `--select-file`.
+    /// For `.torrent`: the file list, once the torrent's details are known.
+    /// Drives the selection sheet.
     var torrentFiles: [TorrentFileEntry]?
     /// For `.torrent`: bytes uploaded, so the row can show a share ratio.
     var uploadedBytes: Int64?
-    /// For `.torrent`: base64 of the original `.torrent` file, so a resume after
-    /// relaunch can re-add it without the user re-picking the file. Magnets don't
-    /// need this — their URI is already in `url`.
+    /// For `.torrent`: the `.torrent` file, so a resume after a relaunch can start it
+    /// again. For a magnet, what its peers sent, so it isn't looked up twice.
     var torrentFileData: Data?
 
     init(

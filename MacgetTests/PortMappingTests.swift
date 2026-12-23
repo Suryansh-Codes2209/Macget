@@ -98,7 +98,7 @@ final class PortMappingTests: XCTestCase {
         XCTAssertNil(port)
     }
 
-    /// aria2 can only announce the port it listens on, so a different external
+    /// The engine can only announce the port it listens on, so a different external
     /// port is as good as none — release it and report closed.
     func test_differentExternalPortIsReleasedAndClosed() async {
         let transport = FakeNATPMPTransport(grant: { $0.externalPort == 0 ? 0 : $0.externalPort + 1 })

@@ -9,7 +9,7 @@ final class AppSupportTests: XCTestCase {
         XCTAssertTrue(AppSupport.isIsolated)
         let real = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].standardizedFileURL.path
         let used = [AppSupport.root, AppSupport.directory, SettingsStore.fileURL, CatalogStore.fileURL,
-                    CaptureInbox.defaultDirectory, Aria2Daemon.supportDirectory, MediaToolLocator.appSupportBinDirectory]
+                    CaptureInbox.defaultDirectory, MediaToolLocator.appSupportBinDirectory]
         for url in used {
             XCTAssertFalse(url.standardizedFileURL.path.hasPrefix(real), url.path)
         }

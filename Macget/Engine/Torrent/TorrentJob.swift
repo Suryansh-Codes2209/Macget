@@ -1,425 +1,254 @@
 import Foundation
 import OSLog
 
-/// Coordinator-equivalent for a `kind == .torrent` download.
+/// Runs one torrent, for `DownloadEngine`: the counterpart of
+/// `RustDownloadJob`. The Rust engine finds peers, moves and checks the bytes
+/// and seeds; this actor keeps the `Download` record and reports to the UI.
 ///
-/// Structural twin of `MediaExtractionJob`: it drives an external process (here
-/// the shared `aria2c` daemon, over JSON-RPC) and reports through the same
-/// `onStateChange`/`onSnapshot` callbacks the engine wires for
-/// `RustDownloadJob`, so the list view renders torrent rows unchanged.
+/// The engine has no pause. A pause ends the torrent there, and a resume starts
+/// it again from what is on disk.
 actor TorrentJob {
     private(set) var download: Download
     private let options: TorrentEngineOptions
-    private let daemon: Aria2Daemon
+    private let engine: any TorrentEngine
+    private let onStateChange: @Sendable (Download) async -> Void
+    private let onSnapshot: @Sendable (DownloadSnapshot) async -> Void
+    /// Seeding is over (or was stopped). The record stays completed.
+    private let onSeedingEnded: @Sendable () async -> Void
 
-    /// aria2's handle for this download. Reassigned when a magnet's metadata
-    /// resolves — aria2 completes the metadata GID and spawns a new one for the
-    /// real transfer, reported via `followedBy`.
-    private var gid: String?
-    private var client: Aria2RPCClient?
-    private var pollTask: Task<Void, Never>?
-    private let log = Logger(subsystem: "com.macget", category: "TorrentJob")
-
-    /// Set while the user asked to pause/cancel, so a poll in flight doesn't
-    /// clobber the resulting state.
-    private var isStopping = false
-
-    /// True between adding a magnet and following aria2's metadata handoff.
-    ///
-    /// A magnet's first GID downloads only the *metainfo* (a few hundred KB).
-    /// That GID reaches `complete` with `completedLength == totalLength`, which
-    /// looks exactly like a finished download — mark the row complete there and
-    /// the real multi-gigabyte transfer never gets reported at all.
-    private var isAwaitingMetadata = false
-
-    /// Polls remaining in which to check a resolved magnet's `private` flag.
-    ///
-    /// aria2 writes `<infoHash>.torrent` (via `--bt-save-metadata`) a moment
-    /// after `followedBy` appears, so checking once at the handoff can lose the
-    /// race. Ten polls at 250ms is 2.5s — long enough, and bounded so a torrent
-    /// with no metadata file never re-reads forever.
-    private var privateCheckPollsRemaining = 0
-
-    let onStateChange: @Sendable (Download) async -> Void
-    let onSnapshot: @Sendable (DownloadSnapshot) async -> Void
-
-    /// Matches `RustDownloadJob`'s publish cadence so the UI updates at one
-    /// rate regardless of download kind.
-    private static let pollInterval = Duration.milliseconds(250)
+    private var runTask: Task<Void, Never>?
+    private var session: (any RustTorrentHandle)?
+    /// Pause, cancel or shutdown asked for the stop and reports the state itself.
+    private var stopRequested = false
+    /// Why this job is stopping the torrent on its own.
+    private var failure: (any Error)?
 
     init(
         download: Download,
         options: TorrentEngineOptions,
-        daemon: Aria2Daemon = .shared,
+        engine: any TorrentEngine,
         onStateChange: @escaping @Sendable (Download) async -> Void,
-        onSnapshot: @escaping @Sendable (DownloadSnapshot) async -> Void
+        onSnapshot: @escaping @Sendable (DownloadSnapshot) async -> Void,
+        onSeedingEnded: @escaping @Sendable () async -> Void = {}
     ) {
         self.download = download
         self.options = options
-        self.daemon = daemon
+        self.engine = engine
         self.onStateChange = onStateChange
         self.onSnapshot = onSnapshot
+        self.onSeedingEnded = onSeedingEnded
     }
 
-    var currentDownload: Download { download }
+    // MARK: - Commands
 
-    // MARK: - Lifecycle
-
-    func start() async {
-        guard pollTask == nil, !download.status.isTerminal else { return }
-        // Torrents report one aggregate progress number, so a single synthetic
-        // chunk carries it — same trick `MediaExtractionJob` uses.
-        if download.chunks.isEmpty {
-            download.chunks = [Chunk(startByte: 0, endByte: -1)]
-        }
-        isStopping = false
-
-        do {
-            let client = try await daemon.client(options: options)
-            // A restart can suspend this job while it awaits the daemon.
-            guard !isStopping else { return }
-            self.client = client
-            let gid = try await add(using: client)
-            guard !isStopping else { return }
-            self.gid = gid
-            download.status = .downloading
-            download.error = nil
-            await onStateChange(download)
-            startPolling()
-        } catch {
-            await fail(with: error)
-        }
+    func start() {
+        guard runTask == nil, !stopRequested, !download.status.isTerminal else { return }
+        runTask = Task { await self.run() }
     }
 
-    /// Add-time tracker decision, pure so it can be tested without a daemon.
-    ///
-    /// A magnet passes `nil` here: its `private` flag is unknowable until
-    /// metadata arrives, and the metadata fetch itself needs peers. It is
-    /// corrected at the handoff by `dropTrackersIfPrivate`.
-    static func trackerOption(torrentFileData: Data?, addPublicTrackers: Bool) -> String? {
-        let isPrivate = torrentFileData.map(TorrentMetainfo.isPrivate) ?? false
-        return TorrentTrackers.option(isPrivate: isPrivate, enabled: addPublicTrackers)
-    }
-
-    private func add(using client: Aria2RPCClient) async throws -> String {
-        var addOptions: [String: String] = ["dir": download.destinationFolder.path]
-        // Honour an existing file selection across a resume.
-        if let files = download.torrentFiles, !files.isEmpty {
-            let selected = files.filter(\.selected).map { String($0.index) }
-            // Selecting nothing would download nothing; treat it as "everything".
-            if !selected.isEmpty, selected.count != files.count {
-                addOptions["select-file"] = selected.joined(separator: ",")
-            }
-        }
-        if let trackers = Self.trackerOption(
-            torrentFileData: download.torrentFileData,
-            addPublicTrackers: options.addPublicTrackers
-        ) {
-            addOptions["bt-tracker"] = trackers
-        }
-
-        if let data = download.torrentFileData {
-            // A .torrent carries its own metainfo, so there's no metadata phase.
-            isAwaitingMetadata = false
-            return try await client.addTorrent(data, options: addOptions)
-        }
-        isAwaitingMetadata = true
-        return try await client.addURI(download.url.absoluteString, options: addOptions)
-    }
-
-    private func startPolling() {
-        pollTask = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let self else { return }
-                let keepGoing = await self.poll()
-                if !keepGoing { return }
-                try? await Task.sleep(for: Self.pollInterval)
-            }
-        }
-    }
-
-    // MARK: - Polling
-
-    /// One status poll. Returns false when the job has reached a terminal state
-    /// and polling should stop.
-    private func poll() async -> Bool {
-        guard !isStopping, let client, let gid else { return false }
-
-        let status: Aria2Status
-        do {
-            status = try await client.tellStatus(gid: gid)
-        } catch {
-            // A transport blip shouldn't kill a running torrent; a persistent
-            // failure will surface when the daemon is gone.
-            if case Aria2Error.rpc = error {
-                await fail(with: error)
-                return false
-            }
-            return true
-        }
-
-        // Magnet metadata resolved: aria2 finishes the metadata GID and hands off
-        // to a new one. Follow it, otherwise progress freezes at 0 forever.
-        if let next = status.followedBy.first {
-            self.gid = next
-            isAwaitingMetadata = false
-            // The metadata GID's totals describe the metainfo, not the content.
-            // Clear them so the child's real size replaces them cleanly.
-            download.totalBytes = nil
-            if let index = download.chunks.indices.first {
-                download.chunks[index].bytesWritten = 0
-            }
-            log.info("Following metadata handoff \(gid, privacy: .public) → \(next, privacy: .public)")
-            privateCheckPollsRemaining = 10
-            return true
-        }
-
-        // While only metainfo is moving, report an indeterminate "preparing"
-        // state rather than the metainfo's own byte counts.
-        if isAwaitingMetadata {
-            if status.isError {
-                await fail(with: Self.friendlyError(status.errorMessage))
-                return false
-            }
-            await onSnapshot(
-                DownloadSnapshot(
-                    id: download.id,
-                    status: .downloading,
-                    bytesDownloaded: 0,
-                    totalBytes: nil,
-                    speedBytesPerSec: 0,
-                    etaSeconds: nil,
-                    phase: .preparing
-                )
-            )
-            return true
-        }
-
-        await adoptMetadata(from: status)
-
-        if privateCheckPollsRemaining > 0 {
-            await dropTrackersIfPrivate(status: status)
-        }
-
-        if status.isError {
-            await fail(with: Self.friendlyError(status.errorMessage))
-            return false
-        }
-        if status.isRemoved {
-            return false
-        }
-
-        let downloaded = status.completedLength
-        if let index = download.chunks.indices.first {
-            download.chunks[index].bytesWritten = downloaded
-        }
-        download.uploadedBytes = status.uploadLength
-
-        // "Complete" for a torrent means the *download* finished. aria2 keeps the
-        // GID active while seeding, so MacGet reports completion but leaves the
-        // job running until aria2 stops it at the ratio/time limit.
-        let seeding = status.isComplete || (status.totalLength > 0 && downloaded >= status.totalLength)
-
-        var links: [LinkStat] = []
-        if !options.bondingAddresses.isEmpty, !seeding {
-            // Only links aria2 is actually bound to: a link that appeared since
-            // launch is usable but carries none of this torrent's traffic.
-            let bound = Set(options.bondingAddresses)
-            let usable = await NetworkLinkMonitor.shared.usableLinks()
-                .filter { $0.addresses.contains(where: bound.contains) }
-            links = await TorrentLinkAttributor.shared.linkStats(
-                for: download.id, speed: Double(status.downloadSpeed), links: usable)
-        }
-
-        let portStatus = await daemon.portStatus
-        await onSnapshot(
-            DownloadSnapshot(
-                id: download.id,
-                status: seeding ? .completed : .downloading,
-                bytesDownloaded: downloaded,
-                totalBytes: status.totalLength > 0 ? status.totalLength : nil,
-                speedBytesPerSec: Double(status.downloadSpeed),
-                etaSeconds: Self.eta(total: status.totalLength, done: downloaded, speed: status.downloadSpeed),
-                uploadSpeedBytesPerSec: Double(status.uploadSpeed),
-                uploadedBytes: status.uploadLength,
-                seeders: status.numSeeders,
-                peers: status.connections,
-                isSeeding: seeding,
-                torrentPortStatus: portStatus,
-                links: links
-            )
-        )
-
-        if seeding, download.status != .completed {
-            download.status = .completed
-            download.completedAt = Date()
-            if download.totalBytes == nil, status.totalLength > 0 {
-                download.totalBytes = status.totalLength
-            }
-            await onStateChange(download)
-            // Keep polling: uploads continue until aria2 hits the seed limit, and
-            // the row should keep showing the ratio climb.
-        }
-        return true
-    }
-
-    /// Copy torrent metadata onto the model the first time aria2 reports it, and
-    /// **publish** the result.
-    ///
-    /// Publishing is the whole point: snapshots carry live progress, but the
-    /// torrent's real name and file list are persisted model state. Without an
-    /// `onStateChange` here the row keeps its provisional name forever and the
-    /// file-selection sheet never populates.
-    private func adoptMetadata(from status: Aria2Status) async {
-        var changed = false
-
-        if let hash = status.infoHash, download.torrentInfoHash != hash {
-            download.torrentInfoHash = hash
-            changed = true
-        }
-        if let name = status.name, !name.isEmpty, !download.userSpecifiedFilename {
-            let sanitized = FilenameResolver.sanitize(name)
-            if download.filename != sanitized {
-                download.filename = sanitized
-                changed = true
-            }
-        }
-        if download.totalBytes != status.totalLength, status.totalLength > 0 {
-            download.totalBytes = status.totalLength
-            changed = true
-        }
-        if download.torrentFiles == nil, !status.files.isEmpty {
-            download.torrentFiles = status.files.map {
-                TorrentFileEntry(index: $0.index, path: $0.path, length: $0.length, selected: $0.selected)
-            }
-            changed = true
-        }
-
-        if changed {
-            await onStateChange(download)
-        }
-    }
-
-    /// A magnet's trackers were injected before its `private` flag was knowable.
-    /// Once metadata lands, strip them if the torrent turns out to be private.
-    ///
-    /// Best-effort throughout: a failure here leaves a private torrent announcing
-    /// to public trackers, which is bad, but tearing the download down over it
-    /// would be worse and fixes nothing.
-    private func dropTrackersIfPrivate(status: Aria2Status) async {
-        privateCheckPollsRemaining -= 1
-        guard options.addPublicTrackers,
-              let client,
-              let gid,
-              let infoHash = status.infoHash ?? download.torrentInfoHash
-        else { return }
-
-        let url = TorrentTrackers.metainfoURL(infoHash: infoHash, in: download.destinationFolder)
-        guard let data = try? Data(contentsOf: url) else { return }   // not written yet; retry next poll
-
-        privateCheckPollsRemaining = 0
-        guard TorrentMetainfo.isPrivate(data) else { return }
-
-        do {
-            // An empty value clears the injected list without touching the
-            // torrent's own trackers.
-            try await client.changeOption(gid: gid, options: ["bt-tracker": ""])
-            log.info("Dropped injected trackers from private torrent \(infoHash, privacy: .public)")
-        } catch {
-            log.error("Could not drop trackers from private torrent: \(error.localizedDescription, privacy: .public)")
-        }
-    }
-
-    /// Turn aria2's internal wording into something a user can act on.
-    static func friendlyError(_ message: String?) -> Error {
-        guard let message, !message.isEmpty else {
-            return Aria2Error.rpc(code: -1, message: "torrent failed")
-        }
-        if message.contains("is already registered") {
-            return Aria2Error.rpc(
-                code: -1,
-                message: "This torrent is already in the queue."
-            )
-        }
-        return Aria2Error.rpc(code: -1, message: message)
-    }
-
-    static func eta(total: Int64, done: Int64, speed: Int64) -> TimeInterval? {
-        // Below 1 KB/s the estimate is noise — same threshold as `SpeedMeter`.
-        guard total > 0, speed > 1024, done < total else { return nil }
-        return TimeInterval(total - done) / TimeInterval(speed)
-    }
-
-    // MARK: - Control
-
+    /// Keeps what was downloaded, status `paused`. Stops a seeding torrent for good.
     func pause() async {
-        isStopping = true
-        pollTask?.cancel()
-        pollTask = nil
-        // The engine drops a paused job and Resume re-adds the torrent through
-        // the scheduler, so take it out of aria2 entirely: a paused GID left
-        // behind makes the re-add fail with "InfoHash … is already registered".
-        // Data and the `.aria2` control file stay on disk; `--continue` picks
-        // them up. Best-effort — MacGet's own state is the source of truth.
-        await releaseFromDaemon()
-        guard !download.status.isTerminal else { return }
+        await stop()
+        guard download.status == .downloading || download.status == .queued else { return }
         download.status = .paused
         await onStateChange(download)
     }
 
-    func resume() async {
-        guard download.status == .paused || download.status == .failed else { return }
-        // aria2 keeps paused downloads in its queue, so unpause is enough — but
-        // after a relaunch the GID is gone and we re-add instead.
-        if let client, let gid, (try? await client.unpause(gid: gid)) != nil {
-            isStopping = false
-            download.status = .downloading
-            download.error = nil
-            await onStateChange(download)
-            startPolling()
-            return
-        }
-        await start()
-    }
-
+    /// Stops, status `cancelled` unless it had finished. The data stays.
     func cancel() async {
-        isStopping = true
-        pollTask?.cancel()
-        pollTask = nil
-        if let client, let gid {
-            _ = try? await client.forceRemove(gid: gid)
-            try? await client.removeDownloadResult(gid: gid)
-        }
+        await stop()
         guard !download.status.isTerminal else { return }
         download.status = .cancelled
         await onStateChange(download)
     }
 
-    /// Stop polling without changing state — used at app shutdown, where the
-    /// daemon persists its own session and will resume on next launch.
-    func suspendForShutdown() async {
-        isStopping = true
-        pollTask?.cancel()
-        pollTask = nil
+    /// Stops for app shutdown. The status stays, so launch starts it again (or
+    /// shows it paused, per `resumeOnLaunch`).
+    func suspend() async {
+        await stop()
+        await onStateChange(download)
     }
 
-    /// Remove this job's GID (and its stopped result) from aria2.
-    private func releaseFromDaemon() async {
-        guard let client, let gid else { return }
-        _ = try? await client.forceRemove(gid: gid)
-        try? await client.removeDownloadResult(gid: gid)
-        self.gid = nil
+    /// Download these files, numbered from 1, and leave out the others.
+    func selectFiles(_ indices: Set<Int>) async {
+        guard let files = download.torrentFiles else { return }
+        download.torrentFiles = files.map { var f = $0; f.selected = indices.contains(f.index); return f }
+        session?.send(.setFiles(indices.sorted()))
+        await onStateChange(download)
     }
 
-    private func fail(with error: Error) async {
-        pollTask?.cancel()
-        pollTask = nil
-        // A retry re-adds the torrent; don't leave the old GID registered.
-        await releaseFromDaemon()
-        guard !download.status.isTerminal else { return }
+    /// Ends the torrent and waits until the engine has let go of the files.
+    private func stop() async {
+        stopRequested = true
+        session?.send(.cancel)
+        await runTask?.value
+    }
+
+    // MARK: - Running
+
+    private func run() async {
+        guard !stopRequested else { return }
+        // Progress counts only for files we know. Without them nothing in the
+        // folder is ours (see `Self.ownsFiles`).
+        if download.torrentFiles == nil { download.chunks = [] }
+        download.status = .downloading
+        download.error = nil
+        await onStateChange(download)
+
+        let session: any RustTorrentHandle
+        do {
+            session = try await engine.start(makeSpec(), options: options)
+        } catch {
+            await fail(with: error)
+            return
+        }
+        self.session = session
+        // Asked while the engine was starting.
+        if stopRequested { session.send(.cancel) }
+        var ended = false
+        for await event in session.events {
+            if event.isTerminal { ended = true }
+            await handle(event)
+        }
+        self.session = nil
+        if !ended { await fail(with: TorrentError.failed(.internal, "no terminal event")) }
+    }
+
+    /// What is in the folder is this torrent's: the engine has written there.
+    /// Until then a file with the same name is somebody else's, and must be
+    /// neither written over nor deleted.
+    static func ownsFiles(_ download: Download) -> Bool {
+        download.torrentFiles != nil && !download.chunks.isEmpty
+    }
+
+    func makeSpec() -> RustTorrentSpec {
+        var spec = RustTorrentSpec(folder: download.destinationFolder.path)
+        if let data = download.torrentFileData { spec.torrent = data } else { spec.magnet = download.url.absoluteString }
+        // Choosing nothing means everything.
+        if let files = download.torrentFiles {
+            let selected = files.filter(\.selected).map(\.index)
+            if !selected.isEmpty, selected.count != files.count { spec.files = selected }
+        }
+        if Self.ownsFiles(download) { spec.resume = true }
+        if options.verifyOnResume { spec.verify = true }
+        if options.addPublicTrackers { spec.publicTrackers = TorrentTrackers.bundled }
+        spec.maxPeers = options.maxPeers
+        if options.seedRatio > 0 { spec.seedRatio = options.seedRatio }
+        // Both 0: don't seed at all.
+        if options.seedMinutes > 0 || options.seedRatio <= 0 { spec.seedMinutes = options.seedMinutes }
+        spec.uploaded = download.uploadedBytes
+        return spec
+    }
+
+    private func handle(_ event: RustTorrentEvent) async {
+        switch event {
+        case .resolving:
+            await publish(nil, preparing: true)
+        case .metadata(let m):
+            await adopt(m)
+        case .progress(let p):
+            await progress(p)
+        case .done(let uploaded), .stopped(let uploaded):
+            download.uploadedBytes = uploaded
+            if let failure {
+                await fail(with: failure)
+            } else if download.status == .completed {
+                // Settle the row: its last snapshot said "seeding".
+                await onStateChange(download)
+                await publish(nil)
+                await onSeedingEnded()
+            } else if !stopRequested {
+                await fail(with: TorrentError.failed(.internal, "stopped by itself"))
+            }
+        case .failed(let kind, let message):
+            Log.engine.error("Torrent failed (\(kind.rawValue, privacy: .public)): \(message, privacy: .private)")
+            await fail(with: TorrentError.failed(kind, message))
+        }
+    }
+
+    /// The real name, the files, and a `.torrent` so that a magnet isn't looked
+    /// up again. Saved with the queue, so this goes out as a state.
+    private func adopt(_ m: RustTorrentEvent.Metadata) async {
+        download.torrentInfoHash = m.infoHash
+        // As it is on disk, so not sanitized: the engine has checked it.
+        download.filename = m.name
+        download.torrentFiles = m.files.map {
+            TorrentFileEntry(index: $0.index, path: $0.path, length: $0.length, selected: $0.selected)
+        }
+        download.torrentFileData = m.torrent
+        let total = m.files.filter(\.selected).reduce(0) { $0 + $1.length }
+        download.totalBytes = total
+        if let available = DiskSpaceChecker.availableBytes(at: download.destinationFolder),
+           let required = DownloadFiles.preflightDiskShortfall(total: total, alreadyWritten: download.bytesDownloaded, available: available) {
+            failure = DownloadFileError.insufficientDiskSpace(required: required, available: available)
+            session?.send(.cancel)
+        }
+        await onStateChange(download)
+    }
+
+    private func progress(_ p: RustTorrentEvent.Progress) async {
+        var changed = false
+        if download.chunks.isEmpty {
+            // One stands for all: a torrent has no pieces of its own here.
+            download.chunks = [Chunk(startByte: 0, endByte: -1)]
+            changed = true
+        }
+        // While checking, `bytes` says how far that got, not what we have.
+        if p.state != .checking {
+            download.chunks[0].bytesWritten = p.bytes
+            download.uploadedBytes = p.uploaded
+            if p.total > 0, download.totalBytes != p.total {
+                download.totalBytes = p.total
+                changed = true
+            }
+        }
+        if p.state == .seeding, download.status != .completed {
+            download.status = .completed
+            download.completedAt = Date()
+            changed = true
+            // MacGet up to 1.7 used aria2, which keeps its notes next to the data.
+            try? FileManager.default.removeItem(atPath: download.destinationURL.path + ".aria2")
+        }
+        if changed { await onStateChange(download) }
+        await publish(p, preparing: p.state == .checking)
+    }
+
+    private func publish(_ p: RustTorrentEvent.Progress?, preparing: Bool = false) async {
+        let p = preparing ? nil : p
+        await onSnapshot(DownloadSnapshot(
+            id: download.id,
+            status: download.status,
+            bytesDownloaded: download.bytesDownloaded,
+            totalBytes: download.totalBytes,
+            speedBytesPerSec: p?.downloadSpeed ?? 0,
+            etaSeconds: p.flatMap { Self.eta(total: $0.total, done: $0.bytes, speed: $0.downloadSpeed) },
+            phase: preparing ? .preparing : nil,
+            uploadSpeedBytesPerSec: p?.uploadSpeed ?? 0,
+            uploadedBytes: download.uploadedBytes,
+            seeders: p?.seeders,
+            peers: p?.peers,
+            isSeeding: p?.state == .seeding,
+            torrentPortStatus: await engine.portStatus
+        ))
+    }
+
+    static func eta(total: Int64, done: Int64, speed: Double) -> TimeInterval? {
+        // Below 1 KB/s the estimate is noise — same threshold as `SpeedMeter`.
+        guard total > 0, speed > 1024, done < total else { return nil }
+        return TimeInterval(total - done) / speed
+    }
+
+    private func fail(with error: any Error) async {
+        guard !download.status.isTerminal else {
+            // It had finished: only the seeding broke off.
+            if download.status == .completed {
+                await publish(nil)
+                await onSeedingEnded()
+            }
+            return
+        }
         download.status = .failed
         download.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-        log.error("Torrent \(self.download.id, privacy: .public) failed: \(self.download.error ?? "", privacy: .public)")
         await onStateChange(download)
     }
 }

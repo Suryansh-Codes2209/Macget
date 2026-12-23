@@ -129,7 +129,7 @@ final class AppEnvironment {
 
     // MARK: - Torrents
 
-    /// Drives the "turn on torrent support" acknowledgement + aria2 install.
+    /// Drives the "turn on torrent support" acknowledgement.
     let torrentSetup = TorrentSetupModel()
 
     /// Enqueue a magnet link. Gated behind the (off-by-default) torrent setting,
@@ -203,21 +203,18 @@ final class AppEnvironment {
         }
     }
 
-    /// Run `action` once torrents are enabled and aria2 is present, prompting for
-    /// both if needed. Unlike media extraction — which is silently switched on —
+    /// Run `action` once torrents are enabled, asking first if they aren't. Unlike media extraction — which is silently switched on —
     /// this always asks, because BitTorrent uploads on the user's connection.
     private func requireTorrentSupport(then action: @escaping () -> Void) {
-        if settings.torrentsEnabled, TorrentToolInstaller.isInstalled {
+        if settings.torrentsEnabled {
             action()
             return
         }
-        torrentSetup.present(alreadyAcknowledged: settings.torrentsEnabled) { [weak self] in
+        torrentSetup.present { [weak self] in
             guard let self else { return }
-            if !self.settings.torrentsEnabled {
-                var updated = self.settings
-                updated.torrentsEnabled = true
-                self.updateSettings(updated)
-            }
+            var updated = self.settings
+            updated.torrentsEnabled = true
+            self.updateSettings(updated)
             action()
         }
     }

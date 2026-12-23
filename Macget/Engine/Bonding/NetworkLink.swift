@@ -1,8 +1,8 @@
 import Foundation
 
 /// One usable internet link — a physical interface that currently reaches the
-/// internet. Identified by BSD name, which is what Network.framework, aria2 and
-/// `nettop` all agree on.
+/// internet. Identified by BSD name, which is what Network.framework and
+/// the Rust engine agree on.
 struct NetworkLink: Sendable, Hashable, Identifiable {
     enum Kind: String, Sendable, CaseIterable {
         case wiredEthernet, wifi, tethered, other
@@ -15,6 +15,4 @@ struct NetworkLink: Sendable, Hashable, Identifiable {
     let addresses: [String]
     let isDefaultRoute: Bool
 
-    /// aria2's `--multiple-interface` binds by address; IPv4 is the reliable family.
-    var ipv4Addresses: [String] { addresses.filter { !$0.contains(":") } }
 }

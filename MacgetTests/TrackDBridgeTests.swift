@@ -2,27 +2,9 @@ import XCTest
 import SwiftUI
 @testable import Macget
 
-/// The bridge maps the engine-reliability fields (port status, waiting-to-retry,
-/// bondTorrents) onto what the Stage & Shelf views render.
+/// The bridge maps the engine-reliability fields (port status, waiting-to-retry) onto what the Stage & Shelf views render.
 @MainActor
 final class TrackDBridgeTests: XCTestCase {
-
-    private final class Host: SettingsHost {
-        var settings = AppSettings()
-        var onSettingsChanged: ((AppSettings) -> Void)?
-        let torrentSetup = TorrentSetupModel()
-        func updateSettings(_ newSettings: AppSettings) { settings = newSettings }
-    }
-
-    func test_bondTorrentsToggle_readsAndWritesTheSetting() throws {
-        let host = Host()
-        let vm = SettingsViewModel(host: host, initial: host.settings)
-        let binding = try XCTUnwrap(TrackDBridge.bondTorrentsBinding(vm))
-        XCTAssertFalse(binding.wrappedValue, "torrents must not bond by default")
-        binding.wrappedValue = true
-        XCTAssertTrue(host.settings.bondTorrents)
-        XCTAssertTrue(binding.wrappedValue)
-    }
 
     func test_portNote_followsTheSnapshotPortStatus() {
         var row = makeRow("t", kind: .torrent)

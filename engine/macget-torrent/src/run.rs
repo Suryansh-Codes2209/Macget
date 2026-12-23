@@ -138,7 +138,8 @@ pub enum Event {
     /// Asking peers what a magnet link contains.
     Resolving,
     Metadata(Metadata),
-    /// Every 250 ms.
+    /// Every 250 ms. The first one means the files in the folder are this
+    /// torrent's: before it, a failure left them alone, and a resume would not be safe.
     Progress(Progress),
     /// Downloaded, and a seeding limit was reached.
     Done { uploaded: u64 },
@@ -242,6 +243,8 @@ impl Run {
         let plan = plan(&self.spec, torrent, peers)?;
         self.emit(Event::Metadata(plan.metadata.clone()));
         let handle = self.add(&plan).await?;
+        // Always one: it says that what is in the folder is ours from here on.
+        self.emit(Event::Progress(progress(&handle.stats(), self.spec.uploaded)));
         let end = self.watch(&handle).await;
         // Resumable, unless there is nothing left to download.
         self.release(&plan, &handle, !matches!(end, Ok(Event::Done { .. }))).await;

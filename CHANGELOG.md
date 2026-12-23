@@ -9,7 +9,12 @@ All notable changes to Macget. Format follows [Keep a Changelog](https://keepach
 - **Automatic proxies are followed exactly.** If your network uses an automatic proxy setup and its proxy is down, MacGet no longer connects around it. If the setup itself can't be loaded, such as a work network's at home, MacGet still connects directly.
 - **Proxies that need a password.** MacGet now asks for your proxy's user name and password when the proxy wants them, and can remember them in the Keychain. A proxy is never sent a website's password.
 
+- **Torrents are built in.** MacGet has its own torrent engine now, so there is nothing to install any more, and torrents already in your queue carry on. You can change which files to download without restarting a torrent. "Also combine connections for torrents" is gone: torrents use your main connection.
+- **A torrent never replaces a file you already have.** If a file with the same name is in the folder, MacGet stops and tells you.
+
 ### Fixed
+- **Private torrents reach their other trackers** when the first one is down.
+- **Seeding limits work as described.** Setting the time limit to 0 now skips that limit instead of ending the seeding at once.
 - **A crash no longer loses your progress.** MacGet now saves how far each download has got every few seconds. Before, a crash, force-quit or power cut meant starting the download again from where it last started or was paused.
 - **Downloads no longer get stuck on servers that limit connections.** After a server refused a connection, MacGet could keep retrying on that same refused connection and never get through, even once the server had room.
 

@@ -1,7 +1,7 @@
 name: Engine
 
 # The Rust download engine in engine/. Runs only when engine/ (or this file)
-# changes, so app-only PRs don't wait on it. Not wired into the app yet.
+# changes, so app-only PRs don't wait on it.
 on:
   push:
     branches: [main]

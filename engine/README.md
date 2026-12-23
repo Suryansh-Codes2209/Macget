@@ -1,8 +1,7 @@
 # engine
 
-MacGet's Rust download engine. **Not wired into the app yet.** The app still
-uses the Swift engine in `Macget/`; this is where the replacement is built and
-measured.
+MacGet's Rust download engine. The app runs http(s) downloads on it by default;
+the Swift engine in `Macget/` handles the few cases it can't (see `CLAUDE.md`).
 
 | Crate | What it is |
 |---|---|

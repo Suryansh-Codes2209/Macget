@@ -81,7 +81,7 @@ The download engine is the heart of the app. Everything else is glue around it.
 
 ### The download pipeline (one file)
 
-`DownloadEngine` (actor) holds the queue and respects `AppSettings.maxConcurrentDownloads`. For each running download it spawns a `DownloadCoordinator` (also an actor) that owns the lifecycle:
+`DownloadEngine` (actor) holds the queue and respects `AppSettings.maxConcurrentDownloads`. For each running HTTP download it spawns a job: `RustDownloadJob` by default (see Rust engine), or the Swift engine's `DownloadCoordinator` (also an actor), which owns the lifecycle as follows:
 
 1. **Probe** — `RangeProbe.probe()` does HEAD first, falls back to `GET Range: bytes=0-0` (some servers 405 on HEAD). Records `totalBytes`, `Accept-Ranges`, `ETag`, `Last-Modified`.
 2. **Disk-space check** — refuses if the bytes still needed (total minus what an on-disk partial already holds) exceed 95% of free space at the destination.
@@ -96,9 +96,9 @@ A 250ms publish loop in the Coordinator emits `DownloadSnapshot` (live progress/
 
 `URLSessionFactory.shared` is a single process-wide `URLSession` with `httpMaximumConnectionsPerHost = 20`, `waitsForConnectivity = true`, `requestCachePolicy = .reloadIgnoringLocalCacheData`, and a `Macget/<version> (macOS X.Y)` UA. Use it everywhere — don't construct ad-hoc sessions.
 
-### Rust engine (`engine/`, off by default)
+### Rust engine (`engine/`, the default for http(s) downloads)
 
-The replacement HTTP engine is a Rust workspace in `engine/`, being migrated in phases (`docs/plans/2026-12-22-rust-engine-migration.md`). The app links it as a static library. Downloads use it only with the hidden setting `defaults write com.suryansh.Macget MacgetHTTPEngine rust` (read when each download starts; delete the key to go back).
+The HTTP engine is a Rust workspace in `engine/` (`docs/plans/2026-12-22-rust-engine-migration.md`). The app links it as a static library. The Swift engine ("The download pipeline" above) still runs what Rust can't do, and takes over when Rust hands a download back. `defaults write com.suryansh.Macget MacgetHTTPEngine swift` sends everything to Swift (read when each download starts; delete the key to go back).
 
 - `scripts/build-engine.sh` writes `engine/target/xcode/libmacget_ffi.a`, always a release build. The library is a file in the Frameworks phase, not an `OTHER_LDFLAGS` entry, so a Rust-only change relinks the app. The app target has `ENABLE_USER_SCRIPT_SANDBOXING = NO` because cargo can't run sandboxed. Release is arm64-only.
 - `Macget/Engine/Rust/`: `RustEngineBridge.swift` (`RustSession`: a spec in, an `AsyncStream<RustEvent>` out) and `RustEngineMessages.swift` (the JSON messages). The bridging header is `engine/macget-ffi/include/macget.h`.

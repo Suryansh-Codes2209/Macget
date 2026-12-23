@@ -4,12 +4,15 @@ import Foundation
 enum HTTPEngine: String, Sendable {
     case swift, rust
 
-    /// Hidden setting: `defaults write com.suryansh.Macget MacgetHTTPEngine rust`.
-    /// Anything else means Swift. Read each time a download starts.
+    /// Hidden way back to the old engine:
+    /// `defaults write com.suryansh.Macget MacgetHTTPEngine swift`.
+    /// Anything else means Rust. Read each time a download starts.
     static let defaultsKey = "MacgetHTTPEngine"
 
-    static var preferred: HTTPEngine {
-        UserDefaults.standard.string(forKey: defaultsKey).flatMap(HTTPEngine.init) ?? .swift
+    static var preferred: HTTPEngine { preferred(in: .standard) }
+
+    static func preferred(in defaults: UserDefaults) -> HTTPEngine {
+        defaults.string(forKey: defaultsKey).flatMap(HTTPEngine.init) ?? .rust
     }
 }
 

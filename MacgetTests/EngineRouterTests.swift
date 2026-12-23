@@ -10,7 +10,18 @@ final class EngineRouterTests: XCTestCase {
         return EngineRouter.choose(preferred: preferred, download: download, proxy: proxy)
     }
 
-    func test_swiftUnlessAskedForRust() {
+    func test_rustUnlessTheUserWentBack() throws {
+        let name = "macget-engine-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        XCTAssertEqual(HTTPEngine.preferred(in: defaults), .rust)
+        for (value, engine) in [("swift", HTTPEngine.swift), ("rust", .rust), ("nonsense", .rust)] {
+            defaults.set(value, forKey: HTTPEngine.defaultsKey)
+            XCTAssertEqual(HTTPEngine.preferred(in: defaults), engine, value)
+        }
+    }
+
+    func test_httpDownloadsRunOnThePreferredEngine() {
         XCTAssertEqual(choose(preferred: .swift), .swift)
         XCTAssertEqual(choose(), .rust)
         XCTAssertEqual(choose(url: "http://example.com/f.bin"), .rust)

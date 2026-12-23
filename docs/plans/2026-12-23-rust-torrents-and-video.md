@@ -20,6 +20,9 @@ Date: 2026-12-23. Status: plan. Starts after the Swift HTTP engine is removed.
 | YouTube 1080p stream (282 MB, open licence), our engine | Same file as yt-dlp's, 24 s; yt-dlp took about the same without its look-up |
 | yt-dlp 2026.06.09, the bundled version | **HTTP 403 on 3 of 3 YouTube videos**; 2026.12.12 works on all 3 |
 
+| A download aria2 left half done (killed, preallocated files, 3 files) | 62 of 70 MB found by re-checking, the rest downloaded, all files right |
+| Debian magnet through `macget-torrent`, 20 s, stop, resume | Details in 4 s, about 10 MB/s, stopped in 0.1 s, carried on at 125 MB at once |
+
 There is no fair speed comparison with aria2 yet: it found no peers in the bare test set-up.
 
 ## What librqbit lacks
@@ -27,8 +30,9 @@ There is no fair speed comparison with aria2 yet: it found no peers in the bare 
 | Gap | Plan |
 |---|---|
 | Encrypted connections (upstream issue 617, open). MacGet has a setting to require them, and aria2 reaches encrypted-only peers even with it off | **Done** in our copy, `engine/vendor/librqbit` (see `engine/vendor/README.md`). Could be offered upstream |
-| Seeding limits (ratio, time) | The engine watches the upload count and stops the torrent |
-| Private torrents use only their first tracker, even if it is down | Try the others in turn, in our copy. Never several at once: private trackers forbid it |
+| Seeding limits (ratio, time) | **Done:** the engine watches the upload count and stops the torrent |
+| Private torrents use only their first tracker, even if it is down | **Done** in our copy: the others in turn. Never several at once: private trackers forbid it |
+| Resumed data was reported to trackers as downloaded again, which counts against people on private trackers | **Fixed** in our copy |
 | Session-wide trackers are added to a private torrent that has one tracker | **Fixed** in our copy, and MacGet sets none. Add public ones per torrent, only once it is known not to be private |
 | Torrents over several links at once (one interface per session) | Drop `bondTorrents`. It was off by default and never verified on hardware |
 | Web seeds | Not supported. Accept for now |
@@ -46,14 +50,14 @@ There is no fair speed comparison with aria2 yet: it found no peers in the bare 
 1. **T1** `macget-torrent` crate: add, progress, pause, resume, remove, limits. Tests against a local seeder, no live network.
 2. **T2** Messages through `macget-ffi`, with fixtures.
 3. **T3** Encrypted connections (done first, with the start of the crate); fallback trackers for private torrents.
-4. **T4** `TorrentJob` runs on it. Existing aria2 downloads carry on by re-checking their data **(to be tested: aria2 preallocates files)**.
+4. **T4** `TorrentJob` runs on it. Existing aria2 downloads carry on by re-checking their data (tested, works).
 5. **T5** Remove aria2: daemon, RPC, Homebrew installer, `nettop` attribution, bonding for torrents.
 6. **V1** yt-dlp keeps itself up to date (official release, checksum verified, in Application Support, where `MediaToolLocator` already looks first). A bundled copy goes stale within months.
 7. **V2** Plain https streams download through the Rust engine: real resume, speed limit, combined links. Addresses expire, so a resume asks yt-dlp again. Streams in fragments (HLS, DASH) stay with yt-dlp.
 
 ## To measure
 
-- App size: the spike program is 11 MB; the increase in the linked app is unknown.
+- App size: torrents add 6.4 MB to a small program linking the library (stripped, arm64). The app itself is not measured.
 - Build: our copy avoids `aws-lc-sys` (C code). Check that a clean Mac and CI can build the rest.
 - Licences of all new dependencies.
 - Speed against aria2 on the same real torrent.

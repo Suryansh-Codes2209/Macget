@@ -200,6 +200,8 @@ impl TorrentStateInitializing {
                 warn!(id=?self.shared.id, info_hash = ?self.shared.info_hash, error=?e, "error clearing bitfield");
             }
             None
+        } else if let Some(h) = &self.shared.options.have_pieces {
+            Some(BF::from_boxed_slice(h.clone().into_boxed_slice()).into_dyn())
         } else {
             bitv_factory
                 .load(id)

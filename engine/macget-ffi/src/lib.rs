@@ -7,15 +7,17 @@
 //! further callback comes for it. The JSON pointer is valid only during the
 //! callback. No entry point unwinds into the caller.
 
+pub mod torrent_wire;
 pub mod wire;
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use macget_core::session::Session;
+use macget_torrent::Torrents;
 use tokio::sync::mpsc;
 use wire::WireCommand;
 
@@ -34,8 +36,13 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     RT.get_or_init(|| tokio::runtime::Builder::new_multi_thread().thread_name("macget-engine").enable_all().build().expect("tokio runtime"))
 }
 
-fn sessions() -> &'static Mutex<HashMap<u64, mpsc::UnboundedSender<WireCommand>>> {
-    static S: OnceLock<Mutex<HashMap<u64, mpsc::UnboundedSender<WireCommand>>>> = OnceLock::new();
+enum Commands {
+    Download(mpsc::UnboundedSender<WireCommand>),
+    Torrent(mpsc::UnboundedSender<macget_torrent::Command>),
+}
+
+fn sessions() -> &'static Mutex<HashMap<u64, Commands>> {
+    static S: OnceLock<Mutex<HashMap<u64, Commands>>> = OnceLock::new();
     S.get_or_init(Default::default)
 }
 
@@ -80,7 +87,7 @@ pub unsafe extern "C" fn mg_start(spec_json: *const c_char, callback: MgEventCal
         let Some(spec) = json_arg(spec_json).and_then(|v| wire::spec_from_json(&v).ok()) else { return 0 };
         let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
         let (tx, mut rx) = mpsc::unbounded_channel();
-        sessions().lock().unwrap().insert(handle, tx);
+        sessions().lock().unwrap().insert(handle, Commands::Download(tx));
         let user = User(user);
         runtime().spawn(async move {
             let user = user;
@@ -122,17 +129,24 @@ pub unsafe extern "C" fn mg_start(spec_json: *const c_char, callback: MgEventCal
     .unwrap_or(0)
 }
 
-/// Sends a command (`begin`, `set_connections`, `set_links`, `set_route`, `cancel`) to a session.
+/// Sends a command to a session (`begin`, `set_connections`, `set_links`,
+/// `set_route`, `cancel`) or a torrent (`set_files`, `cancel`).
 ///
 /// # Safety
 /// `command_json` is a NUL-terminated UTF-8 string.
 #[no_mangle]
 pub unsafe extern "C" fn mg_send(handle: u64, command_json: *const c_char) -> c_int {
     catch_unwind(AssertUnwindSafe(|| {
-        let Some(cmd) = json_arg(command_json).and_then(|v| wire::command_from_json(&v).ok()) else { return MG_BAD_JSON };
-        match sessions().lock().unwrap().get(&handle) {
-            Some(tx) if tx.send(cmd).is_ok() => MG_OK,
-            _ => MG_UNKNOWN_HANDLE,
+        let Some(v) = json_arg(command_json) else { return MG_BAD_JSON };
+        let sent = match sessions().lock().unwrap().get(&handle) {
+            Some(Commands::Download(tx)) => wire::command_from_json(&v).map(|c| tx.send(c).is_ok()),
+            Some(Commands::Torrent(tx)) => torrent_wire::command_from_json(&v).map(|c| tx.send(c).is_ok()),
+            None => wire::command_from_json(&v).map(|_| ()).or_else(|_| torrent_wire::command_from_json(&v).map(|_| ())).map(|_| false),
+        };
+        match sent {
+            Ok(true) => MG_OK,
+            Ok(false) => MG_UNKNOWN_HANDLE,
+            Err(_) => MG_BAD_JSON,
         }
     }))
     .unwrap_or(MG_INTERNAL)
@@ -157,4 +171,87 @@ pub extern "C" fn mg_set_log(callback: Option<MgLogCallback>) {
             }) as Box<dyn Fn(&str) + Send + Sync>
         }))
     });
+}
+
+/// Open between `mg_torrents_open` and `mg_torrents_close`.
+fn torrents() -> &'static Mutex<Option<Arc<Torrents>>> {
+    static T: OnceLock<Mutex<Option<Arc<Torrents>>>> = OnceLock::new();
+    T.get_or_init(Default::default)
+}
+
+/// Starts what all torrents share. Returns the port peers can reach us on, 0
+/// when there is none, or `MG_BAD_JSON` / `MG_INTERNAL`. When it is already
+/// open, only the speed limits are taken from `options_json`. Blocks for a moment.
+///
+/// # Safety
+/// `options_json` is a NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn mg_torrents_open(options_json: *const c_char) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(options) = json_arg(options_json).and_then(|v| torrent_wire::options_from_json(&v).ok()) else { return MG_BAD_JSON };
+        let mut open = torrents().lock().unwrap();
+        if let Some(t) = &*open {
+            t.set_limits(options.upload_limit, options.download_limit);
+        } else {
+            match runtime().block_on(Torrents::open(options)) {
+                Ok(t) => *open = Some(t),
+                Err(_) => return MG_INTERNAL,
+            }
+        }
+        open.as_ref().and_then(|t| t.port()).unwrap_or(0).into()
+    }))
+    .unwrap_or(MG_INTERNAL)
+}
+
+/// Bytes per second for all torrents together; 0 removes a limit.
+#[no_mangle]
+pub extern "C" fn mg_torrents_set_limits(upload: u64, download: u64) {
+    let _ = catch_unwind(|| {
+        if let Some(t) = &*torrents().lock().unwrap() {
+            t.set_limits(Some(upload), Some(download));
+        }
+    });
+}
+
+/// Stops every torrent (each gets its terminal event) and gives up the ports.
+/// Blocks until their data is safe: a second or more.
+#[no_mangle]
+pub extern "C" fn mg_torrents_close() {
+    let _ = catch_unwind(|| {
+        // Held to the end, so that opening again waits for the ports.
+        let mut open = torrents().lock().unwrap();
+        if let Some(t) = open.take() {
+            runtime().block_on(t.close());
+        }
+    });
+}
+
+/// Starts a torrent; the callback works as for `mg_start`. Returns its handle,
+/// or 0 if the spec is invalid or torrents aren't open.
+///
+/// # Safety
+/// As for `mg_start`.
+#[no_mangle]
+pub unsafe extern "C" fn mg_torrent_start(spec_json: *const c_char, callback: MgEventCallback, user: *mut c_void) -> u64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(spec) = json_arg(spec_json).and_then(|v| torrent_wire::spec_from_json(&v).ok()) else { return 0 };
+        let Some(engine) = torrents().lock().unwrap().clone() else { return 0 };
+        let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+        let _rt = runtime().enter();
+        let mut torrent = engine.start(spec);
+        sessions().lock().unwrap().insert(handle, Commands::Torrent(torrent.commands()));
+        let user = User(user);
+        runtime().spawn(async move {
+            let user = user;
+            while let Some(ev) = torrent.next_event().await {
+                if ev.is_terminal() {
+                    sessions().lock().unwrap().remove(&handle);
+                }
+                let text = CString::new(torrent_wire::event_to_json(&ev).to_string()).expect("JSON has no NUL");
+                callback(user.0, handle, text.as_ptr());
+            }
+        });
+        handle
+    }))
+    .unwrap_or(0)
 }

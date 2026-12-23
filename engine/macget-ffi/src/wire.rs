@@ -21,7 +21,7 @@ pub enum WireCommand {
     Cancel,
 }
 
-fn str_field(o: &Map<String, Value>, k: &str) -> Result<Option<String>, String> {
+pub(crate) fn str_field(o: &Map<String, Value>, k: &str) -> Result<Option<String>, String> {
     match o.get(k) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.clone())),
@@ -29,14 +29,14 @@ fn str_field(o: &Map<String, Value>, k: &str) -> Result<Option<String>, String> 
     }
 }
 
-fn u64_field(o: &Map<String, Value>, k: &str) -> Result<Option<u64>, String> {
+pub(crate) fn u64_field(o: &Map<String, Value>, k: &str) -> Result<Option<u64>, String> {
     match o.get(k) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v.as_u64().map(Some).ok_or_else(|| format!("`{k}` must be a non-negative integer")),
     }
 }
 
-fn bool_field(o: &Map<String, Value>, k: &str) -> Result<bool, String> {
+pub(crate) fn bool_field(o: &Map<String, Value>, k: &str) -> Result<bool, String> {
     match o.get(k) {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(b)) => Ok(*b),

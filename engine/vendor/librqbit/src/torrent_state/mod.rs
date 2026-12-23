@@ -118,6 +118,7 @@ pub(crate) struct ManagedTorrentOptions {
     pub ratelimits: LimitsConfig,
     pub initial_peers: Vec<SocketAddr>,
     pub peer_limit: Option<usize>,
+    pub have_pieces: Option<Vec<u8>>,
     #[cfg(feature = "disable-upload")]
     pub _disable_upload: bool,
 }
@@ -183,7 +184,8 @@ pub struct ManagedTorrentShared {
     pub id: TorrentId,
     pub info_hash: Id20,
     pub(crate) spawner: BlockingSpawner,
-    pub trackers: HashSet<url::Url>,
+    /// In the order the torrent gives them: a private one starts with the first.
+    pub trackers: Vec<url::Url>,
     pub peer_id: Id20,
     pub span: tracing::Span,
     pub(crate) options: ManagedTorrentOptions,
@@ -275,6 +277,12 @@ impl ManagedTorrent {
                 .context("error getting chunks")?)),
             _ => bail!("no chunk tracker, torrent neither paused nor live"),
         }
+    }
+
+    /// The pieces on disk, one bit each, once checked (added by MacGet).
+    pub fn have_pieces(&self) -> Option<Vec<u8>> {
+        self.with_chunk_tracker(|c| c.get_have_pieces().as_bytes().to_vec())
+            .ok()
     }
 
     /// Get the live state if the torrent is live.

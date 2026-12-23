@@ -1787,8 +1787,6 @@ dependencies = [
 [[package]]
 name = "librqbit-tracker-comms"
 version = "9.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3753f7f7a0dd00cf9fb088d2ba203c7e4df93028f922b5da5ac42e14cdf9b2e7"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1919,10 +1917,13 @@ dependencies = [
 name = "macget-ffi"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "bench-server",
  "macget-core",
+ "macget-torrent",
  "serde_json",
  "sha2",
+ "tempfile",
  "tokio",
 ]
 
@@ -1945,10 +1946,13 @@ name = "macget-torrent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libc",
  "librqbit",
  "rustls",
+ "serde_json",
  "tempfile",
  "tokio",
+ "url",
 ]
 
 [[package]]

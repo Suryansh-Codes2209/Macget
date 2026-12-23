@@ -290,6 +290,11 @@ pub struct AddTorrentOptions {
     /// Max concurrent connected peers.
     pub peer_limit: Option<usize>,
 
+    /// What `ManagedTorrent::have_pieces` returned last time (added by MacGet).
+    /// A sample is checked against the disk instead of everything.
+    #[serde(skip)]
+    pub have_pieces: Option<Vec<u8>>,
+
     /// This is used to restore the session from serialized state.
     pub preferred_id: Option<usize>,
 
@@ -1372,7 +1377,7 @@ impl Session {
                 id,
                 span,
                 info_hash,
-                trackers: trackers.into_iter().collect(),
+                trackers,
                 spawner: self.spawner.clone(),
                 peer_id: self.peer_id,
                 storage_factory,
@@ -1386,6 +1391,7 @@ impl Session {
                     ratelimits: opts.ratelimits,
                     initial_peers: opts.initial_peers.clone().unwrap_or_default(),
                     peer_limit: opts.peer_limit.or(self.peer_limit),
+                    have_pieces: opts.have_pieces,
                     #[cfg(feature = "disable-upload")]
                     _disable_upload: self._disable_upload,
                 },
@@ -1585,13 +1591,7 @@ impl Session {
             trackers.clear();
         }
 
-        if is_private && trackers.len() > 1 {
-            warn!(
-                ?info_hash,
-                "private trackers are not fully implemented, so using only the first tracker"
-            );
-            trackers.truncate(1);
-        } else if !is_private && !self.disable_trackers {
+        if !is_private && !self.disable_trackers {
             trackers.extend(self.trackers.iter().cloned());
         }
 
@@ -1599,16 +1599,28 @@ impl Session {
             info_hash,
             session: self.clone(),
         };
-        let tracker_rx = TrackerComms::start(
-            info_hash,
-            self.peer_id,
-            trackers.into_iter().collect(),
-            Box::new(tracker_rx_stats),
-            force_tracker_interval,
-            self.announce_port().unwrap_or(4240),
-            self.reqwest_client.clone(),
-            self.udp_tracker_client.clone(),
-        );
+        let tracker_rx = if is_private {
+            TrackerComms::start_in_turn(
+                info_hash,
+                self.peer_id,
+                trackers,
+                Box::new(tracker_rx_stats),
+                self.announce_port().unwrap_or(4240),
+                self.reqwest_client.clone(),
+                self.udp_tracker_client.clone(),
+            )
+        } else {
+            TrackerComms::start(
+                info_hash,
+                self.peer_id,
+                trackers.into_iter().collect(),
+                Box::new(tracker_rx_stats),
+                force_tracker_interval,
+                self.announce_port().unwrap_or(4240),
+                self.reqwest_client.clone(),
+                self.udp_tracker_client.clone(),
+            )
+        };
 
         let initial_peers_rx = if initial_peers.is_empty() {
             None
@@ -1822,7 +1834,11 @@ impl tracker_comms::TorrentStatsProvider for PeerRxTorrentInfo {
         use tracker_comms::TrackerCommsStatsState as S;
 
         tracker_comms::TrackerCommsStats {
-            downloaded_bytes: stats.progress_bytes,
+            downloaded_bytes: stats
+                .live
+                .as_ref()
+                .map_or(0, |l| l.snapshot.downloaded_and_checked_bytes),
+            have_bytes: stats.progress_bytes,
             total_bytes: stats.total_bytes,
             uploaded_bytes: stats.uploaded_bytes,
             torrent_state: match stats.state {

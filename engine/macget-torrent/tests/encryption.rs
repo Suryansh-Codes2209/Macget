@@ -16,21 +16,24 @@ use EncryptionMode::{Allow, Disabled, Require};
 const SIZE: usize = 3 * 1024 * 1024 + 123;
 
 async fn session(folder: &Path, encryption: EncryptionMode, listen: bool) -> Arc<Session> {
-    let options = macget_torrent::Options {
-        require_encryption: encryption == Require,
-        listen: listen.then(|| ListenerOptions {
-            mode: ListenerMode::TcpOnly,
-            listen_addr: "127.0.0.1:0".parse().unwrap(),
-            ..Default::default()
-        }),
-    };
+    let at: SocketAddr = "127.0.0.1:0".parse().unwrap();
     if encryption != Disabled {
-        return macget_torrent::open(folder.into(), options).await.unwrap();
+        let options = macget_torrent::Options {
+            require_encryption: encryption == Require,
+            listen: listen.then_some(at),
+            ..Default::default()
+        };
+        let t = macget_torrent::Torrents::open(options).await.unwrap();
+        return t.session();
     }
     // What a client without encryption does. MacGet itself never asks for this.
     macget_torrent::install_tls();
     let plain = SessionOptions {
-        listen: options.listen,
+        listen: listen.then(|| ListenerOptions {
+            mode: ListenerMode::TcpOnly,
+            listen_addr: at,
+            ..Default::default()
+        }),
         dht: None,
         persistence: None,
         disable_local_service_discovery: true,

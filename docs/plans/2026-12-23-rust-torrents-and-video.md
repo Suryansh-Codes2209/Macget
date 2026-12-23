@@ -1,0 +1,58 @@
+# Torrents and video on Rust
+
+Date: 2026-12-23. Status: plan. Starts after the Swift HTTP engine is removed.
+
+## Decisions
+
+- **Torrents:** librqbit 9.1.0 (Apache-2.0) replaces aria2, inside our Rust library. No Homebrew install, no separate process.
+- **Video:** yt-dlp stays for finding a page's streams. The Rust engine downloads them, and ffmpeg joins them. No Rust library replaces yt-dlp: `yt-dlp` (GPL-3.0, MacGet is MIT) and `youtube_dl` run the same program, `rusty_ytdl` and `rustypipe` only do YouTube and have had no release since April 2025 or earlier. YouTube changes too often for a small project to keep up.
+
+## What was tried
+
+| Test | Result |
+|---|---|
+| 1 GiB from a local seeder | 3.4 s, checksum right |
+| `kill -9` mid-download, then resume | Existing data re-checked in 0.8 s, finished, checksum right |
+| Debian torrent, real network, no incoming connections | About 10 MB/s, 80 peers (stopped after 40 s, not completed) |
+| Same torrent as a magnet link, DHT only | Details found in under 3 s |
+| Seeder that only accepts encrypted connections | **librqbit gets nothing**; aria2 downloads it |
+| YouTube 1080p stream (282 MB, open licence), our engine | Same file as yt-dlp's, 24 s; yt-dlp took about the same without its look-up |
+| yt-dlp 2026.06.09, the bundled version | **HTTP 403 on 3 of 3 YouTube videos**; 2026.12.12 works on all 3 |
+
+There is no fair speed comparison with aria2 yet: it found no peers in the bare test set-up.
+
+## What librqbit lacks
+
+| Gap | Plan |
+|---|---|
+| Encrypted connections (upstream issue 617, open). MacGet has a setting to require them, and aria2 reaches encrypted-only peers even with it off | Add the handshake to a pinned copy of the library and offer it upstream. Needed before aria2 goes |
+| Seeding limits (ratio, time) | The engine watches the upload count and stops the torrent |
+| Private torrents use only their first tracker | Fix in the same copy |
+| Session-wide trackers are added to a private torrent that has one tracker | Never set session trackers. Add public ones per torrent, only once it is known not to be private |
+| Torrents over several links at once (one interface per session) | Drop `bondTorrents`. It was off by default and never verified on hardware |
+| Web seeds | Not supported. Accept for now |
+| NAT-PMP port mapping (it has UPnP only) | Keep `PortMapper` and pass the mapped port as `announce_port` |
+
+## Rules that carry over
+
+- MacGet owns the queue: no librqbit session persistence.
+- A magnet's details are not a finished download.
+- Paused and failed torrents hold no slot; seeding ones don't count against the limit.
+- Torrents stay off until the user turns them on and accepts the notice about uploading.
+
+## Pull requests
+
+1. **T1** `macget-torrent` crate: add, progress, pause, resume, remove, limits. Tests against a local seeder, no live network.
+2. **T2** Messages through `macget-ffi`, with fixtures.
+3. **T3** Encrypted connections and all trackers for private torrents, in the pinned copy.
+4. **T4** `TorrentJob` runs on it. Existing aria2 downloads carry on by re-checking their data **(to be tested: aria2 preallocates files)**.
+5. **T5** Remove aria2: daemon, RPC, Homebrew installer, `nettop` attribution, bonding for torrents.
+6. **V1** yt-dlp keeps itself up to date (official release, checksum verified, in Application Support, where `MediaToolLocator` already looks first). A bundled copy goes stale within months.
+7. **V2** Plain https streams download through the Rust engine: real resume, speed limit, combined links. Addresses expire, so a resume asks yt-dlp again. Streams in fragments (HLS, DASH) stay with yt-dlp.
+
+## To measure
+
+- App size: the spike program is 11 MB; the increase in the linked app is unknown.
+- Build: librqbit brings `aws-lc-sys` (C code) next to our `ring`. Check that a clean Mac and CI can build it.
+- Licences of all new dependencies.
+- Speed against aria2 on the same real torrent.

@@ -3,7 +3,7 @@ import os
 
 /// The steps around a transfer that don't depend on which engine moves the
 /// bytes: naming, disk space, trusting a partial file, and moving the finished
-/// file into place. Shared by every `HTTPDownloadJob`.
+/// file into place. Used by `RustDownloadJob`.
 enum DownloadFiles {
 
     // MARK: Before the transfer
@@ -26,7 +26,7 @@ enum DownloadFiles {
         let alreadyWritten = fileSize(at: download.partialFileURL) == total ? download.bytesDownloaded : 0
         if let available = DiskSpaceChecker.availableBytes(at: download.destinationFolder),
            let required = preflightDiskShortfall(total: total, alreadyWritten: alreadyWritten, available: available) {
-            throw CoordinatorError.insufficientDiskSpace(required: required, available: available)
+            throw DownloadFileError.insufficientDiskSpace(required: required, available: available)
         }
     }
 
@@ -38,7 +38,7 @@ enum DownloadFiles {
 
     /// Mid-download check: another process can fill the volume. Nil while the
     /// rest still fits, else the error to pause the download with.
-    static func runningOutOfSpace(_ download: Download) -> CoordinatorError? {
+    static func runningOutOfSpace(_ download: Download) -> DownloadFileError? {
         guard let total = download.totalBytes else { return nil }  // unknown size: nothing to compare
         let remaining = max(0, total - download.bytesDownloaded)
         guard remaining > 0,
@@ -113,7 +113,7 @@ enum DownloadFiles {
             }
             try FileManager.default.moveItem(at: download.partialFileURL, to: finalURL)
         } catch {
-            throw CoordinatorError.finalizeFailed(error.localizedDescription)
+            throw DownloadFileError.finalizeFailed(error.localizedDescription)
         }
         // Keep destinationFolder/filename consistent so destinationURL (Open /
         // Reveal) points at the real location after categorization.
@@ -145,7 +145,7 @@ enum DownloadFiles {
     /// been finalized.
     ///
     /// The pieces only exist to drive resume, and a finished download can't
-    /// resume. Keeping up to `ChunkPlanner.maxPieces` of them forever costs ~33 KB
+    /// resume. Keeping up to 512 of them forever costs ~33 KB
     /// of JSON *per completed download* in a queue file the store rewrites whole.
     /// The replacement preserves `bytesDownloaded` exactly — it's derived by
     /// summing `bytesWritten`, so the collapsed chunk has to carry the same total.
@@ -169,6 +169,20 @@ enum DownloadFiles {
         } catch {
             Log.engine.warning("Auto-sort: couldn't create \(sub, privacy: .public), using root: \(error.localizedDescription)")
             return download.destinationFolder
+        }
+    }
+}
+
+enum DownloadFileError: Error, LocalizedError {
+    case insufficientDiskSpace(required: Int64, available: Int64)
+    case finalizeFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .insufficientDiskSpace(let r, let a):
+            return "Not enough disk space. Need \(r) bytes, have \(a)."
+        case .finalizeFailed(let s):
+            return "Could not move file to destination: \(s)"
         }
     }
 }

@@ -1,6 +1,6 @@
 //! The download coordinator: probe → plan → preallocate → dynamic worker pool
-//! (steal, then endgame split) → fsync. Mirrors `DownloadCoordinator.runDownload`
-//! minus persistence/UI concerns. [`run`] drives one [`Session`]; [`download`]
+//! (steal, then endgame split) → fsync.
+//! Persistence and UI are the app's. [`run`] drives one [`Session`]; [`download`]
 //! is the one-shot wrapper the CLI and benchmark use (it also renames).
 
 use std::collections::{HashMap, VecDeque};
@@ -36,11 +36,11 @@ pub struct Options {
     /// Interfaces to combine (BSD names), the default route's first. Fewer than
     /// two, or too few threads for >= 2 slots each, means no bonding.
     pub bond: Vec<String>,
-    /// Delay between initial worker spawns (`spawnStaggerNanos`, 100 ms).
+    /// Delay between initial worker spawns (100 ms).
     pub stagger: Duration,
-    /// Bytes buffered per worker before a positional write. Swift uses 64 KiB.
+    /// Bytes buffered per worker before a positional write.
     pub write_buf: usize,
-    /// Attempts inside one worker spawn (`maxAttemptsPerChunk`, 5).
+    /// Attempts inside one worker spawn (5).
     pub max_attempts: u32,
     /// No bytes for this long restarts every worker (`stallTimeout`, 30 s).
     pub stall_timeout: Duration,
@@ -324,7 +324,7 @@ enum Outcome {
     Moved(Fail),
     /// `attempts` counts only real failures: 429/503 are the host asking us
     /// to wait, not a broken piece, so they never move a piece toward the
-    /// cap that fails the download (the Swift engine had this bug; #38).
+    /// cap that fails the download.
     /// `truncated`: the last attempt delivered some bytes but not all.
     Exhausted { attempts: u32, progressed: bool, truncated: bool },
     /// Something about the extra link it ran on; says nothing about the piece.
@@ -474,8 +474,7 @@ fn request(target: &Target, policy: &Policy, method: Method, h2: bool) -> hyper:
     }
 }
 
-/// `Retry-After` as delta-seconds (the HTTP-date form is ignored), capped at 5 min.
-/// Longest `Retry-After` honoured (Swift's `RetryAfter` cap).
+/// Longest `Retry-After` honoured.
 const RETRY_AFTER_CAP: Duration = Duration::from_secs(120);
 
 /// `Retry-After` in delta-seconds or as an HTTP-date (RFC 9110 §10.2.3),
@@ -798,7 +797,6 @@ pub const TEST_PANIC_URL: &str = "macget-test:panic";
 /// Longest a worker holds received bytes before writing them.
 const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 
-/// One HTTP attempt for `[start+written, end]` (`ChunkWorker.run`).
 /// One `pwrite` that took longer than this moves the session's writes to the
 /// blocking pool (R4 in the plan).
 const SLOW_WRITE: Duration = Duration::from_millis(20);
@@ -1011,7 +1009,7 @@ async fn exchange(ctx: &Ctx, target: &Target, link: &LinkState, sender: &mut Sen
                 let usable = data.len().min(room);
                 buf.extend_from_slice(&data[..usable]);
                 // The shared speed limit, charged per frame so pacing is
-                // smooth (Swift charges per 64 KB write).
+                // smooth.
                 crate::rate::consume(usable as u64).await;
                 // Flush when the buffer is full *or* has aged 250 ms. Without
                 // the age bound a slow connection (e.g. 40 KB/s) holds a 1 MiB
@@ -1075,7 +1073,7 @@ fn link_trouble(e: &FetchErr) -> Option<LinkTrouble> {
     }
 }
 
-/// `processChunkWithRetries`.
+/// One piece, with its retries.
 async fn worker(ctx: Arc<Ctx>, id: u64, slice: Arc<Slice>, reach: u64, link: Arc<LinkState>, tx: mpsc::UnboundedSender<Ev>) {
     let written = &slice.written;
     let at_spawn = written.load(Ordering::Acquire);
@@ -1232,8 +1230,7 @@ struct Coordinator {
     /// trip per step). Counting responses as well as workers streaming *at
     /// once* matters: with small pieces workers are often between requests,
     /// and the instantaneous count alone stalled the ramp at 8 on loopback
-    /// scenario c. Unlike the
-    /// probe the Swift engine dropped, growth is never judged on throughput,
+    /// scenario c. Growth is never judged on throughput,
     /// so a saturated link doesn't stop it; only a refusal does (`cap`).
     ramp: usize,
     /// `heads_ok` when `ramp` last grew.
@@ -1567,7 +1564,7 @@ impl Coordinator {
         }
     }
 
-    /// `fillIdleSlots`: steal the next outstanding piece, else split the
+    /// Fills free slots: steal the next outstanding piece, else split the
     /// largest in-flight one, until the cap is reached or nothing is left.
     async fn fill_idle_slots(&mut self) {
         loop {
@@ -1849,7 +1846,7 @@ pub(crate) async fn run(spec: Spec, answers: Arc<Answers>, cmds: &mut mpsc::Unbo
         }
     }
 
-    // Pieces: the resumed table, or ChunkPlanner.plan with the 8 MB target.
+    // Pieces: the resumed table, or a new plan with the 8 MiB target.
     let mut next_id = 0u64;
     let spans: Vec<Span> = match &resume {
         Some(r) => {
@@ -2072,12 +2069,10 @@ pub(crate) async fn run(spec: Spec, answers: Arc<Answers>, cmds: &mut mpsc::Unbo
                                 }
                             }
                         }
-                        // `chunkFinished` → `fillIdleSlots` fills up to the cap,
-                        // even mid-stagger (as in Swift).
+                        // Fills up to the cap, even mid-stagger.
                         co.fill_idle_slots().await;
                     }
                     Ev::NoProgress => {
-                        // noteRapidFailure / DemotionPolicy
                         let now = Instant::now();
                         while rapid_failures.front().is_some_and(|t| now.duration_since(*t).as_secs_f64() > plan::DEMOTE_WINDOW_SECS) {
                             rapid_failures.pop_front();
@@ -2098,8 +2093,8 @@ pub(crate) async fn run(spec: Spec, answers: Arc<Answers>, cmds: &mut mpsc::Unbo
                             r.refused = true;
                         }
                         // The host limits connections per client. Keep only as
-                        // many workers as are actually receiving data (Swift's
-                        // HostCapStore learns the same cap, across downloads).
+                        // many workers as are actually receiving data (the
+                        // app remembers the cap across downloads).
                         // Never raised again within this download.
                         let active = ctx.streaming.load(Ordering::Acquire) as usize;
                         // With extra links only the default route's share is
@@ -2154,7 +2149,7 @@ pub(crate) async fn run(spec: Spec, answers: Arc<Answers>, cmds: &mut mpsc::Unbo
                     last_progress = (now, bytes);
                 } else if now.duration_since(last_progress.0) >= spec.stall_timeout && !co.inflight.is_empty() {
                     if stall_restarts >= 3 {
-                        // Swift parks the download ("Waiting to retry — no data
+                        // The app parks the download ("Waiting to retry — no data
                         // received") and DownloadEngine retries it on a backoff.
                         // That policy belongs to the caller: report and stop.
                         let _ = events.send(Event::Stalled);

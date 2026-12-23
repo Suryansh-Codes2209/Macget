@@ -81,8 +81,7 @@ final class TorrentPauseMidRestartTests: XCTestCase {
         var settings = AppSettings()
         settings.resumeOnLaunch = true
         let engine = DownloadEngine(store: store, settings: settings,
-                                    linkProvider: StubLinkProvider([]),
-                                    pinnedTransport: StubPinnedTransport(mode: .serve, totalBytes: 1))
+                                    linkProvider: StubLinkProvider([]))
         await engine.loadPersistedAndResume()
 
         await engine.pause(torrent.id)

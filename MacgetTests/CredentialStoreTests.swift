@@ -70,22 +70,3 @@ final class AuthPromptModelTests: XCTestCase {
         XCTAssertFalse(model.isPresented)
     }
 }
-
-final class AuthErrorClassificationTests: XCTestCase {
-
-    func test_authRequiredErrorsAreRecognized() {
-        XCTAssertTrue(DownloadCoordinator.isAuthRequired(ChunkError.authRequired(code: 401)))
-        XCTAssertTrue(DownloadCoordinator.isAuthRequired(ChunkError.authRequired(code: 407)))
-        XCTAssertTrue(DownloadCoordinator.isAuthRequired(RangeProbeError.authRequired(401)))
-    }
-
-    func test_otherErrorsAreNotAuth() {
-        XCTAssertFalse(DownloadCoordinator.isAuthRequired(ChunkError.unexpectedStatus(404)))
-        XCTAssertFalse(DownloadCoordinator.isAuthRequired(RangeProbeError.httpStatus(500)))
-        XCTAssertFalse(DownloadCoordinator.isAuthRequired(CoordinatorError.stalled))
-    }
-
-    func test_authRequiredIsPermanent() {
-        XCTAssertTrue(DownloadCoordinator.isPermanentChunkError(ChunkError.authRequired(code: 401)))
-    }
-}

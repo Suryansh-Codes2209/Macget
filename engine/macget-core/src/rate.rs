@@ -1,5 +1,5 @@
-//! The process-wide speed limit: one token bucket shared by every session,
-//! like Swift's `RateLimiter`. Workers charge it as body bytes arrive; when
+//! The process-wide speed limit: one token bucket shared by every session.
+//! Workers charge it as body bytes arrive; when
 //! the bucket is in debt the worker sleeps that debt off (at most 5 s per
 //! charge). The bucket holds at most one second of tokens, so an idle spell
 //! can't bank a long burst.

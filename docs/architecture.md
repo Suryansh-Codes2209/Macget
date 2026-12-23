@@ -41,67 +41,58 @@ and queue state desync if shutdown skips it.
 ## The download pipeline
 
 `DownloadEngine` holds the queue and respects
-`AppSettings.maxConcurrentDownloads`. HTTP downloads run on the Rust engine in
-`engine/` by default (`RustDownloadJob`; see the Rust engine section of
-`CLAUDE.md`). What that engine can't do runs on the Swift engine: a
-`DownloadCoordinator` (also an actor) that owns the full lifecycle:
+`AppSettings.maxConcurrentDownloads`. Each running HTTP download is a
+`RustDownloadJob` (an actor) driving one session of the Rust engine in
+[`engine/`](../engine/README.md): the session moves the bytes, the job owns the
+name, the disk checks, the record and the final move.
 
-1. **Probe** — `RangeProbe.probe()` does a HEAD first, then falls back to
-   `GET Range: bytes=0-0` (some servers 405 on HEAD). Records `totalBytes`,
-   `Accept-Ranges`, `ETag`, `Last-Modified`.
-2. **Disk-space check** — `DiskSpaceChecker` refuses the download if the total
-   exceeds 95 % of free space at the destination.
-3. **Plan chunks** — `ChunkPlanner.plan()` / `ChunkSplitter`. Threads are clamped
-   to `1...16` (`Download.maxThreadCount`) **and** further clamped so each chunk is ≥ 64 KB
-   (`minimumChunkBytes`). When the server doesn't support Range, it falls back to
-   a single chunk.
-4. **Allocate** — `FileWriter` (actor) opens the partial file
-   `<destFolder>/.<filename>.macget-partial` and `truncate(atOffset:)`s it to the
-   full size. APFS keeps the file sparse until written.
-5. **Stream** — a `withThrowingTaskGroup` runs all incomplete chunks in parallel.
-   Each chunk runs through `ChunkWorker` (one HTTP attempt, an
-   `NSURLSession` delegate bridged into an `AsyncThrowingStream<Data>`, 64 KB
-   buffered writes). The coordinator wraps each chunk in
-   `processChunkWithRetries` (max 5 attempts, exponential backoff). Some
-   `ChunkError` cases — `rangeRefused`, `wrongContentRange`, `chunkNotFound`,
-   `writerUnavailable` — are non-retryable and fail fast.
-6. **Finalize** — `FilenameResolver.uniqueURL` resolves "(2)", "(3)" suffixes if
-   the destination collides, then `moveItem` promotes the `.macget-partial` file
-   to its final name.
+1. **Probe** — the engine sends HEAD, then falls back to `GET Range: bytes=0-0`
+   (some servers 405 on HEAD), and reports the size, range support, `ETag` and
+   `Last-Modified`.
+2. **Disk-space check** — the job refuses the download if the bytes still needed
+   exceed 95 % of free space at the destination, then tells the engine where the
+   partial file goes: `<destFolder>/.<filename>.macget-partial` (sparse on APFS).
+3. **Plan pieces** — 8 MiB each, up to 256, for `1...16` workers
+   (`Download.maxThreadCount`), at least 64 KiB per worker. Without Range support
+   there is one piece.
+4. **Stream** — a finished worker takes the next piece, or splits the largest one
+   in flight. Each piece gets 5 tries per worker with exponential backoff; the
+   count starts again whenever bytes moved. An ignored Range, a wrong
+   Content-Range and 401/403/404/407/410/451 fail at once.
+5. **Finalize** — `FilenameResolver.uniqueURL` resolves "(2)", "(3)" suffixes if
+   the destination collides, then `moveItem` promotes the partial file to its
+   final name.
 
 ### Connection bonding
 
-When the user has two usable internet links (for example Wi-Fi plus a USB-tethered phone) and has enabled bonding, a range-capable download pins some of its workers to each link: `BondingPolicy` splits the existing thread budget across links, and the normal piece-stealing scheduler lets the faster link finish more pieces. URLSession cannot bind to an interface on macOS, so non-default links use `NWPinnedTransport`, a small `NWConnection`-based HTTP/1.1 range client; a failure there only removes that link from that download. Host demotion judges the default link on its own throughput while bonding is active. Torrents use aria2's launch-only `--multiple-interface`, so a link change restarts the daemon. See the [design spec](superpowers/specs/2026-10-03-connection-bonding-design.md).
+When the user has two usable internet links (for example Wi-Fi plus a USB-tethered phone) and has enabled bonding, the engine splits the existing thread budget across the links of a range-capable download, and the normal piece scheduler lets the faster link finish more pieces. `BondingPolicy` decides which links may be used. Extra links are pinned with `IP_BOUND_IF`; the default route is left alone. A failure on an extra link only removes that link from that download. Host demotion judges the default link on its own throughput while bonding is active. Torrents use aria2's launch-only `--multiple-interface`, so a link change restarts the daemon. See the [design spec](superpowers/specs/2026-10-03-connection-bonding-design.md).
 
 ### Adaptive parallelism
 
-Modern CDNs treat naive multi-connection downloads as leech behavior. The
-coordinator adapts at runtime instead of trusting a fixed thread count:
+Modern CDNs treat naive multi-connection downloads as leech behavior. The engine
+adapts at runtime instead of trusting a fixed thread count:
 
-- **Demotion.** When ≥ 4 chunk attempts fail without progress inside a 10-second
-  window (the host is rejecting parallelism), the engine halves its worker count,
-  cancels the lowest-progress chunks, and continues. It repeats until stable.
-- **Per-host memory.** The learned cap is persisted via `HostCapStore`, so future
-  downloads from that host start at the right level with no rediscovery cost.
-  Caps only ratchet downward.
-- **Stagger on spawn.** Workers spawn ~100 ms apart so anti-abuse middleboxes see
-  a steady stream rather than a SYN burst.
+- **Ramp.** It starts at 2 workers and doubles once the host has accepted that many.
+- **Demotion.** When 4 tries fail without progress inside 10 seconds while bytes
+  still flow elsewhere (the host is rejecting parallelism), it halves its workers.
+- **Throttling.** After a 429 or 503 it keeps the workers that are receiving and
+  honours `Retry-After`.
+- **Per-host memory.** The learned cap goes to `HostCapStore`, so future downloads
+  from that host start at the right level. Caps only ratchet downward, and expire
+  after 7 days.
 - **App Nap defense.** A `ProcessInfo` activity is held while any download runs so
   macOS doesn't throttle CPU/network when the app is backgrounded.
-- **Retry classification.** Permanent failures (401/403/404/410/451, range
-  refusals, malformed responses) fail fast; transient errors (`-1005` mid-stream
-  RSTs, `-1017` server-side stream kills, 5xx) retry with backoff under a hard
-  global cap. See `RetryClassificationTests`.
 
 ### Progress reporting
 
-A 250 ms publish loop in the coordinator emits `DownloadSnapshot` (live progress,
-speed, ETA) to the engine. `SpeedMeter` (actor) keeps a 3-second rolling window
+The Rust engine reports every 250 ms; the job turns that into a `DownloadSnapshot`
+(live progress, speed, ETA) for `DownloadEngine`. `SpeedMeter` (actor) keeps a 3-second rolling window
 over `(date, totalBytes)` samples; ETA returns `nil` below 1 KB/s.
 
 ### Networking
 
-`URLSessionFactory.shared` is a single process-wide `URLSession` with
+`URLSession` moves no downloads, only small requests such as looking up a link
+(`RangeProbe`). `URLSessionFactory.shared` is a single process-wide `URLSession` with
 `httpMaximumConnectionsPerHost = 20`, `waitsForConnectivity = true`,
 `requestCachePolicy = .reloadIgnoringLocalCacheData`, and a
 `Macget/<version> (macOS X.Y)` user agent. Use it everywhere — don't construct
@@ -131,8 +122,8 @@ UI mutations always go through engine actor methods
 `loadPersistedAndResume`:
 
 - If `resumeOnLaunch` is true (the default), queued/downloading items are
-  scheduled normally. The coordinator skips the probe + plan steps when
-  `totalBytes` is already known and `chunks` is non-empty.
+  scheduled normally. The engine probes again and continues from the recorded
+  pieces if the file is still the same.
 - If false, anything that was `downloading` is moved to `paused`.
 - Workers send the recorded `etag` (or `lastModified`) as `If-Range`, so a file
   that changed server-side fails fast instead of corrupting the partial.
@@ -219,25 +210,26 @@ drag-and-drop entry points.
 
 ## Concurrency model
 
-- `DownloadEngine`, `DownloadCoordinator`, `FileWriter`, `SpeedMeter`,
+- `DownloadEngine`, `RustDownloadJob`, `SpeedMeter`,
   `DownloadStore`, and `HostCapStore` are **actors**.
 - View models are `@MainActor @Observable`.
 - New persisted state on `Download` / `Chunk` / `AppSettings` must stay `Codable`
   **and** `Sendable`. The store does a naive read-modify-write of the whole queue
   file, so avoid adding very large fields.
 - Threads/chunks are bounded to **1–16** (`Download.maxThreadCount`) at every layer (`Download.init` clamps,
-  `ChunkPlanner` re-clamps, `AppSettings` clamps).
+  the Rust engine re-clamps, `AppSettings` clamps).
 
 ---
 
 ## Testing
 
-XCTest under `MacgetTests/` covers the pure, high-stakes logic: `ChunkPlanner`,
-`ChunkSplitter`, `SpeedMeter`, `FilenameResolver`, `RangeProbe`,
-`RequestHeaderPolicy`, `HostCapStore`, retry classification, media extraction, and
-unknown-size downloads. `MacgetUITests/` holds the XCUITest harness.
+How bytes are moved is tested in Rust (`cd engine && cargo test --workspace`),
+against a local `bench-server` that can throttle, stall, cut, redirect and ask
+for passwords. XCTest under `MacgetTests/` covers the app's side: the job and the
+queue around a scripted engine session, `FilenameResolver`, `RangeProbe`,
+`RequestHeaderPolicy`, `HostCapStore`, media, torrents and the UI models.
+`EngineServerTests` runs real downloads from `bench-server` through the linked
+engine. `MacgetUITests/` holds the XCUITest harness.
 
-The engine has no live-network integration tests yet. When adding
-network-touching tests, inject a stub `URLSession` rather than hitting the
-network — `DownloadEngine`, `DownloadCoordinator`, and `ChunkWorker` all accept a
-`session:` argument in their initializers.
+Tests never hit the live network: inject `startSession:` into `DownloadEngine` or
+`RustDownloadJob`, or a stub `URLSession` into `RangeProbe`.

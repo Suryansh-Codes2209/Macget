@@ -146,25 +146,21 @@ never sign another update for existing installs.
 The download engine is the heart of the app; everything else is glue. Top-level flow for one download:
 
 ```
-Probe (HEAD → GET Range:0-0 fallback) → Disk-space check → Plan chunks
-       → Open sparse partial file → Spawn workers (staggered)
-       → Stream over URLSession → 64 KB writes through FileWriter actor
-       → Demote on rapid failures → Finalize → Move into place
+Probe (HEAD → GET Range:0-0 fallback) → Disk-space check → Plan pieces
+       → Open sparse partial file → Ramp up workers
+       → Stream over HTTP/1.1 or HTTP/2 → Each worker writes its own piece
+       → Back off if the host objects → Finalize → Move into place
 ```
 
-Key types (under `Macget/Engine/`):
+The transfer itself is a Rust library in [`engine/`](engine/README.md). Key types in the app (under `Macget/Engine/`):
 
 | Type | Role |
 |---|---|
-| `DownloadEngine` | Top-level actor. Owns all coordinators, schedules per `maxConcurrentDownloads`, emits an `AsyncStream<EngineEvent>` to the UI. |
-| `DownloadCoordinator` | Per-download actor. Probes, plans, spawns workers, runs the orchestration loop, demotes on rapid failures. |
-| `ChunkWorker` | One HTTP-Range request, one attempt. Streams data via an `AsyncThrowingStream` bridge over `URLSessionDataDelegate`. |
-| `ChunkPlanner` / `ChunkSplitter` | Static planning: split bytes into ≥ 64 KB chunks, clamped to `Download.maxThreadCount`. |
-| `FileWriter` | Actor wrapping a `FileHandle`. Serializes positional writes so concurrent chunks don't race. |
-| `RangeProbe` | HEAD then ranged-GET fallback. Records `Content-Length`, `Accept-Ranges`, `ETag`, `Last-Modified`. |
+| `DownloadEngine` | Top-level actor. Owns all jobs, schedules per `maxConcurrentDownloads`, emits an `AsyncStream<EngineEvent>` to the UI. |
+| `RustDownloadJob` | Per-download actor. Drives one session of the Rust engine; owns the name, disk checks, the record and the final move. |
+| `RangeProbe` | Looks a link up before you add it: HEAD then ranged-GET fallback. Records `Content-Length`, `Accept-Ranges`, `ETag`, `Last-Modified`. |
 | `SpeedMeter` | 3-second rolling-window throughput + ETA. |
 | `HostCapStore` | Persistent per-host parallelism memory. Caps ratchet downward only. |
-| `URLSessionFactory.shared` | Single process-wide `URLSession` — `responsiveData` QoS, extended background idle mode, `httpMaximumConnectionsPerHost = 16`. |
 
 For deeper detail, read [`docs/architecture.md`](docs/architecture.md) — the full engine walkthrough, object graph, and resume semantics. [`CLAUDE.md`](CLAUDE.md) holds the day-to-day conventions for contributors.
 

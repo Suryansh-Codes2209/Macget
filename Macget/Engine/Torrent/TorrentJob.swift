@@ -6,7 +6,7 @@ import OSLog
 /// Structural twin of `MediaExtractionJob`: it drives an external process (here
 /// the shared `aria2c` daemon, over JSON-RPC) and reports through the same
 /// `onStateChange`/`onSnapshot` callbacks the engine wires for
-/// `DownloadCoordinator`, so the list view renders torrent rows unchanged.
+/// `RustDownloadJob`, so the list view renders torrent rows unchanged.
 actor TorrentJob {
     private(set) var download: Download
     private let options: TorrentEngineOptions
@@ -43,7 +43,7 @@ actor TorrentJob {
     let onStateChange: @Sendable (Download) async -> Void
     let onSnapshot: @Sendable (DownloadSnapshot) async -> Void
 
-    /// Matches `DownloadCoordinator`'s publish cadence so the UI updates at one
+    /// Matches `RustDownloadJob`'s publish cadence so the UI updates at one
     /// rate regardless of download kind.
     private static let pollInterval = Duration.milliseconds(250)
 

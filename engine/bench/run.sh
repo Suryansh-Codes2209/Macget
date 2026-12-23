@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the Rust POC and the Swift test bundle, then runs every
+# Builds the Rust engine and the app's test bundle, then runs every
 # scenario x engine x run. See README.md. Extra arguments go to bench.py, e.g.
 #   ./run.sh --runs 1 --scenarios a --scale 0.05     # quick smoke test
 set -euo pipefail

@@ -3,7 +3,7 @@ import OSLog
 
 /// Coordinator-equivalent for a `kind == .media` download. Drives `YtDlpRunner`
 /// and reports through the same `onStateChange`/`onSnapshot` callbacks the engine
-/// wires for `DownloadCoordinator`, so the UI renders media rows with no changes.
+/// wires for `RustDownloadJob`, so the UI renders media rows with no changes.
 actor MediaExtractionJob {
     private(set) var download: Download
     private var tools: MediaTools

@@ -1,6 +1,6 @@
 //! `macget-rs get <URL> -o <path> -c <conns> [--bond en0,en4] --json`
 //!
-//! Prints one JSON object. Field meanings (shared with the Swift benchmark test):
+//! Prints one JSON object. Field meanings (shared with the app's benchmark test):
 //! * `bytes`        — bytes written to the output file
 //! * `wall_ms`      — probe start → file fsynced and renamed into place
 //! * `mbps`         — megabits per second (`bytes * 8 / 1e6 / wall`)
@@ -43,10 +43,10 @@ enum Cmd {
         /// Interfaces to bond, comma-separated, preferred first (e.g. en0,en4)
         #[arg(long, value_delimiter = ',')]
         bond: Vec<String>,
-        /// Delay between initial connection spawns (Swift: 100 ms)
+        /// Delay between initial connection spawns
         #[arg(long, default_value_t = 100)]
         stagger_ms: u64,
-        /// Per-worker write buffer in KiB (Swift: 64)
+        /// Per-worker write buffer in KiB
         #[arg(long, default_value_t = 1024)]
         write_buf_kb: usize,
         /// HTTP versions to offer: auto (h2 + http/1.1 via ALPN) or 1.1

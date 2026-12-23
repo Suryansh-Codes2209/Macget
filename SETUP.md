@@ -63,7 +63,7 @@ xcodebuild test -project Macget.xcodeproj -scheme Macget -destination 'platform=
 
 # Run one test class or method
 xcodebuild test -project Macget.xcodeproj -scheme Macget -destination 'platform=macOS' \
-    -only-testing:MacgetTests/ChunkPlannerTests
+    -only-testing:MacgetTests/FilenameResolverTests
 ```
 
 ---

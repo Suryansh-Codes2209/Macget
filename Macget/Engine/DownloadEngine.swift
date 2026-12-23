@@ -15,7 +15,7 @@ enum EngineEvent: Sendable {
 /// `AppSettings.maxConcurrentDownloads`. Persists state changes to a `DownloadStore`.
 actor DownloadEngine {
     private var downloads: [UUID: Download] = [:]
-    private var coordinators: [UUID: any HTTPDownloadJob] = [:]
+    private var coordinators: [UUID: RustDownloadJob] = [:]
     /// Media (`kind == .media`) downloads run via yt-dlp instead of the chunked
     /// coordinator. Tracked separately but surfaced through the same events.
     private var extractors: [UUID: MediaExtractionJob] = [:]
@@ -27,12 +27,8 @@ actor DownloadEngine {
     private var settings: AppSettings
 
     private let store: DownloadStore
-    /// Rebuilt when the proxy / request-timeout setting changes (only when the
-    /// engine owns it — an injected session, e.g. in tests, is left alone).
-    private var session: URLSession
-    private let ownsSession: Bool
-    /// Shared bandwidth limiter handed to every coordinator/worker.
-    private let rateLimiter: RateLimiter
+    /// Starts a transfer in the Rust engine. Tests put a script here.
+    private let startSession: RustDownloadJob.StartSession
     private let log = Logger(subsystem: "com.macget", category: "Engine")
 
     /// Watches network reachability so a dropped connection pauses active
@@ -64,7 +60,6 @@ actor DownloadEngine {
     private var activityToken: NSObjectProtocol?
 
     private let linkProvider: LinkProvider
-    private let preferredEngine: @Sendable () -> HTTPEngine
     /// Nil in tests, so they never write to the user's own file.
     private let statsLog: EngineStatsLog?
     /// When each running HTTP download started, and the bytes it already had.
@@ -76,8 +71,6 @@ actor DownloadEngine {
     /// the most a crash or force-quit can lose.
     private let progressSaveInterval: Duration
     private var progressSaveTask: Task<Void, Never>?
-    /// Seconds without bytes before a coordinator restarts its workers.
-    private let stallTimeout: TimeInterval
     /// Wait before each automatic retry of a download whose link went silent
     /// through every stall restart. The last value repeats indefinitely.
     static let defaultStallRetryDelays: [TimeInterval] = [30, 60, 120, 300]
@@ -87,7 +80,6 @@ actor DownloadEngine {
     /// Consecutive stall parks per download; picks the next backoff step.
     /// Cleared when the download completes or the user resumes it by hand.
     private var stallRetryCount: [UUID: Int] = [:]
-    private let pinnedTransport: any PinnedTransport
 
     private let eventsContinuation: AsyncStream<EngineEvent>.Continuation
     nonisolated let events: AsyncStream<EngineEvent>
@@ -99,36 +91,19 @@ actor DownloadEngine {
     init(
         store: DownloadStore,
         settings: AppSettings,
-        session: URLSession? = nil,
+        startSession: @escaping RustDownloadJob.StartSession = { try RustSession($0) },
         linkProvider: LinkProvider = NetworkLinkMonitor.shared,
-        pinnedTransport: any PinnedTransport = NWPinnedTransport.shared,
-        stallTimeout: TimeInterval = 30,
         stallRetryDelays: [TimeInterval] = DownloadEngine.defaultStallRetryDelays,
-        preferredEngine: @escaping @Sendable () -> HTTPEngine = { HTTPEngine.preferred },
         statsLog: EngineStatsLog? = nil,
         progressSaveInterval: Duration = .seconds(5)
     ) {
         self.progressSaveInterval = progressSaveInterval
         self.statsLog = statsLog
-        self.preferredEngine = preferredEngine
-        self.stallTimeout = stallTimeout
+        self.startSession = startSession
         self.stallRetryDelays = stallRetryDelays.isEmpty ? Self.defaultStallRetryDelays : stallRetryDelays
         self.linkProvider = linkProvider
-        self.pinnedTransport = pinnedTransport
         self.store = store
         self.settings = settings
-        if let session {
-            self.session = session
-            self.ownsSession = false
-        } else {
-            self.session = URLSessionFactory.makeSession(
-                requestTimeout: TimeInterval(settings.requestTimeoutSeconds),
-                proxyHost: settings.proxyHost,
-                proxyPort: settings.proxyPort
-            )
-            self.ownsSession = true
-        }
-        self.rateLimiter = RateLimiter(bytesPerSecond: settings.globalSpeedLimitBytesPerSec)
         var continuation: AsyncStream<EngineEvent>.Continuation!
         self.events = AsyncStream { c in continuation = c }
         self.eventsContinuation = continuation
@@ -168,21 +143,10 @@ actor DownloadEngine {
         let oldMax = settings.maxConcurrentDownloads
         let oldBonding = settings.bonding
         let oldBondTorrents = settings.bondTorrents
-        let sessionChanged = newSettings.requestTimeoutSeconds != settings.requestTimeoutSeconds
-            || newSettings.proxyHost != settings.proxyHost
-            || newSettings.proxyPort != settings.proxyPort
         settings = newSettings
         // Everything below reads `settings`, not `newSettings`: each `await` lets
         // a later settings change land first, and re-applying this call's values
         // after it would quietly revert that newer change.
-        if ownsSession, sessionChanged {
-            session = URLSessionFactory.makeSession(
-                requestTimeout: TimeInterval(newSettings.requestTimeoutSeconds),
-                proxyHost: newSettings.proxyHost,
-                proxyPort: newSettings.proxyPort
-            )
-            log.info("Rebuilt URLSession for new proxy/timeout settings (applies to new downloads).")
-        }
         if newSettings.bonding != oldBonding || newSettings.bondTorrents != oldBondTorrents {
             // Queued on the restart chain, not awaited: an aria2 restart takes
             // seconds, and holding this call open that long is what let a stale
@@ -195,7 +159,6 @@ actor DownloadEngine {
                 await coordinator.updateBonding(settings.bonding)
             }
         }
-        await rateLimiter.setLimit(settings.globalSpeedLimitBytesPerSec)
         RustEngine.setRateLimit(bytesPerSecond: settings.globalSpeedLimitBytesPerSec.map(Int64.init))
         eventsContinuation.yield(.settingsChanged(settings))
         // Push seeding/bandwidth changes to a live aria2 daemon. Port changes are
@@ -577,10 +540,7 @@ actor DownloadEngine {
     }
 
     private func handleLinkSnapshot(_ snapshot: LinkSnapshot) async {
-        let departed = Set(lastLinkSnapshot.links.map(\.id)).subtracting(snapshot.links.map(\.id))
         lastLinkSnapshot = snapshot
-        // Idle keep-alive connections on a link that's gone can never be reused.
-        for linkID in departed { await pinnedTransport.purgeIdle(linkID: linkID) }
         await handleNetworkPath(satisfied: snapshot.isOnline)
         enqueueTorrentBonding()
     }
@@ -982,15 +942,15 @@ actor DownloadEngine {
         return true
     }
 
-    private func saveProgress(_ id: UUID, of job: any HTTPDownloadJob) async {
-        let record = await job.currentRecord()
+    private func saveProgress(_ id: UUID, of job: RustDownloadJob) async {
+        let record = await job.download
         // Without Range support a resume starts over, so there's nothing to keep.
         guard record.status == .downloading, record.supportsRange, record.totalBytes != nil,
               record.bytesDownloaded > (downloads[id]?.bytesDownloaded ?? 0),
               await DownloadFiles.flushPartial(record) else { return }
         // Started over while flushing (the file changed on the server): the
         // record describes a partial that is gone. New pieces have new ids.
-        let now = await job.currentRecord()
+        let now = await job.download
         guard Set(record.chunks.map(\.id)).isSubset(of: now.chunks.map(\.id)) else { return }
         // No suspension from here to the assignment: a pause, cancel or finish
         // that got in first wins.
@@ -1000,7 +960,7 @@ actor DownloadEngine {
         await store.saveProgress(updated)
     }
 
-    private func makeJob(for download: Download) -> any HTTPDownloadJob {
+    private func makeJob(for download: Download) -> RustDownloadJob {
         let id = download.id
         let onStateChange: @Sendable (Download) async -> Void = { [weak self] updated in
             await self?.handleStateChange(updated)
@@ -1011,37 +971,9 @@ actor DownloadEngine {
         let onAuthRequired: @Sendable (SignIn) async -> Void = { [weak self] signIn in
             await self?.authHandler?(id, signIn)
         }
-        let server = SignIn.server(host: download.url.host ?? "")
         let onStalled: @Sendable () async -> Void = { [weak self] in
             await self?.scheduleStallRetry(id)
         }
-        let makeSwiftJob: @Sendable (Download) -> any HTTPDownloadJob = {
-            [session, rateLimiter, stallTimeout, linkProvider, pinnedTransport, settings] download in
-            DownloadCoordinator(
-                download: download,
-                session: session,
-                rateLimiter: rateLimiter,
-                maxAttemptsPerChunk: settings.maxRetriesPerChunk,
-                stallTimeout: stallTimeout,
-                autoSortByType: settings.autoSortByType,
-                linkProvider: linkProvider,
-                pinnedTransport: pinnedTransport,
-                bonding: settings.bonding,
-                appProxyConfigured: settings.proxyHost != nil,
-                onStateChange: onStateChange,
-                onSnapshot: onSnapshot,
-                onAuthRequired: { await onAuthRequired(server) },
-                onStalled: onStalled
-            )
-        }
-        // An injected URLSession means the caller controls the network; the
-        // Rust engine wouldn't go through it.
-        let engine = EngineRouter.choose(
-            preferred: ownsSession ? preferredEngine() : .swift,
-            download: download
-        )
-        guard engine == .rust else { return makeSwiftJob(download) }
-        log.info("Download \(id, privacy: .public) runs on the Rust engine \(RustEngine.version, privacy: .public)")
         RustEngine.setRateLimit(bytesPerSecond: settings.globalSpeedLimitBytesPerSec.map(Int64.init))
         return RustDownloadJob(
             download: download,
@@ -1051,7 +983,7 @@ actor DownloadEngine {
             resolveProxy: { [settings] in await ProxyRoute.resolve(for: $0, settings: settings) },
             linkProvider: linkProvider,
             bonding: settings.bonding,
-            makeFallback: makeSwiftJob,
+            startSession: startSession,
             onStateChange: onStateChange,
             onSnapshot: onSnapshot,
             onAuthRequired: onAuthRequired,
@@ -1081,7 +1013,7 @@ actor DownloadEngine {
     private func retryAfterStall(_ id: UUID) async {
         stallRetryTasks[id] = nil
         guard !isShuttingDown, let d = downloads[id], d.status == .paused,
-              d.error == HTTPDownloadJobMessages.waitingToRetry else { return }
+              d.error == RustDownloadJob.waitingToRetry else { return }
         // Another hold (network down, quiet hours) owns the resume instead.
         guard !networkPausedIDs.contains(id), !scheduledPausedIDs.contains(id), scheduleWindowOpen else { return }
         await requeue(id)
@@ -1127,7 +1059,7 @@ actor DownloadEngine {
     }
 
     /// Remembers how a run ended, and logs it when it finished or failed.
-    private func recordRun(of download: Download, by job: any HTTPDownloadJob, since start: (at: ContinuousClock.Instant, bytes: Int64)) async {
+    private func recordRun(of download: Download, by job: RustDownloadJob, since start: (at: ContinuousClock.Instant, bytes: Int64)) async {
         let run = await job.engineRun()
         // Removed meanwhile: keep nothing about it.
         if downloads[download.id] != nil { lastRuns[download.id] = run }
@@ -1136,7 +1068,6 @@ actor DownloadEngine {
         await statsLog.append(EngineStat(
             date: Date(),
             app: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?",
-            engine: run.engine.rawValue,
             result: download.status == .completed ? "completed" : "failed",
             // A run that started over can end with less than it began with.
             bytes: max(0, download.bytesDownloaded - start.bytes),
@@ -1144,7 +1075,6 @@ actor DownloadEngine {
             resumed: start.bytes > 0,
             protocol: run.transport,
             retries: run.retries,
-            fallback: run.fallback?.kind,
             failure: download.status == .failed ? run.failureKind : nil
         ))
     }

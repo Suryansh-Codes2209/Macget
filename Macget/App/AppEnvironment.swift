@@ -419,36 +419,22 @@ final class AppEnvironment {
         }
     }
 
-    /// Resolve tools (fetching Deno for YouTube if needed) and probe the page for
-    /// available formats.
+    /// Asks yt-dlp for the page's available formats.
     private func probeMedia(pageURL: URL, headers: [String: String]?) async -> Result<MediaInfo, Error> {
-        guard var tools = MediaToolLocator.locate() else {
-            return .failure(MediaError.toolsUnavailable)
-        }
-        if tools.deno == nil, MediaExtractionJob.needsJSRuntime(pageURL),
-           let deno = try? await MediaToolInstaller.shared.ensureDeno() {
-            tools = MediaTools(ytDlp: tools.ytDlp, ffmpegDir: tools.ffmpegDir, deno: deno, source: tools.source)
-        }
-        do {
-            let info = try await YtDlpRunner(tools: tools).probe(pageURL: pageURL, headers: headers)
-            return .success(info)
-        } catch {
-            return .failure(error)
-        }
+        await askYtDlp(pageURL) { try await $0.probe(pageURL: pageURL, headers: headers) }
     }
 
-    /// Resolve tools and list a playlist's entries (flat, no per-video probing).
+    /// Lists a playlist's entries (flat, no per-video probing).
     private func probePlaylistEntries(pageURL: URL, headers: [String: String]?) async -> Result<[PlaylistEntry], Error> {
-        guard var tools = MediaToolLocator.locate() else {
-            return .failure(MediaError.toolsUnavailable)
-        }
-        if tools.deno == nil, MediaExtractionJob.needsJSRuntime(pageURL),
-           let deno = try? await MediaToolInstaller.shared.ensureDeno() {
-            tools = MediaTools(ytDlp: tools.ytDlp, ffmpegDir: tools.ffmpegDir, deno: deno, source: tools.source)
-        }
+        await askYtDlp(pageURL) { try await $0.probePlaylist(pageURL: pageURL, headers: headers) }
+    }
+
+    private func askYtDlp<T: Sendable>(_ pageURL: URL, _ body: (YtDlpRunner) async throws -> T) async -> Result<T, Error> {
         do {
-            let entries = try await YtDlpRunner(tools: tools).probePlaylist(pageURL: pageURL, headers: headers)
-            return .success(entries)
+            let tools = try await YtDlp.tools(for: pageURL)
+            return .success(try await YtDlp.run(tools, updater: settings.mediaUpdateTools ? .shared : nil) {
+                try await body(YtDlpRunner(tools: $0))
+            })
         } catch {
             return .failure(error)
         }

@@ -32,6 +32,8 @@ struct AppSettings: Codable, Equatable, Sendable {
     var mediaSubtitleLanguages: String
     var mediaEmbedMetadata: Bool
     var mediaWriteThumbnail: Bool
+    /// Fetch newer releases of yt-dlp (`YtDlpUpdater`).
+    var mediaUpdateTools: Bool
     /// When on, downloads only run inside the [start, end) quiet-hours window;
     /// outside it, active downloads are paused and auto-resumed when it reopens.
     var scheduleEnabled: Bool
@@ -93,6 +95,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         mediaSubtitleLanguages: String = "en",
         mediaEmbedMetadata: Bool = false,
         mediaWriteThumbnail: Bool = false,
+        mediaUpdateTools: Bool = true,
         scheduleEnabled: Bool = false,
         scheduleStartMinutes: Int = 0,
         scheduleEndMinutes: Int = 0,
@@ -129,6 +132,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         self.mediaSubtitleLanguages = langs.isEmpty ? "en" : langs
         self.mediaEmbedMetadata = mediaEmbedMetadata
         self.mediaWriteThumbnail = mediaWriteThumbnail
+        self.mediaUpdateTools = mediaUpdateTools
         self.scheduleEnabled = scheduleEnabled
         self.scheduleStartMinutes = max(0, min(1439, scheduleStartMinutes))
         self.scheduleEndMinutes = max(0, min(1439, scheduleEndMinutes))
@@ -189,6 +193,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         mediaSubtitleLanguages = langs.isEmpty ? "en" : langs
         mediaEmbedMetadata = try c.decodeIfPresent(Bool.self, forKey: .mediaEmbedMetadata) ?? defaults.mediaEmbedMetadata
         mediaWriteThumbnail = try c.decodeIfPresent(Bool.self, forKey: .mediaWriteThumbnail) ?? defaults.mediaWriteThumbnail
+        mediaUpdateTools = try c.decodeIfPresent(Bool.self, forKey: .mediaUpdateTools) ?? defaults.mediaUpdateTools
         scheduleEnabled = try c.decodeIfPresent(Bool.self, forKey: .scheduleEnabled) ?? defaults.scheduleEnabled
         scheduleStartMinutes = max(0, min(1439, try c.decodeIfPresent(Int.self, forKey: .scheduleStartMinutes) ?? defaults.scheduleStartMinutes))
         scheduleEndMinutes = max(0, min(1439, try c.decodeIfPresent(Int.self, forKey: .scheduleEndMinutes) ?? defaults.scheduleEndMinutes))

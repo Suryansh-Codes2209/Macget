@@ -13,7 +13,10 @@ All notable changes to Macget. Format follows [Keep a Changelog](https://keepach
 - **Torrents are built in.** MacGet has its own torrent engine now, so there is nothing to install any more, and torrents already in your queue carry on. You can change which files to download without restarting a torrent. "Also combine connections for torrents" is gone: torrents use your main connection.
 - **A torrent never replaces a file you already have.** If a file with the same name is in the folder, MacGet stops and tells you.
 
+- **Video downloads keep working when sites change.** MacGet now gets newer versions of yt-dlp, the tool that finds the videos, from its official page, at most once a day and only if you download videos. If a video fails and there is a newer version, MacGet tries again with it. You can turn this off in Settings.
+
 ### Fixed
+- **Pausing a video no longer shows it as failed.**
 - **Servers that limit how often MacGet may ask.** A few refusals could leave a download on a single connection until the end. MacGet now keeps the connections it has, waits as long as the server says, and then tries for more.
 - **Adding the same file twice is safe.** Both downloads used one hidden file, so removing one of them destroyed the other.
 - **Private torrents reach their other trackers** when the first one is down.

@@ -99,6 +99,7 @@ struct SettingsView: View {
                             .foregroundStyle(mediaToolStatus?.hasPrefix("yt-dlp not found") == true ? .red : .secondary)
                     }
                     .font(.caption)
+                    Toggle("Keep the video tools up to date", isOn: $vm.settings.mediaUpdateTools)
 
                     Toggle("Download subtitles", isOn: $vm.settings.mediaWriteSubtitles)
                     if vm.settings.mediaWriteSubtitles {
@@ -119,7 +120,7 @@ struct SettingsView: View {
                 Text("Video downloads")
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Uses **yt-dlp** (and **ffmpeg** for merging), bundled with Macget, to download video from the page you're watching via the extension's in-page button. A system copy on your PATH is used instead when present.")
+                    Text("Uses **yt-dlp** (and **ffmpeg** for merging), bundled with Macget, to download video from the page you're watching via the extension's in-page button. Video sites change often, so MacGet gets newer yt-dlp versions from its official GitHub page when you download videos.")
                     Text("Only download content you're authorized to — e.g. your own uploads, Creative Commons, or where the site permits. Downloading from many sites (including YouTube) may violate their Terms of Service; you are responsible for your use.")
                 }
                 .font(.caption)
@@ -133,7 +134,8 @@ struct SettingsView: View {
             let tools = await Task.detached { MediaToolLocator.locate(force: true) }.value
             if let tools {
                 let ff = tools.ffmpegDir == nil ? " — ffmpeg missing (merging unavailable)" : ""
-                mediaToolStatus = "found (\(tools.source.rawValue))\(ff)"
+                let version = await YtDlp.version(of: tools.ytDlp) ?? "found"
+                mediaToolStatus = "yt-dlp \(version)\(ff)"
             } else {
                 mediaToolStatus = "yt-dlp not found — run `brew install yt-dlp ffmpeg`"
             }

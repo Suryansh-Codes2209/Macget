@@ -140,6 +140,13 @@ UI mutations always go through engine actor methods (`pause/resume/cancel/remove
 - **Transient errors never fail a download.** Only a bad URL, refused sign-ins, certificate errors, 401/403/404/407/410/451, a wrong Content-Range and an ignored Range are permanent; everything else retries. A piece's attempts reset whenever it moves bytes, and every run starts with a fresh budget. No-Range (single-stream) downloads retry up to 5 times from byte 0.
 - **Stalls wait, not fail.** After the stall watchdog's 3 restarts (30 s without bytes each) the job parks the download as `paused` with "Waiting to retry — no data received." and the engine retries it after 30 s, 1 min, 2 min, then every 5 min. Pausing a waiting row stops the retries; a manual resume or a completion resets the backoff.
 
+### Video (`Macget/Engine/Media/`)
+
+yt-dlp finds a page's streams (`docs/plans/2026-12-23-rust-torrents-and-video.md` says why it isn't Rust); `MediaExtractionJob` drives it and keeps the `Download` record.
+
+- **`YtDlpUpdater` keeps yt-dlp current**, in Application Support, where `MediaToolLocator` looks first. It asks GitHub only when the user downloads a video: once a day, and after a failure if the last check is over an hour old. A release is used only with the checksum GitHub lists and after its `--version` ran. Run yt-dlp through `YtDlp.run`, which repeats a failed run once if a newer version arrived. `YtDlpUpdater.shared` is nil in tests; they use scripts as tools.
+- Stopping yt-dlp makes it exit with an error. `stopRequested` tells that apart from a failure.
+
 ### BitTorrent (`Macget/Engine/Torrent/`)
 
 The third `DownloadKind`. `TorrentJob` is the counterpart of `RustDownloadJob`: the Rust engine moves the bytes, the job keeps the `Download` record. Progress rides on a single synthetic `Chunk`, as media does.

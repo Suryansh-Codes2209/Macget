@@ -7,7 +7,10 @@ import OSLog
 actor MediaExtractionJob {
     private(set) var download: Download
     private var tools: MediaTools
-    private var runner: YtDlpRunner
+    private let updater: YtDlpUpdater?
+    private var runner: YtDlpRunner?
+    /// Pause, cancel or shutdown asked for the stop and reports the state itself.
+    private var stopRequested = false
     /// Subtitle/metadata/thumbnail extras applied to the yt-dlp run.
     private let options: MediaDownloadOptions
     /// When on, the finished file is filed into a type-based subfolder (Movies/Music).
@@ -31,6 +34,7 @@ actor MediaExtractionJob {
     init(
         download: Download,
         tools: MediaTools,
+        updater: YtDlpUpdater? = nil,
         options: MediaDownloadOptions = .none,
         autoSortByType: Bool = false,
         onStateChange: @escaping @Sendable (Download) async -> Void,
@@ -40,7 +44,7 @@ actor MediaExtractionJob {
         self.tools = tools
         self.options = options
         self.autoSortByType = autoSortByType
-        self.runner = YtDlpRunner(tools: tools)
+        self.updater = updater
         self.onStateChange = onStateChange
         self.onSnapshot = onSnapshot
     }
@@ -79,8 +83,9 @@ actor MediaExtractionJob {
     private func stop() async {
         publishTask?.cancel()
         publishTask = nil
-        await runner.cancel()
+        stopRequested = true
         task?.cancel()
+        await runner?.cancel()
         task = nil
         cleanupTempDir()
     }
@@ -98,19 +103,8 @@ actor MediaExtractionJob {
         await onStateChange(download)
         startPublishLoop()
 
-        // YouTube needs a JS runtime (Deno) to unscramble formats. It's fetched on
-        // first use; if that fails we still try — non-YouTube sites don't need it.
-        if tools.deno == nil, Self.needsJSRuntime(download.pageURL ?? download.url) {
-            do {
-                let deno = try await MediaToolInstaller.shared.ensureDeno()
-                tools = MediaTools(ytDlp: tools.ytDlp, ffmpegDir: tools.ffmpegDir, deno: deno, source: tools.source)
-                runner = YtDlpRunner(tools: tools)
-            } catch is CancellationError {
-                return
-            } catch {
-                log.warning("Deno install failed, proceeding without: \(error.localizedDescription)")
-            }
-        }
+        tools = await YtDlp.withRuntime(tools, for: download.pageURL ?? download.url)
+        guard !stopRequested else { return }
 
         do {
             let selector = download.formatSelector ?? Self.defaultSelector
@@ -121,19 +115,25 @@ actor MediaExtractionJob {
             // name, mirroring the HTTP path's `FilenameResolver.uniqueURL`.
             let tmp = download.destinationFolder.appendingPathComponent(".macget-media-\(download.id.uuidString)", isDirectory: true)
             tempDir = tmp
-            let producedURL = try await runner.download(
-                pageURL: download.pageURL ?? download.url,
-                formatSelector: selector,
-                destinationFolder: tmp,
-                headers: download.requestHeaders,
-                options: options,
-                onProgress: { [weak self] update in
-                    await self?.applyProgress(update)
-                },
-                onPhase: { [weak self] phase in
-                    await self?.setPhase(phase)
-                }
-            )
+            let producedURL = try await YtDlp.run(tools, updater: updater) { tools in
+                let runner = YtDlpRunner(tools: tools)
+                self.runner = runner
+                return try await runner.download(
+                    pageURL: download.pageURL ?? download.url,
+                    formatSelector: selector,
+                    destinationFolder: tmp,
+                    headers: download.requestHeaders,
+                    options: options,
+                    onProgress: { [weak self] update in
+                        await self?.applyProgress(update)
+                    },
+                    onPhase: { [weak self] phase in
+                        await self?.setPhase(phase)
+                    }
+                )
+            }
+            // It finished in the same instant.
+            guard !stopRequested else { return }
             let targetFolder = categorizedDestinationFolder(for: producedURL.lastPathComponent)
             let finalURL = FilenameResolver.uniqueURL(
                 in: targetFolder,
@@ -148,6 +148,8 @@ actor MediaExtractionJob {
             cleanupTempDir()
         } catch {
             cleanupTempDir()
+            // Stopping yt-dlp makes it fail; that isn't the download's failure.
+            guard !stopRequested else { return }
             await fail(with: error)
         }
     }
@@ -177,13 +179,6 @@ actor MediaExtractionJob {
 
     /// yt-dlp's `bestvideo+bestaudio` muxed, falling back to a progressive stream.
     static let defaultSelector = "bestvideo*+bestaudio/best"
-
-    /// Sites whose extraction requires running player JavaScript (Deno). YouTube
-    /// is the one that hard-fails without it; gate the 130MB fetch to it.
-    static func needsJSRuntime(_ url: URL) -> Bool {
-        let host = (url.host ?? "").lowercased()
-        return host.contains("youtube.com") || host.contains("youtu.be") || host.contains("youtube-nocookie.com")
-    }
 
     private func applyProgress(_ update: YtDlpRunner.ProgressUpdate) async {
         currentPhase = .downloading

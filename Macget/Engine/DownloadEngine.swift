@@ -757,6 +757,7 @@ actor DownloadEngine {
         let job = MediaExtractionJob(
             download: download,
             tools: tools,
+            updater: settings.mediaUpdateTools ? .shared : nil,
             options: settings.mediaOptions,
             autoSortByType: settings.autoSortByType,
             onStateChange: { [weak self] updated in

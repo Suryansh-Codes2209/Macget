@@ -8,6 +8,7 @@ All notable changes to Macget. Format follows [Keep a Changelog](https://keepach
 - **New download engine.** Downloads from websites now run on a new engine written in Rust. Your queue, settings and unfinished downloads carry over. If the new engine can't handle a download, such as one behind a proxy that needs a password, MacGet uses the previous engine for it.
 
 ### Fixed
+- **YouTube downloads work again.** YouTube refuses the version of yt-dlp that came with MacGet 1.7.0. MacGet now includes a current one.
 - **A crash no longer loses your progress.** MacGet now saves how far each download has got every few seconds. Before, a crash, force-quit or power cut meant starting the download again from where it last started or was paused.
 - **Downloads no longer get stuck on servers that limit connections.** After a server refused a connection, MacGet could keep retrying on that same refused connection and never get through, even once the server had room.
 

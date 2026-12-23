@@ -52,6 +52,11 @@ struct Download: Identifiable, Codable, Sendable, Equatable {
     /// again. For a magnet, what its peers sent, so it isn't looked up twice.
     var torrentFileData: Data?
 
+    /// The partial's name carries this download's id, so the same file added
+    /// twice doesn't share one. False for rows from MacGet 1.7 and older, whose
+    /// partials are named after the file alone.
+    private(set) var hasOwnPartial: Bool
+
     init(
         id: UUID = UUID(),
         url: URL,
@@ -106,6 +111,7 @@ struct Download: Identifiable, Codable, Sendable, Equatable {
         self.torrentFiles = torrentFiles
         self.uploadedBytes = uploadedBytes
         self.torrentFileData = torrentFileData
+        self.hasOwnPartial = true
     }
 
     // Explicit Codable so new fields can be added with `decodeIfPresent`
@@ -120,6 +126,7 @@ struct Download: Identifiable, Codable, Sendable, Equatable {
         case expectedChecksum, checksumAlgorithm
         case priority
         case torrentInfoHash, torrentFiles, uploadedBytes, torrentFileData
+        case hasOwnPartial
     }
 
     init(from decoder: Decoder) throws {
@@ -150,6 +157,7 @@ struct Download: Identifiable, Codable, Sendable, Equatable {
         torrentFiles = try c.decodeIfPresent([TorrentFileEntry].self, forKey: .torrentFiles)
         uploadedBytes = try c.decodeIfPresent(Int64.self, forKey: .uploadedBytes)
         torrentFileData = try c.decodeIfPresent(Data.self, forKey: .torrentFileData)
+        hasOwnPartial = try c.decodeIfPresent(Bool.self, forKey: .hasOwnPartial) ?? false
     }
 
     // Custom encode so secret-bearing headers (Cookie/Authorization) are redacted
@@ -182,6 +190,7 @@ struct Download: Identifiable, Codable, Sendable, Equatable {
         try c.encodeIfPresent(torrentFiles, forKey: .torrentFiles)
         try c.encodeIfPresent(uploadedBytes, forKey: .uploadedBytes)
         try c.encodeIfPresent(torrentFileData, forKey: .torrentFileData)
+        try c.encode(hasOwnPartial, forKey: .hasOwnPartial)
     }
 
     var bytesDownloaded: Int64 {
@@ -200,6 +209,10 @@ struct Download: Identifiable, Codable, Sendable, Equatable {
 
     /// In-flight partial file path (sparse, preallocated). Hidden via leading dot.
     var partialFileURL: URL {
-        destinationFolder.appendingPathComponent(".\(filename).macget-partial")
+        guard hasOwnPartial else {
+            return destinationFolder.appendingPathComponent(".\(filename).macget-partial")
+        }
+        let name = FilenameResolver.truncatedToByteLimit(filename, limit: 220)
+        return destinationFolder.appendingPathComponent(".\(name).\(id.uuidString.prefix(8)).macget-partial")
     }
 }

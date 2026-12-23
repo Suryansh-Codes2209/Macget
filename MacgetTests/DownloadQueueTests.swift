@@ -62,6 +62,38 @@ final class DownloadQueueTests: XCTestCase {
         await engine.suspendAllForShutdown()
     }
 
+    /// The same file added twice: each row has its own partial, so removing one
+    /// must not delete what the other has downloaded.
+    func test_removingADuplicateKeepsTheOthersData() async throws {
+        let downloads = ScriptedDownloads(then: .hang)
+        let engine = engine(downloads, settings: AppSettings(defaultDestination: dir))
+        let first = await add("movie.bin", to: engine)
+        let second = await add("movie.bin", to: engine)
+        try await wait("both starts") { downloads.specs.count == 2 }
+        let rows = await engine.currentDownloads()
+        let partials = rows.map(\.partialFileURL)
+        XCTAssertNotEqual(partials[0], partials[1])
+        for partial in partials { try Data("data".utf8).write(to: partial) }
+        await engine.remove(second)
+        let kept = await engine.currentDownloads()
+        XCTAssertEqual(kept.map(\.id), [first])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: kept[0].partialFileURL.path))
+        await engine.suspendAllForShutdown()
+    }
+
+    /// Unfinished downloads from 1.7 and older must find their partial again.
+    func test_partialNamesSurviveAnUpgradeAndASave() throws {
+        let new = Download(url: URL(string: "https://example.com/a.bin")!, destinationFolder: dir, filename: "a.bin")
+        let data = try JSONEncoder().encode(new)
+        XCTAssertEqual(try JSONDecoder().decode(Download.self, from: data).partialFileURL, new.partialFileURL)
+        var old = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        old["hasOwnPartial"] = nil
+        var row = try JSONDecoder().decode(Download.self, from: JSONSerialization.data(withJSONObject: old))
+        XCTAssertEqual(row.partialFileURL.lastPathComponent, ".a.bin.macget-partial")
+        row = try JSONDecoder().decode(Download.self, from: JSONEncoder().encode(row))
+        XCTAssertEqual(row.partialFileURL.lastPathComponent, ".a.bin.macget-partial")
+    }
+
     /// Pausing the running download frees its slot mid-loop; that must not
     /// start the next queued one before pauseAll reaches it.
     func test_pauseAllLeavesNothingRunning() async throws {

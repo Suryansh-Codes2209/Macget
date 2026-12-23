@@ -2,7 +2,7 @@
 //! files). Regenerate with `UPDATE_FIXTURES=1 cargo test -p macget-ffi --test fixtures`
 //! and review the diff: a change here is a protocol change.
 
-use macget_core::session::{CapReason, Event, FailureKind, LimitedBy, LinkProgress, LinkRef, LinkStatus, PieceState, Probed, Progress, Proxy, ProxyKind, Resume, Route, Stats};
+use macget_core::session::{CapReason, Credential, Event, FailureKind, LimitedBy, LinkProgress, LinkRef, LinkStatus, Login, PieceState, Probed, Progress, Proxy, ProxyKind, Resume, Route, Stats};
 use macget_ffi::wire::{command_from_json, event_to_json, spec_from_json, WireCommand};
 use serde_json::Value;
 
@@ -63,7 +63,14 @@ fn events() -> Vec<Event> {
             },
         },
         Event::Stopped { pieces: vec![piece(1, 0, 999, 10, false)] },
-        Event::Failed { kind: FailureKind::ValidatorChanged, message: "the file changed".into(), http_status: Some(200), pieces: vec![] },
+        Event::Failed { kind: FailureKind::ValidatorChanged, message: "the file changed".into(), http_status: Some(200), proxy: None, pieces: vec![] },
+        Event::Failed {
+            kind: FailureKind::AuthRequired,
+            message: "the proxy asks for a password".into(),
+            http_status: Some(407),
+            proxy: Some(("proxy.local".into(), 8080)),
+            pieces: vec![],
+        },
     ]
 }
 
@@ -103,7 +110,7 @@ fn commands_and_specs_in_the_fixture_parse() {
             WireCommand::SetLinks(vec![LinkRef { id: "en0".into(), default: true }, LinkRef { id: "en7".into(), default: false }]),
             WireCommand::SetRoute {
                 origin: "https://cdn.example.com:443".into(),
-                proxies: vec![Some(Proxy { kind: ProxyKind::Http, host: "proxy.local".into(), port: 8080 }), None],
+                proxies: vec![Some(Proxy { kind: ProxyKind::Http, host: "proxy.local".into(), port: 8080, login: None }), None],
             },
             WireCommand::SetRoute { origin: "https://cdn.example.com:443".into(), proxies: vec![] },
             WireCommand::Cancel,
@@ -114,9 +121,12 @@ fn commands_and_specs_in_the_fixture_parse() {
     }
     let specs = std::fs::read_to_string(dir.join("specs.jsonl")).unwrap();
     let route = |line: usize| spec_from_json(&serde_json::from_str(specs.lines().nth(line).unwrap()).unwrap()).unwrap().route;
-    let proxy = |kind, port| Some(Proxy { kind, host: "proxy.local".into(), port });
+    let proxy = |kind, port| Some(Proxy { kind, host: "proxy.local".into(), port, login: None });
     assert_eq!(route(2), Route { proxies: vec![proxy(ProxyKind::Http, 8080), proxy(ProxyKind::Socks5, 1080), None], per_origin: true });
     assert_eq!(route(3), Route { proxies: vec![proxy(ProxyKind::Socks5, 1080)], per_origin: false });
+    let login = Some(Login::new(Credential { user: "u".into(), password: "p".into() }));
+    let signed = |kind, port| Some(Proxy { kind, host: "proxy.local".into(), port, login: login.clone() });
+    assert_eq!(route(4), Route { proxies: vec![signed(ProxyKind::Http, 8080), signed(ProxyKind::Socks5, 1080)], per_origin: false });
 }
 
 #[test]
@@ -124,7 +134,7 @@ fn malformed_commands_are_errors() {
     for bad in [r#"{}"#, r#"{"type":"begin"}"#, r#"{"type":"fly"}"#, r#"{"type":"set_route","origin":"https://a:1"}"#, r#"{"type":"set_connections","n":-1}"#, r#"[]"#] {
         assert!(command_from_json(&serde_json::from_str(bad).unwrap()).is_err(), "{bad}");
     }
-    for bad in [r#"{}"#, r#"{"url":1}"#, r#"{"url":"x","http":"3"}"#, r#"{"url":"x","headers":[["a"]]}"#, r#"{"url":"x","proxies":[{"host":"p"}]}"#, r#"{"url":"x","proxies":[{"host":"p","port":70000}]}"#, r#"{"url":"x","proxies":[{"host":"p","port":1,"kind":"socks4"}]}"#] {
+    for bad in [r#"{}"#, r#"{"url":1}"#, r#"{"url":"x","http":"3"}"#, r#"{"url":"x","headers":[["a"]]}"#, r#"{"url":"x","proxies":[{"host":"p"}]}"#, r#"{"url":"x","proxies":[{"host":"p","port":70000}]}"#, r#"{"url":"x","proxies":[{"host":"p","port":1,"kind":"socks4"}]}"#, r#"{"url":"x","proxies":[{"host":"p","port":1,"credential":{"password":"p"}}]}"#] {
         assert!(spec_from_json(&serde_json::from_str(bad).unwrap()).is_err(), "{bad}");
     }
 }

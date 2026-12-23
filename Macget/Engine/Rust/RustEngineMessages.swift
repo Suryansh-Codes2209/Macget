@@ -7,9 +7,14 @@ import os
 
 /// Everything the engine needs to start a session.
 struct RustSpec: Encodable, Sendable {
-    struct Credential: Encodable, Sendable {
+    /// Printing one shows nothing: `RustCommand` carries them too.
+    struct Credential: Encodable, Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
         var user: String
         var password: String
+
+        var description: String { "Credential(redacted)" }
+        var debugDescription: String { description }
+        var customMirror: Mirror { Mirror(self, children: [:]) }
     }
 
     struct Proxy: Encodable, Equatable, Sendable {
@@ -18,6 +23,7 @@ struct RustSpec: Encodable, Sendable {
         var kind: Kind?
         var host: String?
         var port: Int?
+        var credential: Credential?
 
         static let direct = Proxy(kind: .direct)
     }
@@ -51,9 +57,17 @@ extension RustSpec.Proxy {
     init(_ hop: ProxyRoute.Hop) {
         switch hop {
         case .direct: self = .direct
-        case let .http(host, port): self.init(host: host, port: port)
-        case let .socks(host, port): self.init(kind: .socks5, host: host, port: port)
+        case let .http(host, port): self.init(host: host, port: port, credential: .stored(for: .proxy(host: host, port: port)))
+        case let .socks(host, port): self.init(kind: .socks5, host: host, port: port, credential: .stored(for: .proxy(host: host, port: port)))
         }
+    }
+}
+
+extension RustSpec.Credential {
+    /// What the user entered for `signIn` before, if anything.
+    static func stored(for signIn: SignIn) -> Self? {
+        guard let stored = CredentialStore.shared.credential(for: signIn), let user = stored.user else { return nil }
+        return .init(user: user, password: stored.password ?? "")
     }
 }
 
@@ -200,13 +214,20 @@ enum RustEvent: Equatable, Sendable {
     }
 
     struct Failure: Decodable, Equatable, Sendable {
+        struct Proxy: Decodable, Equatable, Sendable {
+            var host: String
+            var port: Int
+        }
+
         var kind: FailureKind
         var message: String
         var httpStatus: Int?
+        /// The proxy that wants a password, if one does.
+        var proxy: Proxy?
         var pieces: [RustPiece]
 
         enum CodingKeys: String, CodingKey {
-            case kind, message, pieces
+            case kind, message, proxy, pieces
             case httpStatus = "http_status"
         }
     }

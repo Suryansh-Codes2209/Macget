@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Username/password sheet shown when a download's server returns 401/407.
+/// Username/password sheet shown when a download's server (401) or proxy (407) wants one.
 struct AuthPromptSheet: View {
     @Bindable var model: AuthPromptModel
     @State private var user = ""
@@ -14,7 +14,7 @@ struct AuthPromptSheet: View {
                     .font(.system(size: 22))
                     .foregroundStyle(.tint)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("Sign in")
+                    Text(model.request?.title ?? "Sign in")
                         .font(.headline)
                     if let host = model.request?.host, !host.isEmpty {
                         Text(host)

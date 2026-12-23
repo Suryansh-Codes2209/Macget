@@ -517,8 +517,13 @@ pub struct ProxyConfig {
     /// Connect here whatever name was asked for, so tests can use names that
     /// don't resolve.
     pub upstream: Option<std::net::SocketAddr>,
-    /// Answer 407 to everything (SOCKS: accept no way to sign in).
+    /// Answer 407 to everything (SOCKS: accept no way to sign in), except to
+    /// `accepts`.
     pub wants_password: bool,
+    /// The `Proxy-Authorization` that gets through; for SOCKS, `user:password`.
+    pub accepts: Option<String>,
+    /// The `Proxy-Authenticate` value. Empty: Basic.
+    pub offers: String,
     /// Speak SOCKS 5 instead of HTTP.
     pub socks: bool,
     /// The head of the first request on every connection; for SOCKS, the
@@ -541,11 +546,26 @@ async fn socks_connection(mut client: tokio::net::TcpStream, cfg: ProxyConfig) -
     let (version, methods) = (client.read_u8().await?, client.read_u8().await?);
     let mut offered = vec![0u8; methods as usize];
     client.read_exact(&mut offered).await?;
-    if version != 5 || cfg.wants_password || !offered.contains(&0) {
+    let method = if !cfg.wants_password { 0 } else { 2 };
+    if version != 5 || !offered.contains(&method) || (cfg.wants_password && cfg.accepts.is_none()) {
         client.write_all(&[5, 0xff]).await?;
         return Ok(());
     }
-    client.write_all(&[5, 0]).await?;
+    client.write_all(&[5, method]).await?;
+    if method == 2 {
+        let _version = client.read_u8().await?;
+        let mut parts = Vec::new();
+        for _ in 0..2 {
+            let mut part = vec![0u8; client.read_u8().await? as usize];
+            client.read_exact(&mut part).await?;
+            parts.push(String::from_utf8(part)?);
+        }
+        let ok = cfg.accepts == Some(parts.join(":"));
+        client.write_all(&[1, u8::from(!ok)]).await?;
+        if !ok {
+            return Ok(());
+        }
+    }
     let mut ask = [0u8; 4];
     client.read_exact(&mut ask).await?;
     let host = match ask[3] {
@@ -580,8 +600,10 @@ async fn proxy_connection(mut client: tokio::net::TcpStream, cfg: ProxyConfig) -
     }
     let text = String::from_utf8_lossy(&head).to_string();
     cfg.heads.lock().unwrap().push(text.clone());
-    if cfg.wants_password {
-        client.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"p\"\r\nContent-Length: 0\r\n\r\n").await?;
+    let sent = text.lines().find_map(|l| l.split_once(": ").filter(|(n, _)| n.eq_ignore_ascii_case("proxy-authorization")).map(|(_, v)| v));
+    if cfg.wants_password && (sent.is_none() || sent != cfg.accepts.as_deref()) {
+        let offers = if cfg.offers.is_empty() { "Basic realm=\"p\"" } else { &cfg.offers };
+        client.write_all(format!("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: {offers}\r\nContent-Length: 0\r\n\r\n").as_bytes()).await?;
         return Ok(());
     }
     let mut words = text.split_whitespace();

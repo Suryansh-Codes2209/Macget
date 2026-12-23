@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bench_server::{ProxyConfig, ServerConfig};
-use macget_core::session::{Credential, Event, FailureKind, Headers, LinkRef, Proxy, ProxyKind, Route, Session, Spec};
+use macget_core::session::{Credential, Event, FailureKind, Headers, LinkRef, Login, Proxy, ProxyKind, Route, Session, Spec};
 use sha2::Digest;
 
 const SIZE: u64 = 16 * 1024 * 1024 + 3;
@@ -31,7 +31,7 @@ async fn proxy(upstream: SocketAddr, wants_password: bool) -> (Proxy, Arc<Mutex<
     let cfg = ProxyConfig { upstream: Some(upstream), wants_password, ..Default::default() };
     let heads = cfg.heads.clone();
     tokio::spawn(bench_server::serve_proxy(l, cfg));
-    (Proxy { kind: ProxyKind::Http, host: a.ip().to_string(), port: a.port() }, heads)
+    (Proxy { kind: ProxyKind::Http, host: a.ip().to_string(), port: a.port(), login: None }, heads)
 }
 
 async fn socks(upstream: Option<SocketAddr>, wants_password: bool) -> (Proxy, Arc<Mutex<Vec<String>>>) {
@@ -39,7 +39,7 @@ async fn socks(upstream: Option<SocketAddr>, wants_password: bool) -> (Proxy, Ar
     let cfg = ProxyConfig { upstream, wants_password, socks: true, ..Default::default() };
     let heads = cfg.heads.clone();
     tokio::spawn(bench_server::serve_proxy(l, cfg));
-    (Proxy { kind: ProxyKind::Socks5, host: a.ip().to_string(), port: a.port() }, heads)
+    (Proxy { kind: ProxyKind::Socks5, host: a.ip().to_string(), port: a.port(), login: None }, heads)
 }
 
 fn spec(url: String, proxy: Proxy) -> Spec {
@@ -173,8 +173,8 @@ async fn dead_port() -> u16 {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_next_proxy_is_used_when_one_cannot_be_reached() {
-    let dead = |port| Some(Proxy { kind: ProxyKind::Http, host: "127.0.0.1".into(), port });
-    let nameless = Some(Proxy { kind: ProxyKind::Http, host: "proxy.invalid".into(), port: 1 });
+    let dead = |port| Some(Proxy { kind: ProxyKind::Http, host: "127.0.0.1".into(), port, login: None });
+    let nameless = Some(Proxy { kind: ProxyKind::Http, host: "proxy.invalid".into(), port: 1, login: None });
     let (live, heads) = proxy(server(ServerConfig::default()).await, false).await;
     let mut sp = spec(format!("http://{NAME}/gen/{SIZE}.bin"), live.clone());
     sp.route.proxies = vec![dead(dead_port().await), nameless, Some(live.clone())];
@@ -206,7 +206,7 @@ async fn a_proxy_that_answers_is_not_skipped() {
     let mut sp = spec(format!("http://{NAME}/gen/{SIZE}.bin"), wants_password.clone());
     sp.route.proxies = vec![Some(wants_password), Some(other)];
     let ev = run(sp, &partial("no-skip")).await;
-    assert!(matches!(ev, Event::Failed { kind: FailureKind::Unsupported, http_status: Some(407), .. }), "{ev:?}");
+    assert!(matches!(ev, Event::Failed { kind: FailureKind::AuthRequired, http_status: Some(407), .. }), "{ev:?}");
     assert!(heads.lock().unwrap().is_empty());
 }
 
@@ -236,13 +236,121 @@ async fn https_asks_for_a_tunnel_and_keeps_secrets_out_of_it() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_proxy_that_wants_a_password_is_unsupported() {
-    for scheme in ["http", "https"] {
-        let (p, _) = proxy(server(ServerConfig::default()).await, true).await;
-        let ev = run(spec(format!("{scheme}://{NAME}/gen/{SIZE}.bin"), p), &partial(&format!("407-{scheme}"))).await;
-        assert!(matches!(ev, Event::Failed { kind: FailureKind::Unsupported, http_status: Some(407), .. }), "{scheme}: {ev:?}");
+/// `Basic` for `me:pass:word`.
+const PASS: &str = "Basic bWU6cGFzczp3b3Jk";
+
+fn login(password: &str) -> Option<Login> {
+    Some(Login::new(Credential { user: "me".into(), password: password.into() }))
+}
+
+/// A proxy that lets `accepts` through and asks with `offers`.
+async fn locked(upstream: SocketAddr, socks: bool, accepts: Option<&str>, offers: &str) -> (Proxy, Arc<Mutex<Vec<String>>>) {
+    let (l, a) = listen().await;
+    let cfg = ProxyConfig {
+        upstream: Some(upstream),
+        wants_password: true,
+        accepts: accepts.map(Into::into),
+        offers: offers.into(),
+        socks,
+        ..Default::default()
+    };
+    let heads = cfg.heads.clone();
+    tokio::spawn(bench_server::serve_proxy(l, cfg));
+    let kind = if socks { ProxyKind::Socks5 } else { ProxyKind::Http };
+    (Proxy { kind, host: a.ip().to_string(), port: a.port(), login: None }, heads)
+}
+
+fn assert_refused(ev: Event, kind: FailureKind, by: &Proxy) {
+    match ev {
+        Event::Failed { kind: k, http_status: Some(407), proxy: Some(p), message, .. } => {
+            assert_eq!((k, p), (kind, (by.host.clone(), by.port)));
+            assert!(!message.contains("pass:word"), "{message}");
+        }
+        ev => panic!("{ev:?}"),
     }
+}
+
+/// The failure names the proxy, so the caller can ask for that password and
+/// not the server's, which the proxy never sees.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proxy_that_wants_a_password_is_named() {
+    for scheme in ["http", "https"] {
+        for offers in ["", "Digest realm=\"p\", nonce=\"n\""] {
+            let (p, heads) = locked(server(ServerConfig::default()).await, false, None, offers).await;
+            let mut sp = spec(format!("{scheme}://{NAME}/gen/{SIZE}.bin"), p.clone());
+            sp.credential = Some(Credential { user: "me".into(), password: "pass:word".into() });
+            assert_refused(run(sp, &partial("407")).await, FailureKind::AuthRequired, &p);
+            assert!(heads.lock().unwrap().iter().all(|h| !h.contains("Proxy-Authorization")));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signs_in_to_the_proxy_once_it_asks() {
+    let backend = server(ServerConfig { redirect_base: Some("http://other.invalid".into()), ..Default::default() }).await;
+    let (mut p, heads) = locked(backend, false, Some(PASS), "Negotiate, basic realm=\"p\"").await;
+    p.login = login("pass:word");
+    let path = partial("login");
+    assert_done(run(spec(format!("http://{NAME}/r/gen/{SIZE}.bin"), p), &path).await, &path);
+    let heads = heads.lock().unwrap();
+    let signed = |h: &String| h.lines().any(|l| l.eq_ignore_ascii_case(&format!("proxy-authorization: {PASS}")));
+    assert!(!signed(&heads[0]), "sent before it asked: {}", heads[0]);
+    assert!(heads.len() > 3 && heads[1..].iter().all(signed), "{heads:?}");
+}
+
+/// The server behind the tunnel doesn't speak TLS, so only the tunnel counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn signs_in_for_a_tunnel() {
+    let (mut p, heads) = locked(server(ServerConfig::default()).await, false, Some(PASS), "").await;
+    p.login = login("pass:word");
+    let ev = run(spec(format!("https://{NAME}/gen/{SIZE}.bin"), p), &partial("login-tunnel")).await;
+    assert!(matches!(ev, Event::Failed { kind: FailureKind::Network, .. }), "{ev:?}");
+    let heads = heads.lock().unwrap();
+    let connect = format!("CONNECT {NAME}:443 HTTP/1.1\r\nHost: {NAME}:443\r\n");
+    assert_eq!(heads[0], format!("{connect}\r\n"));
+    assert!(heads.len() > 1 && heads[1..].iter().all(|h| *h == format!("{connect}Proxy-Authorization: {PASS}\r\n\r\n")), "{heads:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_proxy_password_is_tried_once() {
+    for scheme in ["http", "https"] {
+        let (mut p, heads) = locked(server(ServerConfig::default()).await, false, Some(PASS), "").await;
+        p.login = login("wrong");
+        assert_refused(run(spec(format!("{scheme}://{NAME}/gen/{SIZE}.bin"), p.clone()), &partial("wrong")).await, FailureKind::AuthRequired, &p);
+        // A second wrong guess counts towards locking the account.
+        assert_eq!(heads.lock().unwrap().iter().filter(|h| h.to_lowercase().contains("proxy-authorization")).count(), 1, "{scheme}");
+    }
+}
+
+/// Basic would show the password to anyone listening, so it isn't tried.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proxy_that_does_not_offer_basic_never_sees_the_password() {
+    for scheme in ["http", "https"] {
+        let (mut p, heads) = locked(server(ServerConfig::default()).await, false, Some(PASS), "Digest realm=\"p\", nonce=\"n\"").await;
+        p.login = login("pass:word");
+        assert_refused(run(spec(format!("{scheme}://{NAME}/gen/{SIZE}.bin"), p.clone()), &partial("digest")).await, FailureKind::Unsupported, &p);
+        assert!(heads.lock().unwrap().iter().all(|h| !h.to_lowercase().contains("proxy-authorization")));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signs_in_to_a_socks_proxy() {
+    let backend = server(ServerConfig::default()).await;
+    let (mut p, _) = locked(backend, true, Some("me:pass:word"), "").await;
+    p.login = login("pass:word");
+    let path = partial("socks-login");
+    assert_done(run(spec(format!("http://{NAME}/gen/{SIZE}.bin"), p.clone()), &path).await, &path);
+
+    for wrong in ["wrong".to_string(), "x".repeat(300)] {
+        p.login = login(&wrong);
+        assert_refused(run(spec(format!("http://{NAME}/gen/{SIZE}.bin"), p.clone()), &partial("socks-wrong")).await, FailureKind::AuthRequired, &p);
+    }
+
+    // A password doesn't get in the way of a proxy that wants none.
+    let (mut p, _) = socks(Some(backend), false).await;
+    p.login = login("pass:word");
+    let path = partial("socks-open");
+    assert_done(run(spec(format!("http://{NAME}/gen/{SIZE}.bin"), p), &path).await, &path);
 }
 
 /// An extra link would go around the proxy.
@@ -267,7 +375,7 @@ async fn a_dead_proxy_fails_instead_of_connecting_directly() {
     let backend = server(cfg).await;
     let (l, dead) = listen().await;
     drop(l);
-    let ev = run(spec(format!("http://{backend}/gen/{SIZE}.bin"), Proxy { kind: ProxyKind::Http, host: "127.0.0.1".into(), port: dead.port() }), &partial("dead")).await;
+    let ev = run(spec(format!("http://{backend}/gen/{SIZE}.bin"), Proxy { kind: ProxyKind::Http, host: "127.0.0.1".into(), port: dead.port(), login: None }), &partial("dead")).await;
     assert!(matches!(ev, Event::Failed { kind: FailureKind::Network, .. }), "{ev:?}");
     assert!(seen.lock().unwrap().is_empty());
 }
@@ -299,14 +407,13 @@ async fn socks_takes_addresses_as_well_as_names() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn socks_that_wants_a_password_or_is_not_version_5_is_unsupported() {
+async fn socks_that_wants_a_password_or_is_not_version_5_fails() {
     let (p, _) = socks(None, true).await;
-    let ev = run(spec(format!("http://{NAME}/gen/{SIZE}.bin"), p), &partial("socks-auth")).await;
-    assert!(matches!(ev, Event::Failed { kind: FailureKind::Unsupported, http_status: Some(407), .. }), "{ev:?}");
+    assert_refused(run(spec(format!("http://{NAME}/gen/{SIZE}.bin"), p.clone()), &partial("socks-auth")).await, FailureKind::AuthRequired, &p);
 
     // A web server answers the greeting with something else entirely.
     let backend = server(ServerConfig::default()).await;
-    let p = Proxy { kind: ProxyKind::Socks5, host: "127.0.0.1".into(), port: backend.port() };
+    let p = Proxy { kind: ProxyKind::Socks5, host: "127.0.0.1".into(), port: backend.port(), login: None };
     let ev = run(spec(format!("https://{NAME}/gen/{SIZE}.bin"), p), &partial("socks-not")).await;
     assert!(matches!(ev, Event::Failed { kind: FailureKind::Unsupported | FailureKind::Network, .. }), "{ev:?}");
 }

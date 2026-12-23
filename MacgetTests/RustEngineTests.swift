@@ -29,8 +29,9 @@ final class RustEngineMessagesTests: XCTestCase {
             .done(bytes: 1000, stats: .init(splits: 1, retries: 0)),
             .stopped(pieces: [.init(id: 1, start: 0, end: 999, written: 10, active: false)]),
             .failed(.init(kind: .validatorChanged, message: "the file changed", httpStatus: 200, pieces: [])),
+            .failed(.init(kind: .authRequired, message: "the proxy asks for a password", httpStatus: 407, proxy: .init(host: "proxy.local", port: 8080), pieces: [])),
         ])
-        XCTAssertEqual(events.map(\.isTerminal), [false, false, false, false, false, false, true, true, true])
+        XCTAssertEqual(events.map(\.isTerminal), [false, false, false, false, false, false, true, true, true, true])
     }
 
     func test_commandsEncodeAsInFixture() throws {
@@ -65,6 +66,9 @@ final class RustEngineMessagesTests: XCTestCase {
         XCTAssertEqual(try object(JSONEncoder().encode(proxied)), lines[2])
         let socks = RustSpec(url: "https://example.com/f.bin", proxies: [.init(kind: .socks5, host: "proxy.local", port: 1080)])
         XCTAssertEqual(try object(JSONEncoder().encode(socks)), lines[3])
+        let me = RustSpec.Credential(user: "u", password: "p")
+        let signed = RustSpec(url: "https://example.com/f.bin", proxies: [.init(host: "proxy.local", port: 8080, credential: me), .init(kind: .socks5, host: "proxy.local", port: 1080, credential: me)])
+        XCTAssertEqual(try object(JSONEncoder().encode(signed)), lines[4])
     }
 
     func test_printingASpecShowsNoSecrets() {

@@ -45,30 +45,30 @@ final class AppEnvironment {
         // Route the engine's credential requests to the prompt sheet.
         // Built outside the Task so the Task itself never captures `self`.
         let engineRef = engine
-        let authHandler: @Sendable (UUID, String) async -> Void = { [weak self] id, host in
-            await self?.presentAuthPrompt(downloadID: id, host: host)
+        let authHandler: @Sendable (UUID, SignIn) async -> Void = { [weak self] id, signIn in
+            await self?.presentAuthPrompt(downloadID: id, signIn: signIn)
         }
         Task { await engineRef.setAuthHandler(authHandler) }
         applyExtensionBridgeState(for: initialSettings)
     }
 
-    /// Show the username/password sheet for a download that returned 401/407. On
-    /// submit, store the credential (Keychain if "remember", else session-only)
-    /// and resume the download so it retries with the credential.
-    private func presentAuthPrompt(downloadID: UUID, host: String) {
-        guard !authPrompt.isPresented else { return }
-        authPrompt.onSubmit = { user, password, remember in
+    /// Show the username/password sheet for a download whose server or proxy wants
+    /// one. On submit, store the credential (Keychain if "remember", else
+    /// session-only) and resume the downloads that wait for it.
+    private func presentAuthPrompt(downloadID: UUID, signIn: SignIn) {
+        authPrompt.onSubmit = { request, user, password, remember in
+            let key = request.signIn.key
             if remember {
-                CredentialStore.shared.save(host: host, user: user, password: password)
+                CredentialStore.shared.save(host: key, user: user, password: password)
             } else {
-                CredentialStore.shared.saveSession(host: host, user: user, password: password)
+                CredentialStore.shared.saveSession(host: key, user: user, password: password)
             }
-            Task { await self.engine.resume(downloadID) }
+            Task { for id in request.downloadIDs { await self.engine.resume(id) } }
         }
         authPrompt.present(
             downloadID: downloadID,
-            host: host,
-            suggestedUser: CredentialStore.shared.username(forHost: host) ?? ""
+            signIn: signIn,
+            suggestedUser: CredentialStore.shared.username(forHost: signIn.key) ?? ""
         )
     }
 

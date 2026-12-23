@@ -94,7 +94,7 @@ actor DownloadEngine {
 
     /// Invoked (on the main actor side) when a download needs credentials, so the
     /// app can prompt the user. Set once by `AppEnvironment`.
-    private var authHandler: (@Sendable (UUID, String) async -> Void)?
+    private var authHandler: (@Sendable (UUID, SignIn) async -> Void)?
 
     init(
         store: DownloadStore,
@@ -160,7 +160,7 @@ actor DownloadEngine {
     }
 
     /// Register the credential-prompt handler. Called once at startup.
-    func setAuthHandler(_ handler: @escaping @Sendable (UUID, String) async -> Void) {
+    func setAuthHandler(_ handler: @escaping @Sendable (UUID, SignIn) async -> Void) {
         authHandler = handler
     }
 
@@ -1008,9 +1008,10 @@ actor DownloadEngine {
         let onSnapshot: @Sendable (DownloadSnapshot) async -> Void = { [weak self] snap in
             await self?.handleSnapshot(snap)
         }
-        let onAuthRequired: @Sendable () async -> Void = { [weak self, host = download.url.host ?? ""] in
-            await self?.authHandler?(id, host)
+        let onAuthRequired: @Sendable (SignIn) async -> Void = { [weak self] signIn in
+            await self?.authHandler?(id, signIn)
         }
+        let server = SignIn.server(host: download.url.host ?? "")
         let onStalled: @Sendable () async -> Void = { [weak self] in
             await self?.scheduleStallRetry(id)
         }
@@ -1029,7 +1030,7 @@ actor DownloadEngine {
                 appProxyConfigured: settings.proxyHost != nil,
                 onStateChange: onStateChange,
                 onSnapshot: onSnapshot,
-                onAuthRequired: onAuthRequired,
+                onAuthRequired: { await onAuthRequired(server) },
                 onStalled: onStalled
             )
         }

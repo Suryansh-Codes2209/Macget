@@ -368,7 +368,7 @@ private final class StreamingDelegate: NSObject, URLSessionDataDelegate, @unchec
             completionHandler(.performDefaultHandling, nil)
             return
         }
-        if let credential, challenge.previousFailureCount == 0 {
+        if challenge.previousFailureCount == 0, let credential = CredentialStore.shared.answer(to: challenge, server: credential) {
             completionHandler(.useCredential, credential)
         } else {
             completionHandler(.cancelAuthenticationChallenge, nil)

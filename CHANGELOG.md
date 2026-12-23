@@ -5,8 +5,9 @@ All notable changes to Macget. Format follows [Keep a Changelog](https://keepach
 ## [Unreleased]
 
 ### Changed
-- **New download engine.** Downloads from websites now run on a new engine written in Rust. Your queue, settings and unfinished downloads carry over. If the new engine can't handle a download, such as one behind a proxy that needs a password, MacGet uses the previous engine for it.
+- **New download engine.** Downloads from websites now run on a new engine written in Rust. Your queue, settings and unfinished downloads carry over. If the new engine can't handle a download, such as one from a server that uses Digest sign-in, MacGet uses the previous engine for it.
 - **Automatic proxies are followed exactly.** If your network uses an automatic proxy setup and its proxy is down, MacGet no longer connects around it. If the setup itself can't be loaded, such as a work network's at home, MacGet still connects directly.
+- **Proxies that need a password.** MacGet now asks for your proxy's user name and password when the proxy wants them, and can remember them in the Keychain. A proxy is never sent a website's password.
 
 ### Fixed
 - **A crash no longer loses your progress.** MacGet now saves how far each download has got every few seconds. Before, a crash, force-quit or power cut meant starting the download again from where it last started or was paused.

@@ -27,7 +27,7 @@ use tokio::sync::mpsc;
 use crate::net::{HttpMode, Target};
 use crate::request::Origin;
 use crate::routes::Answers;
-pub use crate::net::{Proxy, ProxyKind, Route};
+pub use crate::net::{Login, Proxy, ProxyKind, Route};
 pub use crate::request::{Credential, Headers};
 
 /// Everything a session needs before it starts.
@@ -226,7 +226,7 @@ pub enum CapReason {
 /// decides from this whether to fall back to the Swift engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureKind {
-    /// 401 or 407.
+    /// 401, or 407 with the proxy that asks in [`Event::Failed`].
     AuthRequired,
     /// A status the download can't continue past (403, 404, 410, 451, a
     /// failed probe, or 200 to a Range request). `http_status` says which.
@@ -292,7 +292,8 @@ pub enum Event {
     Done { bytes: u64, stats: Stats },
     /// Cancelled or stalled. `pieces` is what is on disk.
     Stopped { pieces: Vec<PieceState> },
-    Failed { kind: FailureKind, message: String, http_status: Option<u16>, pieces: Vec<PieceState> },
+    /// `proxy`: the host and port of the proxy that refused, if one did.
+    Failed { kind: FailureKind, message: String, http_status: Option<u16>, proxy: Option<(String, u16)>, pieces: Vec<PieceState> },
 }
 
 impl Event {
@@ -365,7 +366,7 @@ impl Session {
 }
 
 fn internal(message: String) -> Event {
-    Event::Failed { kind: FailureKind::Internal, message, http_status: None, pieces: Vec::new() }
+    Event::Failed { kind: FailureKind::Internal, message, http_status: None, proxy: None, pieces: Vec::new() }
 }
 
 fn panic_message(p: Box<dyn std::any::Any + Send>) -> String {

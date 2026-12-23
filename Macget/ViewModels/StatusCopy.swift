@@ -84,6 +84,12 @@ struct StatusCopy: Equatable {
         let detail = error.isEmpty ? nil : error
         func has(_ any: String...) -> Bool { any.contains { e.contains($0) } }
 
+        if has("proxy authentication") {
+            return StatusCopy(
+                status: "Needs a password", tone: .problem,
+                message: "Your network’s proxy wants you to sign in first. Try again and MacGet will ask for your username and password.",
+                doing: nil, primary: .tryNow, secondary: .remove, detail: detail)
+        }
         if has("username and password", "authentication required") {
             return StatusCopy(
                 status: "Needs a password", tone: .problem,

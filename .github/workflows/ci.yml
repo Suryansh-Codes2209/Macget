@@ -17,6 +17,8 @@ jobs:
     # Sequoia, which can compile against the macOS 26 SDK but cannot run the
     # test host. Pin to `macos-26` so the test bundle can actually launch.
     runs-on: macos-26
+    # Usually under 20 minutes; a hung test would otherwise hold a Mac for 6 hours.
+    timeout-minutes: 45
 
     steps:
       - uses: actions/checkout@v4

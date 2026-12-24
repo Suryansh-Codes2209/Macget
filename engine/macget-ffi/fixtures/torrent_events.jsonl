@@ -1,0 +1,13 @@
+{"type":"resolving"}
+{"files":[{"index":1,"length":400,"path":"/tmp/downloads/set/a.bin","selected":true},{"index":3,"length":600,"path":"/tmp/downloads/set/sub/b.bin","selected":false}],"info_hash":"08ada5a7a6183aae1e09d831df6748d566095a10","name":"set","private":true,"torrent":"ZGU=","total":1000,"type":"metadata"}
+{"bytes":600,"download_speed":100,"peers":5,"seeders":3,"state":"checking","total":1000,"type":"progress","upload_speed":20,"uploaded":50}
+{"bytes":600,"download_speed":100,"peers":5,"seeders":3,"state":"downloading","total":1000,"type":"progress","upload_speed":20,"uploaded":50}
+{"bytes":600,"download_speed":100,"peers":5,"seeders":3,"state":"seeding","total":1000,"type":"progress","upload_speed":20,"uploaded":50}
+{"type":"done","uploaded":1000}
+{"type":"stopped","uploaded":50}
+{"kind":"bad_torrent","message":"why","type":"failed"}
+{"kind":"no_sources","message":"why","type":"failed"}
+{"kind":"duplicate","message":"why","type":"failed"}
+{"kind":"file_exists","message":"why","type":"failed"}
+{"kind":"disk","message":"why","type":"failed"}
+{"kind":"internal","message":"why","type":"failed"}

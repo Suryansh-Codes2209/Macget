@@ -28,7 +28,7 @@ protocol LinkProvider: Sendable {
 /// and every 30 s.
 ///
 /// Changes are debounced so a tether that drops for a second doesn't churn
-/// every download's workers or restart the aria2 daemon.
+/// every download's workers.
 actor NetworkLinkMonitor: LinkProvider {
     static let shared = NetworkLinkMonitor()
     static let debounce: Duration = .seconds(2)
@@ -252,7 +252,7 @@ actor NetworkLinkMonitor: LinkProvider {
 
 /// Whether a probed interface counts as usable. A link that is up stays up
 /// through one failed probe: a saturated tether can miss a 5 s connect, and
-/// dropping it restarts aria2 twice and kills every pinned worker on it — far
+/// dropping it kills every pinned worker on it — far
 /// costlier than carrying a dead link for one more 30 s probe cycle. A link
 /// that is down comes up on its first success.
 enum LinkProbeHysteresis {

@@ -12,11 +12,4 @@ final class BondingPolicyTests: XCTestCase {
         XCTAssertEqual(active.map(\.id), ["en0", "en7"])
         XCTAssertEqual(BondingPolicy.activeLinks([wifi, tether], settings: BondingSettings()), [])
     }
-
-    func test_torrentAddressesNeedTwoEnabledLinks() {
-        let on = BondingSettings(enabled: true)
-        XCTAssertEqual(BondingPolicy.torrentAddresses(links: [wifi, eth], settings: on), ["192.168.0.5", "10.0.0.2"])
-        XCTAssertEqual(BondingPolicy.torrentAddresses(links: [wifi], settings: on), [])
-        XCTAssertEqual(BondingPolicy.torrentAddresses(links: [wifi, eth], settings: BondingSettings()), [])
-    }
 }

@@ -1,0 +1,2 @@
+{}
+{"port":6881,"dht":true,"require_encryption":true,"folder":"/tmp/state","upload_limit":1000000,"download_limit":2000000}

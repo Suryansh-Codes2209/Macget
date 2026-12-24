@@ -87,7 +87,7 @@ struct DownloadRowItem: Identifiable, Equatable {
     var completedAt: Date? = nil
     /// True once a torrent has finished downloading and is only uploading.
     let isSeeding: Bool
-    /// Files inside a multi-file torrent, once aria2 has resolved metadata.
+    /// Files inside a multi-file torrent, once its details are known.
     let torrentFiles: [TorrentFileEntry]?
     /// Per-link speed breakdown when several network links carry this download.
     var links: [LinkStat] = []
@@ -118,7 +118,7 @@ struct DownloadRowItem: Identifiable, Equatable {
         return FileManager.default.fileExists(atPath: candidate.path) ? candidate : destinationURL
     }
 
-    /// aria2 reports absolute paths, but resolve defensively against the
+    /// The engine reports absolute paths, but resolve defensively against the
     /// download's own folder in case a relative one ever arrives.
     static func resolve(_ path: String, under folder: URL) -> URL {
         path.hasPrefix("/") ? URL(fileURLWithPath: path) : folder.appendingPathComponent(path)
@@ -331,8 +331,7 @@ final class DownloadListViewModel {
         Task { await engine.cancel(id) }
     }
 
-    /// Apply a new file selection to a multi-file torrent. The engine restarts it
-    /// so aria2 picks up the new `--select-file`.
+    /// Apply a new file selection to a multi-file torrent.
     func updateTorrentFileSelection(_ id: UUID, selectedIndices: Set<Int>) {
         Task { await engine.updateTorrentFileSelection(id, selectedIndices: selectedIndices) }
     }

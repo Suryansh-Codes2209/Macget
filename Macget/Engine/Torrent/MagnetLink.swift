@@ -2,7 +2,7 @@ import Foundation
 
 /// A parsed `magnet:` URI.
 ///
-/// Pure value type with no networking — aria2 does the actual work of turning a
+/// Pure value type with no networking — the engine does the actual work of turning a
 /// magnet into a download. MacGet parses it only to show a sensible name and
 /// info hash in the queue before metadata arrives over BEP-9.
 struct MagnetLink: Sendable, Equatable {
@@ -15,7 +15,7 @@ struct MagnetLink: Sendable, Equatable {
     /// `xl` — exact length in bytes, when the magnet declares one.
     var exactLength: Int64?
 
-    /// A name to show in the queue until aria2 reports the real torrent name.
+    /// A name to show in the queue until the real one is known.
     var provisionalName: String {
         if let displayName, !displayName.isEmpty { return displayName }
         return "Torrent \(infoHash.prefix(8))"

@@ -19,9 +19,8 @@ actor DownloadEngine {
     /// Media (`kind == .media`) downloads run via yt-dlp instead of the chunked
     /// coordinator. Tracked separately but surfaced through the same events.
     private var extractors: [UUID: MediaExtractionJob] = [:]
-    /// Torrents (`kind == .torrent`) run through the shared aria2 daemon. Held
-    /// separately from coordinators/extractors but counted in the same
-    /// `maxConcurrentDownloads` budget.
+    /// Torrents (`kind == .torrent`), counted in the same
+    /// `maxConcurrentDownloads` budget until they only seed.
     private var torrents: [UUID: TorrentJob] = [:]
     private var insertionOrder: [UUID] = []
     private var settings: AppSettings
@@ -29,19 +28,14 @@ actor DownloadEngine {
     private let store: DownloadStore
     /// Starts a transfer in the Rust engine. Tests put a script here.
     private let startSession: RustDownloadJob.StartSession
+    private let torrentEngine: any TorrentEngine
     private let log = Logger(subsystem: "com.macget", category: "Engine")
 
     /// Watches network reachability so a dropped connection pauses active
     /// downloads into a holding state and auto-resumes them when the network
     /// returns — instead of burning retries through an outage.
     private var linkMonitorTask: Task<Void, Never>?
-    /// Most recent link set; Task 11 derives aria2's bonding addresses from it.
-    private var lastLinkSnapshot = LinkSnapshot(links: [], isOnline: true)
-    /// Addresses the running (or next) aria2 daemon binds to.
-    private var torrentBondingAddresses: [String] = []
-    private var torrentRestartTask: Task<Void, Never>?
-    /// Set once termination begins. A torrent restart still in flight must not
-    /// start jobs (and so relaunch aria2) after shutdown has stopped the daemon.
+    /// Set once termination begins: nothing may start any more.
     private var isShuttingDown = false
     private var networkPausedIDs: Set<UUID> = []
     /// Set while `pauseAll` runs, so slots it frees aren't refilled mid-loop.
@@ -92,6 +86,7 @@ actor DownloadEngine {
         store: DownloadStore,
         settings: AppSettings,
         startSession: @escaping RustDownloadJob.StartSession = { try RustSession($0) },
+        torrentEngine: any TorrentEngine = RustTorrents.shared,
         linkProvider: LinkProvider = NetworkLinkMonitor.shared,
         stallRetryDelays: [TimeInterval] = DownloadEngine.defaultStallRetryDelays,
         statsLog: EngineStatsLog? = nil,
@@ -100,6 +95,7 @@ actor DownloadEngine {
         self.progressSaveInterval = progressSaveInterval
         self.statsLog = statsLog
         self.startSession = startSession
+        self.torrentEngine = torrentEngine
         self.stallRetryDelays = stallRetryDelays.isEmpty ? Self.defaultStallRetryDelays : stallRetryDelays
         self.linkProvider = linkProvider
         self.store = store
@@ -142,18 +138,10 @@ actor DownloadEngine {
     func updateSettings(_ newSettings: AppSettings) async {
         let oldMax = settings.maxConcurrentDownloads
         let oldBonding = settings.bonding
-        let oldBondTorrents = settings.bondTorrents
         settings = newSettings
         // Everything below reads `settings`, not `newSettings`: each `await` lets
         // a later settings change land first, and re-applying this call's values
         // after it would quietly revert that newer change.
-        if newSettings.bonding != oldBonding || newSettings.bondTorrents != oldBondTorrents {
-            // Queued on the restart chain, not awaited: an aria2 restart takes
-            // seconds, and holding this call open that long is what let a stale
-            // settings value land after a newer one. A no-op (no aria2 restart)
-            // unless the torrent address set actually changes.
-            enqueueTorrentBonding()
-        }
         if newSettings.bonding != oldBonding {
             for coordinator in coordinators.values {
                 await coordinator.updateBonding(settings.bonding)
@@ -161,9 +149,7 @@ actor DownloadEngine {
         }
         RustEngine.setRateLimit(bytesPerSecond: settings.globalSpeedLimitBytesPerSec.map(Int64.init))
         eventsContinuation.yield(.settingsChanged(settings))
-        // Push seeding/bandwidth changes to a live aria2 daemon. Port changes are
-        // launch-only and take effect the next time it starts.
-        await Aria2Daemon.shared.applyOptions(settings.torrentOptions)
+        await torrentEngine.apply(settings.torrentOptions)
         // A schedule change (enabled/window) may open or close the window right now.
         await evaluateSchedule()
         if settings.maxConcurrentDownloads > oldMax {
@@ -250,8 +236,7 @@ actor DownloadEngine {
 
     /// Add a torrent from a magnet URI or a `.torrent` file's bytes.
     ///
-    /// `filename` is provisional — aria2 reports the real torrent name once BEP-9
-    /// metadata arrives, and `TorrentJob` adopts it.
+    /// `filename` is provisional: `TorrentJob` adopts the torrent's own name.
     @discardableResult
     func addTorrent(
         magnet: URL? = nil,
@@ -265,11 +250,10 @@ actor DownloadEngine {
 
         // Clicking the same magnet twice is ordinary user behaviour — especially
         // while a torrent is still fetching metadata and the row looks idle.
-        // Without this the second add reached aria2, came back "InfoHash … is
-        // already registered", and left a phantom *failed* row sitting next to
-        // the download that is actually running. Surface the existing row
-        // instead. Only magnets are covered: a `.torrent`'s info hash isn't
-        // known until aria2 parses the metainfo.
+        // Without this the engine refuses the second one as a duplicate, which
+        // leaves a phantom *failed* row next to the download that is running.
+        // Surface the existing row instead. Only magnets are covered: a
+        // `.torrent`'s info hash isn't known until the engine has read it.
         if let infoHash = link?.infoHash,
            let existing = downloads.values.first(where: {
                $0.torrentInfoHash == infoHash && !$0.status.isTerminal
@@ -300,30 +284,33 @@ actor DownloadEngine {
         return download.id
     }
 
-    /// Replace a torrent's file selection and restart it so aria2 picks up the
-    /// new `--select-file`. Only meaningful before/while downloading.
+    /// Choose which of a torrent's files to download.
     func updateTorrentFileSelection(_ id: UUID, selectedIndices: Set<Int>) async {
         guard var d = downloads[id], d.kind == .torrent, let files = d.torrentFiles else { return }
+        if d.status == .downloading, let job = torrents[id] {
+            await job.selectFiles(selectedIndices)
+            return
+        }
+        let addsFiles = files.contains { !$0.selected && selectedIndices.contains($0.index) }
+        // Finished, and now there is more to get: end the seeding and run it again.
+        let runAgain = d.status == .completed && addsFiles
+        if runAgain, let job = torrents[id] {
+            await job.pause()
+            d = downloads[id] ?? d
+        }
         d.torrentFiles = files.map { file in
             var copy = file
             copy.selected = selectedIndices.contains(file.index)
             return copy
         }
+        if runAgain {
+            d.status = .queued
+            d.completedAt = nil
+        }
         downloads[id] = d
         await store.upsert(d)
         eventsContinuation.yield(.stateChanged(d))
-
-        if let job = torrents[id] {
-            await job.cancel()
-            torrents.removeValue(forKey: id)
-            var restarted = d
-            restarted.status = .queued
-            restarted.error = nil
-            downloads[id] = restarted
-            await store.upsert(restarted)
-            eventsContinuation.yield(.stateChanged(restarted))
-            await scheduleNextDownloads()
-        }
+        if runAgain { await scheduleNextDownloads() }
     }
 
     func pause(_ id: UUID) async {
@@ -345,10 +332,7 @@ actor DownloadEngine {
         } else if let job = torrents[id] {
             await job.pause()
         } else if var d = downloads[id],
-                  d.status == .queued || (d.kind == .torrent && d.status == .downloading) {
-            // A downloading torrent with no job is mid aria2-restart: its job was
-            // stopped and hasn't been started again yet. Recording the pause here
-            // is what stops the restart from bringing it back.
+                  d.status == .queued {
             d.status = .paused
             downloads[id] = d
             await store.upsert(d)
@@ -407,9 +391,13 @@ actor DownloadEngine {
             await cancel(id)
         }
         if let d = downloads[id] {
-            if deleteFile {
+            // A torrent that failed because a file was in the way must not
+            // take that file with it.
+            let isOurs = d.kind != .torrent || TorrentJob.ownsFiles(d)
+            if deleteFile, isOurs {
                 try? FileManager.default.removeItem(at: d.destinationURL)
             }
+            if d.kind == .torrent, isOurs, let hash = d.torrentInfoHash { await torrentEngine.forget(infoHash: hash) }
             try? FileManager.default.removeItem(at: d.partialFileURL)
         }
         downloads.removeValue(forKey: id)
@@ -484,21 +472,12 @@ actor DownloadEngine {
         for id in extractors.keys {
             await extractors[id]?.suspend()
         }
-        // A restart in flight sees `isShuttingDown` and starts nothing; wait for
-        // it so it can't relaunch aria2 after the shutdown below.
-        await torrentRestartTask?.value
-        // Torrents stop polling, then aria2 is asked to exit cleanly — killing it
-        // instead would lose its session file and in-flight piece state. Gated on
-        // the daemon, not on `torrents`: mid-restart the map is empty while
-        // aria2 may still be running.
-        for id in torrents.keys {
-            await torrents[id]?.suspendForShutdown()
+        for id in Array(torrents.keys) {
+            await torrents[id]?.suspend()
         }
         for task in stallRetryTasks.values { task.cancel() }
         stallRetryTasks.removeAll()
-        if await Aria2Daemon.shared.isRunning {
-            await Aria2Daemon.shared.shutdown()
-        }
+        await torrentEngine.shutdown()
         if let token = activityToken {
             ProcessInfo.processInfo.endActivity(token)
             activityToken = nil
@@ -540,94 +519,7 @@ actor DownloadEngine {
     }
 
     private func handleLinkSnapshot(_ snapshot: LinkSnapshot) async {
-        lastLinkSnapshot = snapshot
         await handleNetworkPath(satisfied: snapshot.isOnline)
-        enqueueTorrentBonding()
-    }
-
-    private func currentTorrentOptions() -> TorrentEngineOptions {
-        var options = settings.torrentOptions
-        options.bondingAddresses = torrentBondingAddresses
-        return options
-    }
-
-    func torrentBondingFallbackActive() async -> Bool {
-        await Aria2Daemon.shared.isBondingFallbackActive
-    }
-
-    /// `--multiple-interface` is launch-only, so a changed link set means
-    /// restarting aria2. Restarts are chained so a later call waits for the
-    /// in-flight one and then re-evaluates against the latest addresses.
-    /// Fire-and-forget: callers never wait out a multi-second restart.
-    private func enqueueTorrentBonding() {
-        guard !isShuttingDown else { return }
-        let previous = torrentRestartTask
-        torrentRestartTask = Task { [weak self] in
-            await previous?.value
-            await self?.performTorrentBonding()
-        }
-    }
-
-    /// MacGet owns the torrent queue: stop the jobs, stop the daemon, start the
-    /// active ones again — aria2's `--continue` and control files resume them
-    /// from their pieces on disk. Paused and seeding jobs are dropped, not
-    /// restarted (resume re-adds a paused one through the scheduler).
-    private func performTorrentBonding() async {
-        guard !isShuttingDown else { return }
-        let addresses = Self.torrentBondingAddresses(links: lastLinkSnapshot.links, settings: settings)
-        guard !TorrentRestartPlan.sameAddressSet(addresses, torrentBondingAddresses) else { return }
-        torrentBondingAddresses = addresses
-
-        let plan = TorrentRestartPlan.plan(torrents.keys.map { ($0, downloads[$0]?.status ?? .cancelled) })
-        let seeding = plan.drop.filter { downloads[$0]?.status == .completed }.count
-        if !plan.restart.isEmpty {
-            Log.engine.info("Network links changed — restarting \(plan.restart.count) torrent(s) on \(addresses.isEmpty ? "the default route" : addresses.joined(separator: ","), privacy: .public)")
-        }
-        if seeding > 0 {
-            Log.engine.info("Network links changed — ending seeding for \(seeding) torrent(s)")
-        }
-        for id in plan.restart + plan.drop {
-            await torrents[id]?.suspendForShutdown()
-            torrents[id] = nil
-        }
-        // A dropped seeder's last snapshot said "Seeding" with a live upload
-        // speed; nothing polls it any more, so settle the row on Completed.
-        for id in plan.drop {
-            guard let d = downloads[id], d.status == .completed else { continue }
-            eventsContinuation.yield(.stateChanged(d))
-            eventsContinuation.yield(.snapshot(DownloadSnapshot(
-                id: id,
-                status: .completed,
-                bytesDownloaded: d.bytesDownloaded,
-                totalBytes: d.totalBytes,
-                speedBytesPerSec: 0,
-                etaSeconds: nil,
-                uploadSpeedBytesPerSec: 0,
-                uploadedBytes: d.uploadedBytes,
-                isSeeding: false
-            )))
-        }
-        // Even with no job to restart, a running daemon holds the old flag.
-        if await Aria2Daemon.shared.isRunning {
-            await Aria2Daemon.shared.shutdown()
-        }
-        updateActivityState()
-        // Re-read each status now: the plan predates the awaits above, and a
-        // pause, cancel or app quit during them must win over the restart.
-        for id in plan.restart {
-            guard TorrentRestartPlan.shouldStartNow(currentStatus: downloads[id]?.status,
-                                                    shuttingDown: isShuttingDown),
-                  let d = downloads[id] else { continue }
-            startTorrent(for: d)
-        }
-    }
-
-    /// The addresses aria2 should spread peers across. Empty unless the user
-    /// opted torrents into bonding (`bondTorrents`) — and an unchanged empty
-    /// set is what keeps link changes from restarting aria2.
-    static func torrentBondingAddresses(links: [NetworkLink], settings: AppSettings) -> [String] {
-        guard settings.bondTorrents else { return [] }
-        return BondingPolicy.torrentAddresses(links: links, settings: settings.bonding)
     }
 
     private func handleNetworkPath(satisfied: Bool) async {
@@ -789,7 +681,7 @@ actor DownloadEngine {
     private func scheduleNextDownloads() async {
         // Honor quiet hours: don't start new work while the window is closed.
         guard scheduleWindowOpen else { return }
-        guard !isPausingAll else { return }
+        guard !isPausingAll, !isShuttingDown else { return }
         let activeCount = activeJobCount
         let slots = max(0, settings.maxConcurrentDownloads - activeCount)
         guard slots > 0 else { return }
@@ -818,31 +710,24 @@ actor DownloadEngine {
         }
     }
 
-    /// Route a torrent to the shared aria2 daemon. Fails fast with an actionable
-    /// message when aria2 isn't installed.
     private func startTorrent(for download: Download) {
         let id = download.id
         guard !hasLiveJob(id) else {
             Log.engine.error("Refusing to start a second job for \(download.filename, privacy: .public) — one is already running.")
             return
         }
-        guard TorrentToolLocator.locate() != nil else {
-            var d = download
-            d.status = .failed
-            d.error = Aria2Daemon.DaemonError.toolMissing.localizedDescription
-            downloads[id] = d
-            Task { await store.upsert(d) }
-            eventsContinuation.yield(.stateChanged(d))
-            return
-        }
         let job = TorrentJob(
             download: download,
-            options: currentTorrentOptions(),
+            options: settings.torrentOptions,
+            engine: torrentEngine,
             onStateChange: { [weak self] updated in
                 await self?.handleStateChange(updated)
             },
             onSnapshot: { [weak self] snap in
                 await self?.handleSnapshot(snap)
+            },
+            onSeedingEnded: { [weak self] in
+                await self?.seedingEnded(id)
             }
         )
         torrents[id] = job
@@ -889,10 +774,15 @@ actor DownloadEngine {
     }
 
     /// Jobs holding a concurrency slot. Seeding torrents don't: they've
-    /// finished downloading and only upload until aria2's seed limit.
+    /// finished downloading and only upload until a seeding limit.
     private var activeJobCount: Int {
         coordinators.count + extractors.count
             + torrents.keys.filter { downloads[$0]?.status != .completed }.count
+    }
+
+    private func seedingEnded(_ id: UUID) {
+        torrents[id] = nil
+        updateActivityState()
     }
 
     /// Whether some job already owns this download. One id must never have two,

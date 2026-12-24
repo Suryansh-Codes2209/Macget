@@ -84,7 +84,7 @@ final class URLIntakeTests: XCTestCase {
 /// Adding the same magnet twice must not create a second row.
 ///
 /// Clicking a magnet link again while the first is still fetching metadata used
-/// to enqueue it a second time; aria2 rejected the duplicate info hash and the
+/// to enqueue it a second time; the engine rejected the duplicate info hash and the
 /// row went `failed`, so a working download sat next to a broken-looking twin.
 final class DuplicateTorrentAddTests: XCTestCase {
 

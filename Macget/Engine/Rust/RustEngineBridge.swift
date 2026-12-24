@@ -31,31 +31,56 @@ struct RustSession: RustSessionHandle {
 
     /// Starts probing at once. Failures after this arrive as `.failed`.
     init(_ spec: RustSpec) throws {
-        let json = try Self.json(spec)
-        let (stream, continuation) = AsyncStream.makeStream(of: RustEvent.self)
-        // The engine holds one reference until the terminal event.
-        let sink = Unmanaged.passRetained(Sink(continuation))
-        let handle = json.withCString { mg_start($0, Self.onEvent, sink.toOpaque()) }
-        guard handle != 0 else {
-            // Rejected: the callback never comes, so take the reference back.
-            sink.release()
-            throw StartError.specRejected
-        }
-        continuation.onTermination = { reason in
-            if case .cancelled = reason { Self.send(.cancel, to: handle) }
-        }
-        self.events = stream
-        self.handle = handle
+        (events, handle) = try RustWire.start(spec, with: mg_start, cancel: RustCommand.cancel)
     }
 
     /// False when the session has already ended.
     @discardableResult
     func send(_ command: RustCommand) -> Bool {
-        Self.send(command, to: handle)
+        RustWire.send(command, to: handle)
+    }
+}
+
+/// An event type that travels over the C interface.
+protocol RustWireEvent: Sendable {
+    /// Exactly one of these ends every session.
+    var isTerminal: Bool { get }
+    /// Nil: unreadable, and not the end of the session.
+    static func parse(_ json: Data) -> Self?
+}
+
+extension RustEvent: RustWireEvent {}
+
+/// What downloads and torrents share: JSON in, a stream of JSON events out.
+enum RustWire {
+    typealias Start = (UnsafePointer<CChar>?, mg_event_callback?, UnsafeMutableRawPointer?) -> UInt64
+
+    static func start<Event: RustWireEvent>(
+        _ spec: some Encodable, with start: Start, cancel: some Encodable & Sendable
+    ) throws -> (AsyncStream<Event>, UInt64) {
+        let json = try json(spec)
+        let (stream, continuation) = AsyncStream.makeStream(of: Event.self)
+        // The engine holds one reference until the terminal event.
+        let sink = Unmanaged.passRetained(Sink { data in
+            guard let event = Event.parse(data) else { return false }
+            continuation.yield(event)
+            if event.isTerminal { continuation.finish() }
+            return event.isTerminal
+        })
+        let handle = json.withCString { start($0, onEvent, sink.toOpaque()) }
+        guard handle != 0 else {
+            // Rejected: the callback never comes, so take the reference back.
+            sink.release()
+            throw RustSession.StartError.specRejected
+        }
+        continuation.onTermination = { reason in
+            if case .cancelled = reason { send(cancel, to: handle) }
+        }
+        return (stream, handle)
     }
 
     @discardableResult
-    private static func send(_ command: RustCommand, to handle: UInt64) -> Bool {
+    static func send(_ command: some Encodable, to handle: UInt64) -> Bool {
         guard let json = try? json(command) else { return false }
         let status = json.withCString { mg_send(handle, $0) }
         if status != MG_OK, status != MG_UNKNOWN_HANDLE {
@@ -64,13 +89,14 @@ struct RustSession: RustSessionHandle {
         return status == MG_OK
     }
 
-    private static func json(_ value: some Encodable) throws -> String {
+    static func json(_ value: some Encodable) throws -> String {
         String(decoding: try JSONEncoder().encode(value), as: UTF8.self)
     }
 
     private final class Sink: Sendable {
-        let continuation: AsyncStream<RustEvent>.Continuation
-        init(_ continuation: AsyncStream<RustEvent>.Continuation) { self.continuation = continuation }
+        /// True once the event was the last.
+        let receive: @Sendable (Data) -> Bool
+        init(_ receive: @escaping @Sendable (Data) -> Bool) { self.receive = receive }
     }
 
     /// Runs on an engine thread, one call at a time per session. `text` is
@@ -78,11 +104,6 @@ struct RustSession: RustSessionHandle {
     private static let onEvent: mg_event_callback = { user, _, text in
         guard let user, let text else { return }
         let sink = Unmanaged<Sink>.fromOpaque(user)
-        guard let event = RustEvent.parse(Data(bytes: text, count: strlen(text))) else { return }
-        sink.takeUnretainedValue().continuation.yield(event)
-        if event.isTerminal {
-            sink.takeUnretainedValue().continuation.finish()
-            sink.release()
-        }
+        if sink.takeUnretainedValue().receive(Data(bytes: text, count: strlen(text))) { sink.release() }
     }
 }

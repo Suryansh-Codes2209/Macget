@@ -1,7 +1,7 @@
 /* MacGet download engine: C interface to the Rust core (engine/macget-ffi).
  *
  * Messages are JSON, one object each; `type` names commands and events.
- * Shapes: engine/macget-ffi/src/wire.rs and the fixtures next to it.
+ * Shapes: engine/macget-ffi/src/wire.rs, torrent_wire.rs and the fixtures.
  *
  * Events arrive on an engine thread, one at a time per session, terminal
  * event (done, stopped, failed) last; then the handle is gone. The event
@@ -34,6 +34,7 @@ const char *mg_version(void);
 uint64_t mg_start(const char *spec_json, mg_event_callback callback, void *user);
 
 /* Sends {"type":"begin"|"set_connections"|"set_links"|"set_route"|"cancel", ...}.
+ * A torrent takes {"type":"set_files"|"cancel", ...}.
  * MG_OK, or one of MG_UNKNOWN_HANDLE (finished or never started), MG_BAD_JSON, MG_INTERNAL. */
 int mg_send(uint64_t handle, const char *command_json);
 
@@ -43,6 +44,20 @@ void mg_set_rate_limit(uint64_t bytes_per_sec);
 /* Engine log lines to `callback` (any thread; never header values or
  * credentials). NULL restores the default (stderr with MACGET_RS_DEBUG=1). */
 void mg_set_log(mg_log_callback callback);
+
+/* Torrents. Open first; `mg_torrents_open` and `mg_torrents_close` block, so
+ * keep them off the main thread. Open returns the port peers can reach us on,
+ * 0 when there is none, MG_BAD_JSON or MG_INTERNAL; when already open it only
+ * takes the speed limits. Close ends every torrent with its terminal event. */
+int mg_torrents_open(const char *options_json);
+void mg_torrents_close(void);
+
+/* Bytes per second for all torrents together; 0 removes a limit. */
+void mg_torrents_set_limits(uint64_t upload, uint64_t download);
+
+/* Like mg_start, for a torrent. 0 when the spec is invalid or torrents aren't
+ * open. The terminal event is done, stopped or failed. */
+uint64_t mg_torrent_start(const char *spec_json, mg_event_callback callback, void *user);
 
 #ifdef __cplusplus
 }

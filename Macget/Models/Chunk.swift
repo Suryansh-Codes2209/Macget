@@ -1,7 +1,7 @@
 import Foundation
 
 /// One file inside a multi-file torrent, so the user can choose what to fetch.
-/// `index` is aria2's 1-based file index, which is what `--select-file` wants.
+/// `index` counts from 1 in the torrent's own order, as the engine does.
 struct TorrentFileEntry: Codable, Sendable, Equatable, Identifiable {
     var index: Int
     var path: String

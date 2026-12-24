@@ -1,10 +1,10 @@
-import SwiftUI
+import Foundation
 
 /// How a torrent's listening port looks from outside, as far as the UI cares.
 enum TorrentPortNote: Equatable { case open, closed, unknown }
 
 /// The one place the Stage & Shelf views read the engine-reliability fields:
-/// the waiting-to-retry state, a torrent's port status, and `bondTorrents`.
+/// the waiting-to-retry state and a torrent's port status.
 enum TrackDBridge {
 
     /// Non-nil means the download is parked and will retry on its own, with the
@@ -22,10 +22,5 @@ enum TrackDBridge {
         case .closedNoMapping: return .closed
         case .unknown, nil: return .unknown
         }
-    }
-
-    @MainActor
-    static func bondTorrentsBinding(_ vm: SettingsViewModel) -> Binding<Bool>? {
-        Binding(get: { vm.settings.bondTorrents }, set: { v in vm.edit { $0.bondTorrents = v } })
     }
 }

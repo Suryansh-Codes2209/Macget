@@ -11,6 +11,9 @@ int main(void) {
     if (mg_send(12345, "{\"type\":\"cancel\"}") != MG_UNKNOWN_HANDLE) { fprintf(stderr, "unknown handle accepted\n"); return 1; }
     if (mg_send(12345, "{nope") != MG_BAD_JSON) { fprintf(stderr, "bad JSON accepted\n"); return 1; }
     mg_set_rate_limit(0);
+    if (mg_torrents_open("{}") != 0) { fprintf(stderr, "torrents did not open\n"); return 1; }
+    if (mg_torrent_start("{}", NULL, NULL) != 0) { fprintf(stderr, "invalid torrent spec was accepted\n"); return 1; }
+    mg_torrents_close();
     printf("macget-ffi %s links and answers\n", v);
     return 0;
 }

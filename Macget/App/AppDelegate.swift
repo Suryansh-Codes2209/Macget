@@ -48,7 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Dock drop, `macget://`.
     ///
     /// `MacgetApp` deliberately has no `.onOpenURL`: with both in place one click
-    /// was enqueued twice, and the second add came back from aria2 as "This
+    /// was enqueued twice, and the second add came back as "This
     /// torrent is already in the queue", leaving a phantom failed row next to the
     /// real download. The SwiftUI modifier also spawns a *new* window to deliver
     /// the URL, which is why a magnet opened a second MacGet window instead of

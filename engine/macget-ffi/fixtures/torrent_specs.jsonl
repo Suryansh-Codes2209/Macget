@@ -1,0 +1,2 @@
+{"magnet":"magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10","folder":"/tmp/downloads","public_trackers":["udp://tracker.example.com:1337/announce"]}
+{"torrent":"ZGU=","folder":"/tmp/downloads","files":[1,3],"resume":true,"verify":true,"max_peers":200,"seed_ratio":1.5,"seed_minutes":60,"uploaded":1000,"peers":["127.0.0.1:6881"]}

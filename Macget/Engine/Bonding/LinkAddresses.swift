@@ -31,7 +31,7 @@ enum LinkAddresses {
     }
 
     /// Strips a `%scope` suffix and drops link-local addresses, which can't reach
-    /// the internet and would only confuse aria2's interface binding.
+    /// the internet and would only confuse interface binding.
     static func normalize(_ raw: String) -> String? {
         let addr = raw.split(separator: "%", maxSplits: 1).first.map(String.init) ?? raw
         if addr.lowercased().hasPrefix("fe80") || addr.hasPrefix("169.254.") { return nil }

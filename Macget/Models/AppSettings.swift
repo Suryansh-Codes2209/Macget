@@ -43,25 +43,25 @@ struct AppSettings: Codable, Equatable, Sendable {
     /// destination. Uncategorized files stay in the destination root.
     var autoSortByType: Bool
     /// Master switch for BitTorrent. Off by default — enabling it also uploads,
-    /// opens a listening port, and needs aria2 installed, so it's an explicit
+    /// and opens a listening port, so it's an explicit
     /// opt-in behind an acknowledgement (same posture as `mediaExtractionEnabled`).
     var torrentsEnabled: Bool
-    /// Seed until this share ratio is reached. 0 means "don't seed after完成".
+    /// Seed until this share ratio is reached. 0 means no such limit.
     var torrentSeedRatio: Double
-    /// …or until this many minutes have elapsed, whichever comes first.
+    /// …or until this many minutes have elapsed, whichever comes first. 0 means
+    /// no such limit; with both at 0 a finished torrent stops at once.
     var torrentSeedMinutes: Int
     /// Per-process upload cap in bytes/sec. nil (or ≤ 0) means unlimited.
     var torrentMaxUploadBytesPerSec: Int?
-    /// TCP/UDP port aria2 listens on for peers. Clamped 1024...65535.
+    /// TCP/UDP port the torrent engine listens on for peers. Clamped 1024...65535.
     var torrentListenPort: Int
     var torrentDHTEnabled: Bool
     /// Re-hash a torrent's existing data every time it resumes. Off by default:
-    /// aria2 verifies each piece as it arrives regardless, so this only guards
-    /// against damage done outside aria2 — at the cost of re-reading the whole
+    /// each piece is checked as it arrives regardless, so this only guards
+    /// against damage done outside MacGet — at the cost of re-reading the whole
     /// partial file on every launch.
     var torrentVerifyOnResume: Bool
-    /// Maximum peer connections per torrent. aria2's own default is 55; MacGet
-    /// previously hardwired 100 and never let the user reach it. Clamped 1...500.
+    /// Maximum peer connections per torrent. Clamped 1...500.
     var torrentMaxPeers: Int
     /// Inject a bundled list of public trackers into non-private torrents. The
     /// main fix for magnets whose own trackers are dead.
@@ -73,11 +73,6 @@ struct AppSettings: Codable, Equatable, Sendable {
     var torrentAutoPortMapping: Bool
     /// Combine several internet links (Wi-Fi + tethered phone, …) for one download.
     var bonding: BondingSettings
-    /// Also spread torrent peers across the bonded links (aria2
-    /// `--multiple-interface`). Off by default, separately from `bonding`:
-    /// bonded torrents restart aria2 on every link change and bind outgoing
-    /// peers to addresses that inbound peers can't reach.
-    var bondTorrents: Bool
 
     init(
         defaultDestination: URL = AppSettings.systemDownloadsFolder(),
@@ -113,8 +108,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         torrentAddPublicTrackers: Bool = true,
         torrentRequireEncryption: Bool = false,
         torrentAutoPortMapping: Bool = true,
-        bonding: BondingSettings = BondingSettings(),
-        bondTorrents: Bool = false
+        bonding: BondingSettings = BondingSettings()
     ) {
         self.defaultDestination = defaultDestination
         self.defaultThreadCount = max(1, min(Download.maxThreadCount, defaultThreadCount))
@@ -154,10 +148,9 @@ struct AppSettings: Codable, Equatable, Sendable {
         self.torrentRequireEncryption = torrentRequireEncryption
         self.torrentAutoPortMapping = torrentAutoPortMapping
         self.bonding = bonding
-        self.bondTorrents = bondTorrents
     }
 
-    /// The torrent settings as a value object handed to the aria2 daemon.
+    /// The torrent settings as a value object handed to the torrent engine.
     var torrentOptions: TorrentEngineOptions {
         TorrentEngineOptions(settings: self)
     }
@@ -213,7 +206,6 @@ struct AppSettings: Codable, Equatable, Sendable {
         torrentRequireEncryption = try c.decodeIfPresent(Bool.self, forKey: .torrentRequireEncryption) ?? defaults.torrentRequireEncryption
         torrentAutoPortMapping = try c.decodeIfPresent(Bool.self, forKey: .torrentAutoPortMapping) ?? defaults.torrentAutoPortMapping
         bonding = try c.decodeIfPresent(BondingSettings.self, forKey: .bonding) ?? defaults.bonding
-        bondTorrents = try c.decodeIfPresent(Bool.self, forKey: .bondTorrents) ?? defaults.bondTorrents
     }
 
     static func systemDownloadsFolder() -> URL {

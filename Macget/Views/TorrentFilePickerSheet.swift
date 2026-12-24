@@ -2,15 +2,14 @@ import SwiftUI
 
 /// Choose which files inside a multi-file torrent to download.
 ///
-/// Only meaningful once aria2 has resolved metadata — for a magnet that's after
-/// the handoff, which is why the sheet is reachable from the row's context menu
+/// Only meaningful once the torrent's details are known — for a magnet that takes
+/// a moment, which is why the sheet is reachable from the row's context menu
 /// rather than shown up-front.
 struct TorrentFilePickerSheet: View {
     let filename: String
     let files: [TorrentFileEntry]
     @Binding var isPresented: Bool
-    /// Called with the indices to keep. Applying restarts the torrent so aria2
-    /// picks up the new `--select-file`.
+    /// Called with the indices to keep.
     let onApply: (Set<Int>) -> Void
 
     @State private var selected: Set<Int> = []

@@ -223,6 +223,7 @@ enum DefaultGateway {
 /// NAT-PMP from holding things up by more than ~1.75 s).
 struct UDPPortMappingTransport: PortMappingTransport {
     var timeouts: [TimeInterval] = [0.25, 0.5, 1.0]
+    var port = NATPMP.serverPort
 
     func exchange(_ request: Data, gateway: String) async throws -> Data {
         for timeout in timeouts {
@@ -235,41 +236,33 @@ struct UDPPortMappingTransport: PortMappingTransport {
 
     private func attempt(_ request: Data, gateway: String, timeout: TimeInterval) async throws -> Data {
         let connection = NWConnection(host: NWEndpoint.Host(gateway),
-                                      port: NWEndpoint.Port(rawValue: NATPMP.serverPort)!,
+                                      port: NWEndpoint.Port(rawValue: port)!,
                                       using: .udp)
         defer { connection.cancel() }
-        return try await withThrowingTaskGroup(of: Data.self) { group in
-            group.addTask {
-                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
-                    let once = ResumeOnce(continuation)
-                    connection.stateUpdateHandler = { state in
-                        switch state {
-                        case .ready:
-                            connection.send(content: request, completion: .contentProcessed { error in
-                                if let error { once.resume(throwing: error) }
-                            })
-                            connection.receiveMessage { data, _, _, error in
-                                if let data { once.resume(returning: data) }
-                                else { once.resume(throwing: error ?? URLError(.badServerResponse)) }
-                            }
-                        case .failed(let error):
-                            once.resume(throwing: error)
-                        case .cancelled:
-                            once.resume(throwing: CancellationError())
-                        default:
-                            break
-                        }
+        let queue = DispatchQueue.global(qos: .utility)
+        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
+            let once = ResumeOnce(continuation)
+            // Resumes by itself: nothing else happens when the router is silent.
+            queue.asyncAfter(deadline: .now() + timeout) { once.resume(throwing: URLError(.timedOut)) }
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    connection.send(content: request, completion: .contentProcessed { error in
+                        if let error { once.resume(throwing: error) }
+                    })
+                    connection.receiveMessage { data, _, _, error in
+                        if let data { once.resume(returning: data) }
+                        else { once.resume(throwing: error ?? URLError(.badServerResponse)) }
                     }
-                    connection.start(queue: .global(qos: .utility))
+                case .failed(let error):
+                    once.resume(throwing: error)
+                case .cancelled:
+                    once.resume(throwing: CancellationError())
+                default:
+                    break
                 }
             }
-            group.addTask {
-                try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                throw URLError(.timedOut)
-            }
-            defer { group.cancelAll() }
-            guard let first = try await group.next() else { throw URLError(.timedOut) }
-            return first
+            connection.start(queue: queue)
         }
     }
 }

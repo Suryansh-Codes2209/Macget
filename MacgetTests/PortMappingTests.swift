@@ -130,6 +130,36 @@ final class PortMappingTests: XCTestCase {
         await mapper.unmapAll()
         XCTAssertGreaterThanOrEqual(count, 4, "mapping was not renewed")
     }
+
+    // MARK: Over the network
+
+    /// Quitting waits for a running request, so it must end.
+    func test_aSilentRouterIsGivenUpOn() async throws {
+        let (socket, port) = try silentRouter()
+        defer { close(socket) }
+        let gaveUp = expectation(description: "gave up")
+        Task {
+            _ = try? await UDPPortMappingTransport(timeouts: [0.05, 0.1], port: port).exchange(Data([0, 2]), gateway: "127.0.0.1")
+            gaveUp.fulfill()
+        }
+        await fulfillment(of: [gaveUp], timeout: 5)
+        var buffer = [UInt8](repeating: 0, count: 16)
+        XCTAssertEqual(recv(socket, &buffer, buffer.count, MSG_DONTWAIT), 2, "the request never got there")
+    }
+
+    /// A UDP socket nobody answers on.
+    private func silentRouter() throws -> (socket: Int32, port: UInt16) {
+        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let bound = withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, length) == 0 && getsockname(fd, $0, &length) == 0 }
+        }
+        guard bound else { close(fd); throw POSIXError(.EADDRNOTAVAIL) }
+        return (fd, UInt16(bigEndian: address.sin_port))
+    }
 }
 
 /// Answers NAT-PMP mapping requests in-process. `grant` returns the external

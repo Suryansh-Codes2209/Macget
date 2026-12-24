@@ -17,6 +17,8 @@ All notable changes to Macget. Format follows [Keep a Changelog](https://keepach
 - **Videos download on MacGet's own engine.** Most videos now pause and carry on where they stopped, also after a restart, and follow your speed limit and combined connections. Live videos and sites that send video in small pieces still work as before.
 
 ### Fixed
+- **Downloads to other drives are no longer refused as "Not enough disk space"** when there is plenty. macOS can report 0 bytes free for a drive other than the startup disk; MacGet now checks again another way.
+- **MacGet no longer hangs when you quit** after using torrents with a router that ignores requests to open a port.
 - **A video could stay on "Downloading" forever** although it had finished.
 - **Your download list is saved even after the disk was full.** MacGet now tries again until it works, instead of waiting for the next change.
 - **Pausing a video no longer shows it as failed.**

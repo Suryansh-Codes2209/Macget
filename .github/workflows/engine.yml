@@ -19,6 +19,8 @@ jobs:
     name: Rust engine tests
     # macOS: the engine binds sockets to interfaces with IP_BOUND_IF.
     runs-on: macos-15
+    # Usually under 20 minutes; a hung test would otherwise hold a Mac for 6 hours.
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: engine

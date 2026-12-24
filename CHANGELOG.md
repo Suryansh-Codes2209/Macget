@@ -24,6 +24,7 @@ All notable changes to Macget. Format follows [Keep a Changelog](https://keepach
 - **Adding the same file twice is safe.** Both downloads used one hidden file, so removing one of them destroyed the other.
 - **Private torrents reach their other trackers** when the first one is down.
 - **Seeding limits work as described.** Setting the time limit to 0 now skips that limit instead of ending the seeding at once.
+- **YouTube downloads work again.** YouTube refuses the version of yt-dlp that came with MacGet 1.7.0. MacGet now includes a current one.
 - **A crash no longer loses your progress.** MacGet now saves how far each download has got every few seconds. Before, a crash, force-quit or power cut meant starting the download again from where it last started or was paused.
 - **Downloads no longer get stuck on servers that limit connections.** After a server refused a connection, MacGet could keep retrying on that same refused connection and never get through, even once the server had room.
 

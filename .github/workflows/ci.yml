@@ -28,7 +28,7 @@ jobs:
           sw_vers
 
       # The app links the Rust engine (scripts/build-engine.sh, an Xcode build
-      # phase). Also builds bench-server for EngineParityTests.
+      # phase). Also builds bench-server for EngineServerTests.
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
@@ -51,7 +51,7 @@ jobs:
 
       - name: Run unit tests
         env:
-          TEST_RUNNER_MACGET_PARITY_SERVER: ${{ github.workspace }}/engine/target/release/bench-server
+          TEST_RUNNER_MACGET_TEST_SERVER: ${{ github.workspace }}/engine/target/release/bench-server
         run: |
           set -o pipefail
           xcodebuild test \

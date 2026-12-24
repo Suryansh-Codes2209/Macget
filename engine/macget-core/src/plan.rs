@@ -1,32 +1,21 @@
-//! Pure piece-scheduling decisions, ported from the Swift engine so the
-//! benchmark compares *implementations*, not algorithms:
-//!
-//! | Rust                 | Swift                                   |
-//! |----------------------|-----------------------------------------|
-//! | [`plan`]             | `ChunkPlanner.plan`                     |
-//! | [`next_split`]       | `ChunkSplitter.nextSplit`               |
-//! | [`next_action`]      | `SlotFiller.nextAction`                 |
-//! | [`should_demote`]    | `DemotionPolicy.shouldDemote`           |
-//! | [`retry_delay_secs`] | `DownloadCoordinator.retryDelaySeconds` |
-//! | [`link_quotas`] / [`next_link`] | `BondingPolicy.quotas` / `.nextLink` |
-//!
-//! All constants carry the Swift values.
+//! Pure piece-scheduling decisions: how a file is cut into pieces, what a free
+//! worker does next, when to use fewer workers, how links share them.
 
 pub const MAX_THREADS: usize = 16; // Download.maxThreadCount
-pub const MIN_CHUNK_BYTES: u64 = 64 * 1024; // ChunkPlanner.minimumChunkBytes
-pub const MAX_PLANNED_PIECES: usize = 256; // ChunkPlanner.maxPieces
-pub const TARGET_PIECE_BYTES: u64 = 8 * 1024 * 1024; // ChunkPlanner.defaultTargetPieceBytes
-pub const MIN_SPLIT_BYTES: u64 = 1024 * 1024; // ChunkSplitter.defaultMinimumSplitBytes
-pub const MAX_PIECES_AFTER_SPLIT: usize = MAX_PLANNED_PIECES * 2; // SlotFiller.maxPieces
-pub const DEMOTE_THRESHOLD: usize = 4; // DemotionPolicy.threshold
-pub const DEMOTE_WINDOW_SECS: f64 = 10.0; // DemotionPolicy.windowSeconds
-pub const PROGRESS_CUTOFF: u64 = 16 * 1024; // DemotionPolicy.progressCutoff
-pub const HEALTHY_THROUGHPUT: f64 = 16.0 * 1024.0; // DemotionPolicy.healthyThroughputBytesPerSecond
-pub const MAX_STRIKES: usize = 3; // LinkStrikes.threshold
-pub const STRIKE_WINDOW: std::time::Duration = std::time::Duration::from_secs(30); // LinkStrikes.window
-pub const MIN_SLOTS_PER_LINK: usize = 2; // BondingPolicy.minimumSlotsPerLink
+pub const MIN_CHUNK_BYTES: u64 = 64 * 1024;
+pub const MAX_PLANNED_PIECES: usize = 256;
+pub const TARGET_PIECE_BYTES: u64 = 8 * 1024 * 1024;
+pub const MIN_SPLIT_BYTES: u64 = 1024 * 1024;
+pub const MAX_PIECES_AFTER_SPLIT: usize = MAX_PLANNED_PIECES * 2;
+pub const DEMOTE_THRESHOLD: usize = 4;
+pub const DEMOTE_WINDOW_SECS: f64 = 10.0;
+pub const PROGRESS_CUTOFF: u64 = 16 * 1024;
+pub const HEALTHY_THROUGHPUT: f64 = 16.0 * 1024.0;
+pub const MAX_STRIKES: usize = 3;
+pub const STRIKE_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+pub const MIN_SLOTS_PER_LINK: usize = 2;
 
-/// A byte range `[start, end]` (inclusive, like Swift's `Chunk`) plus how many
+/// A byte range `[start, end]` (inclusive, like the app's `Chunk`) plus how many
 /// bytes of it are already on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Span {
@@ -51,10 +40,9 @@ impl Span {
     }
 }
 
-/// `ChunkPlanner.plan`. Ids are assigned `0..k` by the caller's id source.
+/// Cuts `total` bytes into pieces. Ids are assigned `0..k` by the caller's id source.
 pub fn plan(total: u64, requested_threads: usize, max_piece_bytes: Option<u64>, ids: &mut impl FnMut() -> u64) -> Vec<Span> {
     if total == 0 {
-        // Swift returns a single empty chunk [0, -1]; the engine never plans 0 bytes.
         return Vec::new();
     }
     let max_by_min_size = (total / MIN_CHUNK_BYTES).max(1);
@@ -99,8 +87,7 @@ pub fn next_split(pieces: &[Span], min_split_bytes: u64, ids: &mut impl FnMut() 
 }
 
 /// Index of the incomplete piece with the most bytes remaining, if it clears
-/// `max(2 × planning floor, split floor)`. First wins ties, as with Swift's
-/// `max(by:)` (it only replaces on strictly-greater).
+/// `max(2 × planning floor, split floor)`. First wins ties.
 fn split_candidate(pieces: &[Span], min_split_bytes: u64) -> Option<usize> {
     let min_bytes = (2 * MIN_CHUNK_BYTES).max(min_split_bytes);
     let mut best: Option<usize> = None;
@@ -124,7 +111,7 @@ pub enum SlotAction {
     None,
 }
 
-/// `SlotFiller.nextAction`.
+/// What a free slot does: take the next piece, else split the largest.
 pub fn next_action(pieces: &[Span], assigned: &dyn Fn(u64) -> bool, assigned_count: usize, cap: usize, min_split_bytes: u64, max_pieces: usize) -> SlotAction {
     if assigned_count >= cap {
         return SlotAction::None;
@@ -141,12 +128,13 @@ pub fn next_action(pieces: &[Span], assigned: &dyn Fn(u64) -> bool, assigned_cou
     }
 }
 
-/// `DemotionPolicy.shouldDemote`.
+/// Whether the host rejects this many connections. Only while bytes still
+/// flow: when nothing does, the local link is down and the host is blameless.
 pub fn should_demote(failure_count: usize, throughput_bps: f64) -> bool {
     failure_count >= DEMOTE_THRESHOLD && throughput_bps >= HEALTHY_THROUGHPUT
 }
 
-/// `DownloadCoordinator.retryDelaySeconds` (no Retry-After support in the POC).
+/// Exponential backoff with jitter. `Retry-After` is the caller's floor.
 pub fn retry_delay_secs(attempt: u32, random01: f64) -> f64 {
     let exp = 1.0 * 2f64.powi(attempt.saturating_sub(1).min(30) as i32);
     let capped = exp.min(30.0);
@@ -201,7 +189,6 @@ mod tests {
         Span { id: start + 1_000_000_000, start, end, written }
     }
 
-    // ChunkPlannerTests
     #[test]
     fn single_chunk_when_one_thread() {
         let c = plan(10_000_000, 1, None, &mut counter());
@@ -263,7 +250,6 @@ mod tests {
         assert_ne!(d.new_piece.id, d.shrunken.id);
     }
 
-    // SlotFillerTests
     #[test]
     fn slot_filler_prefers_steal_then_split_then_none() {
         let pieces = vec![span(0, 9_999_999, 0), span(10_000_000, 19_999_999, 0)];
@@ -278,7 +264,6 @@ mod tests {
         assert_eq!(next_action(&pieces, &all_assigned, 2, 4, MIN_SPLIT_BYTES, 2), SlotAction::None);
     }
 
-    // DemotionPolicyTests
     #[test]
     fn demotion_needs_failures_and_flowing_bytes() {
         assert!(!should_demote(3, 1e9));

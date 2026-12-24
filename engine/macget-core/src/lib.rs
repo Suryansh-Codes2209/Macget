@@ -1,6 +1,6 @@
-//! Proof-of-concept Rust download engine for MacGet. Not wired into the app.
+//! MacGet's download engine.
 //!
-//! * [`plan`]: pure scheduling decisions ported from the Swift engine.
+//! * [`plan`]: pure scheduling decisions.
 //! * [`net`]: interface-pinned TCP, rustls (system trust store), HTTP/1.1 or HTTP/2 by ALPN.
 //! * [`request`]: headers, cookies and the cross-origin rules for them.
 //! * `auth`: Basic and Digest sign-in, for servers and proxies.

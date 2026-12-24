@@ -1,10 +1,10 @@
-# Engine benchmark: Swift vs Rust POC vs curl vs aria2
+# Engine benchmark: MacGet vs curl vs aria2
 
-A proof of concept for answering one question with numbers: would a Rust
-download engine beat MacGet's Swift engine? The app now uses it by
-default (see `CLAUDE.md`). The Rust engine lives in [`engine/`](..), and the Swift side is
-the env-gated test `MacgetTests/EngineBenchmarkTests.swift`, which drives the
-real `DownloadCoordinator` headlessly.
+It began as a proof of concept: would a Rust engine beat MacGet's Swift engine?
+It did, and the Swift engine is gone. Results up to 2026-12-22 still include a
+`swift` column, and "What the Rust engine mirrors" below explains where the
+rules came from. To measure the Swift engine again, check out a commit from
+before its removal.
 
 ## Running it
 
@@ -55,8 +55,7 @@ keeps everything it finished.
 
 | Engine | Invocation |
 |---|---|
-| swift | `xcodebuild test-without-building -only-testing:MacgetTests/EngineBenchmarkTests` with `TEST_RUNNER_MACGET_BENCH_*` env. Uses `URLSessionFactory.makeSession()`, the session `DownloadEngine` builds from default settings. |
-| rust-app | The same test with `MACGET_BENCH_ENGINE=rust`: `RustDownloadJob` and the engine linked into the app. Its CPU and RSS include the hosted app, like swift's. |
+| rust-app | `xcodebuild test-without-building -only-testing:MacgetTests/EngineBenchmarkTests` with `TEST_RUNNER_MACGET_BENCH_*` env: `RustDownloadJob` and the engine linked into the app. Its CPU and RSS include the hosted app. |
 | rust | `macget-rs get <url> -o <path> -c 16 --json` |
 | curl | `/usr/bin/curl -sS -f -o <path> <url>` (single connection) |
 | aria2 | `aria2c -x16 -s16 --file-allocation=trunc …` (`trunc` = sparse, like the other engines; aria2's default `prealloc` would write zeros first) |
@@ -91,11 +90,11 @@ the cases from the Swift unit tests:
 
 ## Measurement caveats
 
-- **Swift CPU and RSS come from the test process**, which is the hosted Macget app plus XCTest. CPU is a `getrusage` delta across the download, so it includes whatever the idle app does meanwhile: link probes every 30 s, the 1 Hz clipboard poll, and SwiftUI. `peak_rss_kb` is the *process* peak, so it includes the app's baseline (`baseline_rss_kb` in the JSON, about 130 MB). Compare Swift's RSS with care. Its wall time is measured inside the test (`coordinator.start()` → terminal state) and excludes app launch.
+- **rust-app's CPU and RSS (and swift's, in old results) come from the test process**, which is the hosted Macget app plus XCTest. CPU is a `getrusage` delta across the download, so it includes whatever the idle app does meanwhile: link probes every 30 s, the 1 Hz clipboard poll, and SwiftUI. `peak_rss_kb` is the *process* peak, so it includes the app's baseline (`baseline_rss_kb` in the JSON, about 130 MB). Compare Swift's RSS with care. Its wall time is measured inside the test (`coordinator.start()` → terminal state) and excludes app launch.
 - **Rust** reports whole-process `getrusage` from the CLI. Wall time runs from DNS/probe to rename, so it includes `fsync`.
 - **curl and aria2** are timed by `bench.py`: wall from spawn to reap, CPU and RSS from `wait4()`. That includes process startup, a few milliseconds. **Neither one fsyncs**, while Swift and Rust do. On the 4 GiB loopback run, that flush is a visible share of Swift's and Rust's wall time.
 - **Latency is simulated server-side** as a 40 ms sleep before each response head. That models per-request time-to-first-byte, not a real RTT: TCP handshakes and congestion windows are unaffected. A real RTT needs `dnctl`/`pfctl`, which needs root.
-- **The page cache is not dropped** between runs (`purge` needs root). `bench.py` runs `sync` and waits 2 s after each download, and it interleaves engines within each run (swift, rust, curl, aria2, then repeat) to spread any drift.
+- **The page cache is not dropped** between runs (`purge` needs root). `bench.py` runs `sync` and waits 2 s after each download, and it interleaves engines within each run (rust, rust-app, curl, aria2, then repeat) to spread any drift.
 - **Loopback numbers measure engine overhead**, not network behaviour. The server, the client and the disk all share one machine.
 - **Internet numbers** describe the link at the time they were taken. See the pre-flight note in the results file.
 - **Per-IP limits matter more than the engine.** proof.ovh.net limits both

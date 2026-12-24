@@ -4,18 +4,15 @@ import XCTest
 final class EngineRunTests: XCTestCase {
 
     func test_summary() {
-        XCTAssertEqual(EngineRun(engine: .swift).summary, "Swift")
-        XCTAssertEqual(EngineRun(engine: .rust, transport: "h2").summary, "Rust \(RustEngine.version), h2")
-        XCTAssertEqual(EngineRun(engine: .swift, fallback: .init(kind: "unsupported", detail: "why")).summary,
-                       "Swift (Rust handed over: unsupported, why)")
+        XCTAssertEqual(EngineRun().summary, "Rust \(RustEngine.version)")
+        XCTAssertEqual(EngineRun(transport: "h2").summary, "Rust \(RustEngine.version), h2")
     }
 
     /// The kind goes into the stats file, so it must never carry a message.
     func test_failureKindNamesTheErrorWithoutItsContents() {
         XCTAssertEqual(EngineRun.failureKind(of: URLError(.timedOut)), "NSURLErrorDomain -1001")
         XCTAssertEqual(EngineRun.failureKind(of: RangeProbeError.httpStatus(404)), "RangeProbeError.httpStatus")
-        XCTAssertEqual(EngineRun.failureKind(of: CoordinatorError.unknownContentLength), "CoordinatorError.unknownContentLength")
-        XCTAssertEqual(EngineRun.failureKind(of: CoordinatorError.finalizeFailed("/Users/me/secret.zip")), "CoordinatorError.finalizeFailed")
+        XCTAssertEqual(EngineRun.failureKind(of: DownloadFileError.finalizeFailed("/Users/me/secret.zip")), "DownloadFileError.finalizeFailed")
         XCTAssertEqual(EngineRun.failureKind(of: CocoaError(.fileNoSuchFile, userInfo: [NSFilePathErrorKey: "/Users/me/secret.zip"])),
                        "NSCocoaErrorDomain 4")
         XCTAssertEqual(EngineRun.failureKind(of: RustEngineError(failure: .init(kind: .tlsCertificate, message: "host.example", httpStatus: nil, pieces: []))),
@@ -25,8 +22,8 @@ final class EngineRunTests: XCTestCase {
     }
 
     private func stat(_ bytes: Int64) -> EngineStat {
-        EngineStat(date: Date(timeIntervalSince1970: 0), app: "1.7.0", engine: "rust", result: "completed",
-                   bytes: bytes, seconds: 1.5, resumed: false, protocol: "h2", retries: 0, fallback: nil, failure: nil)
+        EngineStat(date: Date(timeIntervalSince1970: 0), app: "1.7.0", result: "completed",
+                   bytes: bytes, seconds: 1.5, resumed: false, protocol: "h2", retries: 0, failure: nil)
     }
 
     private func lines(_ url: URL) throws -> [EngineStat] {

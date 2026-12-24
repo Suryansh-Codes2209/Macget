@@ -144,3 +144,26 @@ async fn a_server_that_keeps_cutting_a_single_stream_is_truncated() {
         }
     }
 }
+
+/// Every answer is cut short, but each one brings bytes: that must never use
+/// up a piece's attempts (at most 10 here, and this takes at least 16).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_keeps_cutting_connections_still_delivers() {
+    let size = 4u64 << 20;
+    // Paced, or the server drops everything it hasn't sent yet at the cut.
+    let addr = start(ServerConfig { drop_after: Some(256 << 10), rate_per_conn: Some(4 << 20), ..Default::default() }).await;
+    let path = partial("cuts");
+    let mut sp = spec(format!("http://{addr}/gen/{size}.bin"));
+    sp.connections = 1;
+    sp.max_attempts = 2;
+    let mut s = Session::start(sp);
+    loop {
+        match next(&mut s).await {
+            Event::Probed(_) => s.begin(&path, None, None),
+            Event::Done { .. } => break,
+            ev if ev.is_terminal() => panic!("{ev:?}"),
+            _ => {}
+        }
+    }
+    assert_eq!(bench_server::hex(&sha2::Sha256::digest(std::fs::read(&path).unwrap())), bench_server::sha256_hex(size));
+}

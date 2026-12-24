@@ -201,7 +201,7 @@ pub enum LinkStatus {
     Down,
 }
 
-/// Swift's `ThreadLimitReason`, plus `Throttled`.
+/// What keeps the number of connections where it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LimitedBy {
     /// Running at the user's setting.
@@ -216,14 +216,14 @@ pub enum LimitedBy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapReason {
-    /// Too many attempts failed without progress (`DemotionPolicy`).
+    /// Too many attempts failed without progress.
     Demoted,
     /// The host answered 429/503.
     Throttled,
 }
 
-/// Why a session failed. Mirrors the kinds in the migration plan; the app
-/// decides from this whether to fall back to the Swift engine.
+/// Why a session failed. The app decides from this whether to wait, ask
+/// for a password, start over or give up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureKind {
     /// 401, or 407 with the proxy that asks in [`Event::Failed`].

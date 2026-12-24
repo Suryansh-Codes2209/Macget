@@ -1,32 +1,18 @@
 import Foundation
 import os
 
-/// How one run of a download went, from the job that ran it: which engine, and
-/// what the diagnostics report and the local stats file say about it.
+/// How one run of a download went: what the diagnostics report and the local
+/// stats file say about it.
 struct EngineRun: Sendable, Equatable {
-    struct Fallback: Sendable, Equatable {
-        /// Short machine-readable reason, safe for the stats file.
-        let kind: String
-        /// The engine's own words, for the diagnostics report only.
-        let detail: String
-    }
-
-    /// The engine that finished the run.
-    var engine: HTTPEngine
-    /// `h2` or `http/1.1`. Nil for Swift, where URLSession decides.
+    /// `h2` or `http/1.1`, once a server has answered.
     var transport: String?
     var retries: Int?
     var splits: Int?
-    /// Set when Rust started the run and Swift took over.
-    var fallback: Fallback?
     var failureKind: String?
 
     /// The "Engine:" line of the diagnostics report.
     var summary: String {
-        var s = engine == .rust ? "Rust \(RustEngine.version)" : "Swift"
-        if let transport { s += ", \(transport)" }
-        if let fallback { s += " (Rust handed over: \(fallback.kind), \(fallback.detail))" }
-        return s
+        "Rust \(RustEngine.version)" + (transport.map { ", \($0)" } ?? "")
     }
 
     /// A short name for an error without its message, which could hold a URL or
@@ -47,12 +33,12 @@ struct EngineRun: Sendable, Equatable {
 
 /// One line per finished or failed HTTP download, in
 /// `~/Library/Application Support/Macget/engine-stats.jsonl`. It stays on this
-/// Mac: it is how we judge whether the Rust engine is ready, without telemetry.
+/// Mac: it is how we judge how the engine does, without telemetry.
 /// No URLs, host names or file names.
 struct EngineStat: Codable, Equatable, Sendable {
     var date: Date
     var app: String
-    var engine: String
+    var engine = "rust"
     var result: String
     /// Bytes this run transferred; a resumed run doesn't count earlier ones.
     var bytes: Int64
@@ -60,7 +46,6 @@ struct EngineStat: Codable, Equatable, Sendable {
     var resumed: Bool
     var `protocol`: String?
     var retries: Int?
-    var fallback: String?
     var failure: String?
 }
 

@@ -1,39 +1,6 @@
 import XCTest
 @testable import Macget
 
-/// A session the test plays by hand. Like the real one, `cancel` ends it with
-/// `stopped`, carrying the pieces the test says are on disk.
-private final class ScriptedSession: RustSessionHandle, @unchecked Sendable {
-    let events: AsyncStream<RustEvent>
-    private let continuation: AsyncStream<RustEvent>.Continuation
-    private let lock = NSLock()
-    private var _commands: [RustCommand] = []
-    private var _spec: RustSpec?
-    private var ended = false
-    let piecesAtCancel: [RustPiece]
-
-    init(piecesAtCancel: [RustPiece] = []) {
-        self.piecesAtCancel = piecesAtCancel
-        (events, continuation) = AsyncStream.makeStream(of: RustEvent.self)
-    }
-
-    var commands: [RustCommand] { lock.withLock { _commands } }
-    var spec: RustSpec? { lock.withLock { _spec } }
-    func started(_ spec: RustSpec) { lock.withLock { _spec = spec } }
-
-    func emit(_ event: RustEvent) {
-        guard lock.withLock({ if ended { return false }; ended = event.isTerminal; return true }) else { return }
-        continuation.yield(event)
-        if event.isTerminal { continuation.finish() }
-    }
-
-    func send(_ command: RustCommand) -> Bool {
-        lock.withLock { _commands.append(command) }
-        if command == .cancel { emit(.stopped(pieces: piecesAtCancel)) }
-        return true
-    }
-}
-
 final class RustDownloadJobTests: XCTestCase {
     private var dir: URL!
 
@@ -51,6 +18,7 @@ final class RustDownloadJobTests: XCTestCase {
         func state(_ d: Download) { states.append(d) }
         func snapshot(_ s: DownloadSnapshot) { snapshots.append(s) }
         func ask(_ what: String) { asked.append(what) }
+        func clear() { states = [] }
     }
 
     private let log = Log()
@@ -64,30 +32,6 @@ final class RustDownloadJobTests: XCTestCase {
         func next() -> ScriptedSession? { lock.withLock { sessions.isEmpty ? nil : sessions.removeFirst() } }
     }
 
-    /// Stands in for `DownloadCoordinator`: records what it is asked to do.
-    private actor FakeSwiftJob: HTTPDownloadJob {
-        private let lock = NSLock()
-        private nonisolated(unsafe) var _download: Download?
-        nonisolated var download: Download? { lock.withLock { _download } }
-        private(set) var calls: [String] = []
-        nonisolated func received(_ d: Download) { lock.withLock { _download = d } }
-
-        func start() { calls.append("start") }
-        func pause() { calls.append("pause") }
-        func cancelAndDiscard() { calls.append("cancel") }
-        func suspend() { calls.append("suspend") }
-        func updateBonding(_ settings: BondingSettings) { calls.append("bonding") }
-        func adjustThreadCount(_ target: Int) { calls.append("threads \(target)") }
-        func diagnosticsReport() -> String { "swift" }
-        func engineRun() -> EngineRun { EngineRun(engine: .swift, splits: 2) }
-        func currentRecord() -> Download { download! }
-        func inspectionSnapshot() -> DownloadInspection {
-            DownloadInspection(id: UUID(), totalBytes: nil, bytesDownloaded: 0, supportsRange: false, segments: [],
-                               activeWorkers: 0, effectiveThreads: 1, requestedThreads: 1, perHostCap: nil,
-                               demotedTo: nil, limitedBy: .userSetting, splitCount: 0, isLive: true)
-        }
-    }
-
     private func download(_ name: String = "f.bin", chunks: [Chunk] = [], total: Int64? = nil, etag: String? = nil) -> Download {
         Download(url: URL(string: "https://example.com/\(name)")!, destinationFolder: dir, filename: name,
                  totalBytes: total, etag: etag, supportsRange: total != nil, chunks: chunks)
@@ -95,7 +39,7 @@ final class RustDownloadJobTests: XCTestCase {
 
     /// `sessions` are used in order, one per start.
     private func job(_ d: Download, _ sessions: ScriptedSession..., proxy: ProxyRoute? = .direct, routes: [String: ProxyRoute] = [:],
-                     links: StubLinkProvider? = nil, bonding: BondingSettings = BondingSettings(enabled: true), fallback: FakeSwiftJob? = nil) -> RustDownloadJob {
+                     links: StubLinkProvider? = nil, bonding: BondingSettings = BondingSettings(enabled: true)) -> RustDownloadJob {
         let queue = Queue(sessions)
         return RustDownloadJob(
             download: d,
@@ -108,7 +52,6 @@ final class RustDownloadJobTests: XCTestCase {
                 session.started(spec)
                 return session
             },
-            makeFallback: fallback.map { job in { job.received($0); return job } },
             onStateChange: { [log] in await log.state($0) },
             onSnapshot: { [log] in await log.snapshot($0) },
             onAuthRequired: { [log] in await log.ask($0.key) },
@@ -229,7 +172,7 @@ final class RustDownloadJobTests: XCTestCase {
         )])
         // The same pieces keep their ids, so the segment map doesn't jump.
         session.emit(progress(half))
-        try await eventually("pieces") { await job.currentDownload.chunks.map(\.id) == [head.id, tail.id] }
+        try await eventually("pieces") { await job.download.chunks.map(\.id) == [head.id, tail.id] }
     }
 
     func test_missingPartialStartsOver() async throws {
@@ -359,7 +302,7 @@ final class RustDownloadJobTests: XCTestCase {
         session.emit(.stalled)
         session.emit(.stopped(pieces: half))
         let parked = try await state(.paused)
-        XCTAssertEqual(parked.error, HTTPDownloadJobMessages.waitingToRetry)
+        XCTAssertEqual(parked.error, RustDownloadJob.waitingToRetry)
         XCTAssertEqual(parked.bytesDownloaded, 60)
         let asked = await log.asked
         XCTAssertEqual(asked, ["stalled"])
@@ -425,35 +368,53 @@ final class RustDownloadJobTests: XCTestCase {
 
     // MARK: Falling back to Swift
 
-    private func waitForFallback(_ swift: FakeSwiftJob) async throws {
-        try await eventually("the fallback") { await swift.calls == ["start"] }
-    }
-
-    func test_whatRustCannotDoGoesToSwiftWithItsProgress() async throws {
-        for kind in [RustEvent.FailureKind.unsupported, .internal] {
-            let session = ScriptedSession(), swift = FakeSwiftJob()
-            let job = job(download(), session, fallback: swift)
+    /// The engine's own error, not the server's: carry on from the same pieces,
+    /// once. A crash reports none, so the last progress stands.
+    func test_anEngineErrorCarriesOnOnce() async throws {
+        for pieces in [half, []] {
+            let first = ScriptedSession(), second = ScriptedSession()
+            let job = job(download("f\(pieces.count).bin"), first, second)
             await job.start()
-            session.emit(probed())
-            session.emit(.failed(.init(kind: kind, message: "x", httpStatus: nil, pieces: half)))
-            try await waitForFallback(swift)
-            XCTAssertEqual(swift.download?.bytesDownloaded, 60, "\(kind)")
-            XCTAssertEqual(swift.download?.totalBytes, 100, "\(kind)")
-            let states = await log.states.map(\.status)
-            XCTAssertFalse(states.contains(.failed), "\(kind)")
+            first.emit(probed())
+            first.emit(progress(half))
+            try await eventually("progress") { await job.download.bytesDownloaded == 60 }
+            try writePartial(await job.download)
+            first.emit(.failed(.init(kind: .internal, message: "panic", httpStatus: nil, pieces: pieces)))
+            try await eventually("a second session") { second.spec != nil }
+            second.emit(probed())
+            try await eventually("the resume") { !second.commands.isEmpty }
+            guard case .begin(_, _, let resume) = second.commands[0] else { return XCTFail("\(second.commands)") }
+            XCTAssertEqual(resume?.pieces.map(\.written), [50, 10])
+            let before = await log.states.map(\.status)
+            XCTAssertFalse(before.contains(.failed))
+            second.emit(.failed(.init(kind: .internal, message: "panic", httpStatus: nil, pieces: [])))
+            try await eventually("the failure") { await job.download.status == .failed }
+            let after = await job.download
+            XCTAssertEqual(after.bytesDownloaded, 60)
+            XCTAssertEqual(after.error, "The download engine had an internal error.")
+            await log.clear()
         }
     }
 
-    /// A crash inside the engine reports no pieces; the last progress stands.
-    func test_crashKeepsTheLastProgress() async throws {
-        let session = ScriptedSession(), swift = FakeSwiftJob()
-        let job = job(download(), session, fallback: swift)
-        await job.start()
-        session.emit(probed())
-        session.emit(progress(half))
-        session.emit(.failed(.init(kind: .internal, message: "panic", httpStatus: nil, pieces: [])))
-        try await waitForFallback(swift)
-        XCTAssertEqual(swift.download?.bytesDownloaded, 60)
+    func test_whatTheEngineCannotDoFailsInPlainWords() async throws {
+        let cases: [(RustEvent.Failure, String, String)] = [
+            (.init(kind: .unsupported, message: "x", httpStatus: 401, pieces: []), "server wants a kind of sign-in", "Can’t sign in"),
+            (.init(kind: .unsupported, message: "x", httpStatus: 407, proxy: .init(host: "p", port: 1), pieces: []), "proxy wants a kind of sign-in", "Can’t sign in"),
+            (.init(kind: .unsupported, message: "x", httpStatus: nil, pieces: []), "proxy settings", "Check your proxy"),
+        ]
+        for (failure, says, status) in cases {
+            let session = ScriptedSession()
+            let job = job(download(), session)
+            await job.start()
+            session.emit(.failed(failure))
+            try await eventually(says) { await job.download.status == .failed }
+            let error = await job.download.error ?? ""
+            XCTAssertTrue(error.contains(says), error)
+            let row = makeRow("f.bin", status: .failed)
+            XCTAssertEqual(StatusCopy.make(NeedsLookItem(row: row, reason: .failed(error))).status, status)
+        }
+        let asked = await log.asked
+        XCTAssertEqual(asked, [], "a password wouldn't help")
     }
 
     private func openProgress(_ bytes: Int64) -> RustEvent {
@@ -468,12 +429,12 @@ final class RustDownloadJobTests: XCTestCase {
         var d = try await state(.downloading)
         XCTAssertFalse(d.supportsRange)
         session.emit(openProgress(60))
-        try await eventually("progress") { await job.currentDownload.bytesDownloaded == 60 }
-        let first = await job.currentDownload
+        try await eventually("progress") { await job.download.bytesDownloaded == 60 }
+        let first = await job.download
         XCTAssertNil(first.totalBytes)
         session.emit(openProgress(80))
-        try await eventually("more") { await job.currentDownload.bytesDownloaded == 80 }
-        let second = await job.currentDownload
+        try await eventually("more") { await job.download.bytesDownloaded == 80 }
+        let second = await job.download
         XCTAssertEqual(second.chunks.map(\.id), first.chunks.map(\.id), "the periodic save needs stable pieces")
         try writePartial(second, size: 100)
         session.emit(.done(bytes: 100))
@@ -498,55 +459,20 @@ final class RustDownloadJobTests: XCTestCase {
         await job.pause()
     }
 
-    func test_sessionThatWontStartFallsBack() async throws {
-        let swift = FakeSwiftJob()
-        let job = job(download(), fallback: swift)
+    func test_sessionThatWontStartFails() async throws {
+        let job = job(download())
         await job.start()
-        try await waitForFallback(swift)
+        _ = try await state(.failed)
     }
 
-    func test_afterFallingBackEverythingGoesToSwift() async throws {
-        let swift = FakeSwiftJob()
-        let job = job(download(), fallback: swift)
-        await job.start()
-        try await waitForFallback(swift)
-        await job.adjustThreadCount(3)
-        await job.updateBonding(BondingSettings())
-        await job.pause()
-        await job.suspend()
-        await job.cancelAndDiscard()
-        let calls = await swift.calls
-        XCTAssertEqual(calls, ["start", "threads 3", "bonding", "pause", "suspend", "cancel"])
-        let report = await job.diagnosticsReport()
-        XCTAssertTrue(report.hasPrefix("swift\nRust engine handed over: "), report)
-        let run = await job.engineRun()
-        XCTAssertEqual(run.engine, .swift)
-        XCTAssertEqual(run.splits, 2)
-        XCTAssertNotNil(run.fallback)
-        let states = await log.states
-        XCTAssertTrue(states.isEmpty, "the Swift job reports its own state")
-    }
-
-    func test_pauseBeatsFallback() async throws {
-        let session = ScriptedSession(piecesAtCancel: half), swift = FakeSwiftJob()
-        let job = job(download(), session, fallback: swift)
-        await job.start()
-        session.emit(probed())
-        _ = try await state(.downloading)
-        await job.pause()
-        let calls = await swift.calls
-        XCTAssertEqual(calls, [])
-    }
-
-    func test_realFailuresDoNotFallBack() async throws {
+    func test_realFailuresAreNotTriedAgain() async throws {
         for kind in [RustEvent.FailureKind.httpStatus, .authRequired, .tlsCertificate, .network, .truncated, .attemptsExhausted, .badURL, .wrongContentRange] {
-            let session = ScriptedSession(), swift = FakeSwiftJob()
-            let job = job(download(), session, fallback: swift)
+            let session = ScriptedSession(), unused = ScriptedSession()
+            let job = job(download(), session, unused)
             await job.start()
             session.emit(.failed(.init(kind: kind, message: "x", httpStatus: 404, pieces: [])))
-            try await eventually("\(kind)") { await job.currentDownload.status == .failed }
-            let calls = await swift.calls
-            XCTAssertEqual(calls, [], "\(kind)")
+            try await eventually("\(kind)") { await job.download.status == .failed }
+            XCTAssertNil(unused.spec, "\(kind)")
         }
     }
 
@@ -560,9 +486,9 @@ final class RustDownloadJobTests: XCTestCase {
             let job = job(resumed, session)
             await job.start()
             session.emit(.failed(.init(kind: kind, message: "x", httpStatus: status, pieces: [])))
-            try await eventually("\(kind) \(status ?? 0)") { await job.currentDownload.status == .paused }
-            let parked = await job.currentDownload
-            XCTAssertEqual(parked.error, HTTPDownloadJobMessages.waitingToRetry)
+            try await eventually("\(kind) \(status ?? 0)") { await job.download.status == .paused }
+            let parked = await job.download
+            XCTAssertEqual(parked.error, RustDownloadJob.waitingToRetry)
             XCTAssertEqual(parked.bytesDownloaded, 40)
         }
         let asked = await log.asked
@@ -602,7 +528,7 @@ final class RustDownloadJobTests: XCTestCase {
 
     func test_diskErrorPauses() async throws {
         let session = ScriptedSession()
-        let job = job(download(), session, fallback: FakeSwiftJob())
+        let job = job(download(), session)
         await job.start()
         session.emit(probed())
         session.emit(.failed(.init(kind: .disk, message: "write: EIO", httpStatus: nil, pieces: half)))
@@ -620,7 +546,7 @@ final class RustDownloadJobTests: XCTestCase {
             await job.start()
             session.emit(.capLearned(cap: n, reason: reason))
             session.emit(.failed(.init(kind: .network, message: "x", httpStatus: nil, pieces: [])))
-            try await eventually("the end") { await job.currentDownload.status == .failed }
+            try await eventually("the end") { await job.download.status == .failed }
             return await caps.cap(for: host)
         }
         let demoted = try await cap(after: .demoted, 4, host: "a.example")
@@ -634,8 +560,8 @@ final class RustDownloadJobTests: XCTestCase {
 
     // MARK: Combined links
 
-    private let wifi = BondingCoordinatorTests.wifi
-    private let phone = BondingCoordinatorTests.tether
+    private let wifi = StubLinkProvider.wifi
+    private let phone = StubLinkProvider.tether
     private let both = [RustLink(id: "en0", default: true), RustLink(id: "en7")]
 
     private func split(_ links: [RustEvent.Link]) -> RustEvent {
@@ -675,7 +601,7 @@ final class RustDownloadJobTests: XCTestCase {
         await job.start()
         session.emit(probed())
         session.emit(progress(half))
-        try await eventually("progress") { await job.currentDownload.bytesDownloaded == 60 }
+        try await eventually("progress") { await job.download.bytesDownloaded == 60 }
         XCTAssertTrue(setLinks(session).isEmpty, "nothing changed")
         provider.links = [wifi, phone]
         session.emit(progress(half))
@@ -706,16 +632,6 @@ final class RustDownloadJobTests: XCTestCase {
         await job.pause()
     }
 
-    func test_swiftTakesOverWithTheCurrentLinkSettings() async throws {
-        let session = ScriptedSession(), swift = FakeSwiftJob()
-        let job = job(download(), session, links: StubLinkProvider([wifi, phone]), fallback: swift)
-        await job.start()
-        try await eventually("start") { session.spec != nil }
-        await job.updateBonding(BondingSettings(enabled: false))
-        session.emit(.failed(.init(kind: .unsupported, message: "x", httpStatus: nil, pieces: [])))
-        try await eventually("handover") { await swift.calls == ["start", "bonding"] }
-    }
-
     // MARK: Details and diagnostics
 
     func test_detailsSayWhyConnectionsAreLimited() async throws {
@@ -726,7 +642,7 @@ final class RustDownloadJobTests: XCTestCase {
             await job.start()
             session.emit(probed())
             session.emit(progress(half, limitedBy: limit))
-            try await eventually("progress") { await job.currentDownload.bytesDownloaded == 60 }
+            try await eventually("progress") { await job.download.bytesDownloaded == 60 }
             let i = await job.inspectionSnapshot()
             XCTAssertEqual(i.limitedBy, shown)
             XCTAssertEqual(i.effectiveThreads, 8)
@@ -825,12 +741,12 @@ final class RustDownloadJobTests: XCTestCase {
     }
 
     /// Going ahead without a proxy the engine can't use would bypass it.
-    func test_aProxyTheEngineCannotUseGoesToSwift() async throws {
+    func test_aProxyTheEngineCannotUseStopsTheDownload() async throws {
         let session = ScriptedSession()
-        let swift = FakeSwiftJob()
-        let job = job(download(), session, proxy: nil, fallback: swift)
+        let job = job(download(), session, proxy: nil)
         await job.start()
-        try await eventually("the fallback") { swift.download != nil }
+        let d = try await state(.failed)
+        XCTAssertEqual(d.error, "MacGet can’t use this Mac’s proxy settings.")
         XCTAssertNil(session.spec)
     }
 }

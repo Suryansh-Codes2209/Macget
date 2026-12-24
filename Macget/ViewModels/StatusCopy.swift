@@ -96,6 +96,18 @@ struct StatusCopy: Equatable {
                 message: "This website wants you to sign in before it lets you download this file. Try again and MacGet will ask for your username and password.",
                 doing: nil, primary: .tryNow, secondary: .remove, detail: detail)
         }
+        if has("kind of sign-in") {
+            return StatusCopy(
+                status: "Can’t sign in", tone: .problem,
+                message: "\(e.contains("proxy") ? "Your network’s proxy" : "This website") wants a kind of sign-in that MacGet doesn’t support. Try the download on another network, or in your browser.",
+                doing: nil, primary: .tryNow, secondary: .remove, detail: detail)
+        }
+        if has("proxy settings") {
+            return StatusCopy(
+                status: "Check your proxy", tone: .problem,
+                message: "MacGet couldn’t use the proxy set up on this Mac, so it stopped rather than go around it. Check the proxy in System Settings ▸ Network, then try again.",
+                doing: nil, primary: .tryNow, secondary: .remove, detail: detail)
+        }
         if has("disk space") {
             return StatusCopy(
                 status: "Not enough space", tone: .problem,

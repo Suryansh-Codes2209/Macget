@@ -6,7 +6,7 @@ import Observation
 ///
 /// Pull rather than push. `DownloadSnapshot` is broadcast for every active
 /// download several times a second, and a segment array can be
-/// `ChunkPlanner.maxPieces` entries — putting it on that channel would ship a
+/// hundreds of entries — putting it on that channel would ship a
 /// few hundred structs per tick for downloads nobody is looking at. Here exactly
 /// one download is inspected at a time, and only while the panel is open.
 @MainActor

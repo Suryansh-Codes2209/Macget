@@ -27,7 +27,7 @@ struct ProxyRoute: Equatable, Sendable {
 
     /// `system` is what `CFNetworkCopySystemProxySettings` returns.
     static func resolve(for url: URL, settings: AppSettings, system: [String: Any]) async -> ProxyRoute? {
-        // The same rule as `URLSessionFactory.proxyDictionary`: half a setting is none.
+        // Half a setting is none.
         if let host = settings.proxyHost, !host.isEmpty, let port = settings.proxyPort, port > 0 {
             return ProxyRoute(hops: [.http(host: host, port: port)], perAddress: false)
         }

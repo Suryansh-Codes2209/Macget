@@ -34,7 +34,7 @@ enum ConnectionsSummary {
         let measured = Dictionary(totals.map { ($0.linkID, $0.speedBytesPerSec) }, uniquingKeysWith: +)
         let estimated = Set(totals.filter(\.isEstimate).map(\.linkID))
         let allOnDefault = totals.isEmpty && totalSpeed > 0
-            && BondingPolicy.activeLinks(links, settings: bonding, excluded: []).count < 2
+            && BondingPolicy.activeLinks(links, settings: bonding).count < 2
         return links.map { link in
             ConnectionChip(
                 id: link.id,

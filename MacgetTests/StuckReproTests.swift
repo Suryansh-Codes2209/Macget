@@ -1,6 +1,17 @@
 import XCTest
 @testable import Macget
 
+/// Counts what a stub server was asked for.
+final class RequestTally: @unchecked Sendable {
+    private let lock = NSLock()
+    private var heads = 0, gets = 0
+    var headCount: Int { lock.withLock { heads } }
+    var getCount: Int { lock.withLock { gets } }
+    func recordHead() { lock.withLock { heads += 1 } }
+    func recordGet() { lock.withLock { gets += 1 } }
+    func reset() { lock.withLock { heads = 0; gets = 0 } }
+}
+
 /// HEAD -> 405, GET -> 200 (Range ignored) whose body never finishes.
 final class EndlessBodyURLProtocol: URLProtocol {
     nonisolated(unsafe) static let tally = RequestTally()
@@ -41,9 +52,7 @@ final class StuckReproTests: XCTestCase {
     /// H1: a record persisted as `.downloading` (crash, force-quit, Xcode stop,
     /// or the lost shutdown write in H2) is never scheduled on relaunch.
     func test_H1_persistedDownloadingItemIsResumedOnLaunch() async throws {
-        SlowProbeURLProtocol.body = Data((0..<100_000).map { UInt8($0 & 0xFF) })
-        SlowProbeURLProtocol.probeDelay = 0
-        SlowProbeURLProtocol.tally.reset()
+        let downloads = ScriptedDownloads()
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
 
@@ -55,13 +64,12 @@ final class StuckReproTests: XCTestCase {
         await store.flushIfNeeded()
 
         let engine = DownloadEngine(store: store, settings: AppSettings(defaultDestination: dir, resumeOnLaunch: true),
-                                    session: stubSession(SlowProbeURLProtocol.self))
+                                    startSession: downloads.start)
         await engine.loadPersistedAndResume()
         try await Task.sleep(for: .seconds(3))
 
         let status = await engine.currentDownloads().first?.status
-        XCTAssertGreaterThan(SlowProbeURLProtocol.tally.headCount + SlowProbeURLProtocol.tally.getCount, 0,
-                             "no request was ever made for the persisted .downloading item")
+        XCTAssertEqual(downloads.specs.count, 1, "the persisted .downloading item was never started")
         XCTAssertEqual(status, .completed, "item is stranded in \(String(describing: status))")
         await engine.suspendAllForShutdown()
     }
@@ -108,9 +116,7 @@ final class StuckReproTests: XCTestCase {
     /// concurrency slot forever and blocks its own resume.
     func test_H3_failedTorrentReleasesItsSlot() async throws {
         try XCTSkipIf(TorrentToolLocator.locate() == nil, "aria2c not installed")
-        SlowProbeURLProtocol.body = Data((0..<100_000).map { UInt8($0 & 0xFF) })
-        SlowProbeURLProtocol.probeDelay = 0
-        SlowProbeURLProtocol.tally.reset()
+        let downloads = ScriptedDownloads()
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
 
@@ -118,7 +124,7 @@ final class StuckReproTests: XCTestCase {
         let settings = AppSettings(defaultDestination: dir, defaultThreadCount: 1, maxConcurrentDownloads: 1,
                                    torrentsEnabled: true, torrentDHTEnabled: false,
                                    torrentAddPublicTrackers: false, torrentAutoPortMapping: false)
-        let engine = DownloadEngine(store: store, settings: settings, session: stubSession(SlowProbeURLProtocol.self))
+        let engine = DownloadEngine(store: store, settings: settings, startSession: downloads.start)
 
         // Not a valid .torrent -> aria2 rejects the add -> TorrentJob.fail().
         let tid = await engine.addTorrent(torrentData: Data("not a torrent".utf8), destinationFolder: dir, suggestedName: "bad")
@@ -135,7 +141,7 @@ final class StuckReproTests: XCTestCase {
                                    filename: "after.bin", threadCount: 1)
         try await Task.sleep(for: .seconds(3))
         let hStatus = await engine.currentDownloads().first(where: { $0.id == hid })?.status
-        print("H3 http status = \(String(describing: hStatus)) head=\(SlowProbeURLProtocol.tally.headCount)")
+        print("H3 http status = \(String(describing: hStatus))")
 
         // And the failed torrent itself can never be retried.
         await engine.resume(tid!)
@@ -153,9 +159,7 @@ final class StuckReproTests: XCTestCase {
     /// instead of stranding it in .queued (or failing "already registered").
     func test_H3b_pausedTorrentReleasesSlotAndResumes() async throws {
         try XCTSkipIf(TorrentToolLocator.locate() == nil, "aria2c not installed")
-        SlowProbeURLProtocol.body = Data((0..<100_000).map { UInt8($0 & 0xFF) })
-        SlowProbeURLProtocol.probeDelay = 0
-        SlowProbeURLProtocol.tally.reset()
+        let downloads = ScriptedDownloads()
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
 
@@ -163,7 +167,7 @@ final class StuckReproTests: XCTestCase {
         let settings = AppSettings(defaultDestination: dir, defaultThreadCount: 1, maxConcurrentDownloads: 1,
                                    torrentsEnabled: true, torrentDHTEnabled: false,
                                    torrentAddPublicTrackers: false, torrentAutoPortMapping: false)
-        let engine = DownloadEngine(store: store, settings: settings, session: stubSession(SlowProbeURLProtocol.self))
+        let engine = DownloadEngine(store: store, settings: settings, startSession: downloads.start)
         // No DHT, no trackers: the magnet sits in its metadata phase, "downloading".
         let hash = (0..<40).map { _ in String("0123456789abcdef".randomElement()!) }.joined()
         let tid = await engine.addTorrent(magnet: URL(string: "magnet:?xt=urn:btih:\(hash)&dn=idle")!, destinationFolder: dir)!

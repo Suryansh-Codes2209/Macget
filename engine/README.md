@@ -1,7 +1,6 @@
 # engine
 
-MacGet's Rust download engine. The app runs http(s) downloads on it by default;
-the Swift engine in `Macget/` handles the few cases it can't (see `CLAUDE.md`).
+MacGet's Rust download engine. The app runs every http(s) download on it (see `CLAUDE.md`).
 
 | Crate | What it is |
 |---|---|
@@ -9,7 +8,7 @@ the Swift engine in `Macget/` handles the few cases it can't (see `CLAUDE.md`).
 | `macget-ffi` | The C ABI the app links (`include/macget.h`): JSON spec in, JSON commands and events. `wire` defines the messages; `fixtures/` holds golden copies for the Swift side |
 | `macget-rs` | A CLI over `macget-core`, used by the benchmark; `run --jsonl` speaks the wire protocol on stdin/stdout |
 | `bench-server` | A local HTTP server with Range, rate-limit, latency, slow-connection, connection-limit, redirect, cookie, Basic auth, ETag-change, stall and truncation knobs |
-| `bench/` | Benchmark harness comparing Swift, Rust, curl and aria2, plus past results |
+| `bench/` | Benchmark harness comparing MacGet, curl and aria2, plus past results |
 
 ```bash
 cargo test --release          # from engine/

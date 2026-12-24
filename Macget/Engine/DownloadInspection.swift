@@ -67,7 +67,7 @@ enum ThreadLimitReason: String, Sendable, Equatable {
 /// Everything the inspector panel shows that isn't already in `DownloadSnapshot`.
 ///
 /// Pulled on demand rather than pushed through `EngineEvent`: the segment array
-/// can be `ChunkPlanner.maxPieces` entries, and shipping that for every active
+/// can be hundreds of entries, and shipping that for every active
 /// download four times a second when at most one is on screen is waste. The
 /// inspector asks only for the download it's displaying.
 struct DownloadInspection: Sendable, Equatable {

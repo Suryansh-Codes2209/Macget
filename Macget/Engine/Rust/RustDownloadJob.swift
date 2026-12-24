@@ -10,11 +10,11 @@ struct RustEngineError: Error, LocalizedError {
     var errorDescription: String? {
         switch failure.kind {
         case .authRequired where failure.proxy != nil:
-            return ChunkError.authRequired(code: 407).errorDescription
+            return "Proxy authentication required."
         case .authRequired:
             return RangeProbeError.authRequired(failure.httpStatus ?? 401).errorDescription
         case .httpStatus where failure.httpStatus == 200:
-            return ChunkError.rangeRefused(200).errorDescription
+            return "Server refused Range request (HTTP 200)."
         case .httpStatus:
             guard let code = failure.httpStatus else { return "The server sent the download somewhere it can’t be followed." }
             return RangeProbeError.httpStatus(code).errorDescription
@@ -27,14 +27,16 @@ struct RustEngineError: Error, LocalizedError {
         case .network: return "Could not connect to the server."
         case .disk: return "Could not write the file."
         case .attemptsExhausted: return "The connection failed too many times."
-        case .unsupported: return "This server needs something the new engine can’t do yet."
+        case .unsupported where failure.proxy != nil: return "The proxy wants a kind of sign-in MacGet doesn’t support."
+        case .unsupported where failure.httpStatus == 401: return "The server wants a kind of sign-in MacGet doesn’t support."
+        // What is left is a proxy that can't be worked out or speaks another protocol.
+        case .unsupported: return "MacGet can’t use this Mac’s proxy settings."
         case .internal: return "The download engine had an internal error."
         }
     }
 }
 
-/// Runs one HTTP download on the Rust engine: the counterpart of
-/// `DownloadCoordinator`.
+/// Runs one HTTP download on the Rust engine, for `DownloadEngine`.
 ///
 /// The Rust session owns the transfer (probe, connections, retries, writing the
 /// partial). This actor owns everything around it: naming, disk checks, the
@@ -43,16 +45,16 @@ struct RustEngineError: Error, LocalizedError {
 /// Every end goes through the session's terminal event, so by the time a state
 /// is reported the engine has let go of the partial file.
 ///
-/// What the Rust engine can't do, or an error of its own, is handed to a
-/// `fallback` job (the Swift engine), which carries on from the same pieces.
-/// From then on this job only forwards to it.
-actor RustDownloadJob: HTTPDownloadJob {
+/// An error of the engine's own gets one more try, from the same pieces.
+actor RustDownloadJob {
+    /// Set as `Download.error` when a stalled download is parked;
+    /// `DownloadEngine` retries such downloads on a backoff.
+    static let waitingToRetry = "Waiting to retry — no data received."
+
     typealias StartSession = @Sendable (RustSpec) throws -> any RustSessionHandle
     typealias ResolveProxy = @Sendable (URL) async -> ProxyRoute?
-    typealias MakeFallback = @Sendable (Download) -> any HTTPDownloadJob
 
     private(set) var download: Download
-    var currentDownload: Download { download }
 
     private let maxAttempts: Int
     private let idleTimeout: TimeInterval
@@ -62,10 +64,8 @@ actor RustDownloadJob: HTTPDownloadJob {
     private var connectsDirectly = false
     private let linkProvider: (any LinkProvider)?
     private var bonding: BondingSettings
-    private var bondingChanged = false
     private let hostCapStore: HostCapStore
     private let startSession: StartSession
-    private let makeFallback: MakeFallback?
     private let onStateChange: @Sendable (Download) async -> Void
     private let onSnapshot: @Sendable (DownloadSnapshot) async -> Void
     private let onAuthRequired: (@Sendable (SignIn) async -> Void)?
@@ -77,10 +77,10 @@ actor RustDownloadJob: HTTPDownloadJob {
     private var stopRequested = false
     /// What to do at the terminal event of a session this job ended itself.
     private var ending: Ending?
-    /// The job that took over, once this one gave up. At most one per run.
-    private var fallback: (any HTTPDownloadJob)?
-    /// The file changed on the server: `runToEnd` starts it over, once.
+    /// `runToEnd` starts another session: the file changed on the server, or
+    /// the engine had an error of its own. Once each.
     private var restartRequested = false
+    private var didRetryInternalError = false
     private var didRestart = false
     private enum Ending {
         case fail(any Error)
@@ -88,14 +88,13 @@ actor RustDownloadJob: HTTPDownloadJob {
         case pause(String?)
         case stalled
         case adoptFinishedFile
-        /// Hand over to the Swift engine; the error is for the log, and for the
-        /// user when there is no fallback.
-        case fallBack(any Error)
+        /// Not the server's or the user's doing: carry on in a new session, once.
+        case internalError(any Error)
         case startOver
     }
 
     private var latest: RustEvent.Progress?
-    private var run = EngineRun(engine: .rust)
+    private var run = EngineRun()
     private var perHostCap: Int?
     /// Engine piece numbers to the stable ids `Chunk` needs.
     private var chunkIDs: [UInt64: UUID] = [:]
@@ -121,7 +120,6 @@ actor RustDownloadJob: HTTPDownloadJob {
         bonding: BondingSettings = BondingSettings(),
         hostCapStore: HostCapStore = .shared,
         startSession: @escaping StartSession = { try RustSession($0) },
-        makeFallback: MakeFallback? = nil,
         onStateChange: @escaping @Sendable (Download) async -> Void,
         onSnapshot: @escaping @Sendable (DownloadSnapshot) async -> Void,
         onAuthRequired: (@Sendable (SignIn) async -> Void)? = nil,
@@ -136,30 +134,30 @@ actor RustDownloadJob: HTTPDownloadJob {
         self.bonding = bonding
         self.hostCapStore = hostCapStore
         self.startSession = startSession
-        self.makeFallback = makeFallback
         self.onStateChange = onStateChange
         self.onSnapshot = onSnapshot
         self.onAuthRequired = onAuthRequired
         self.onStalled = onStalled
     }
 
-    // MARK: - HTTPDownloadJob
+    // MARK: - Commands
 
+    /// Begin, or resume from persisted pieces.
     func start() {
         guard runTask == nil, !stopRequested, !download.status.isTerminal else { return }
         runTask = Task { await self.runToEnd() }
     }
 
+    /// Stop transferring and keep the partial file, status `paused`.
     func pause() async {
-        if let fallback = await runningFallback() { return await fallback.pause() }
         guard download.status == .downloading || download.status == .queued else { return }
         download.status = .paused
         await stop()
         await onStateChange(download)
     }
 
+    /// Stop and delete the partial file, status `cancelled`.
     func cancelAndDiscard() async {
-        if let fallback = await runningFallback() { return await fallback.cancelAndDiscard() }
         // Finished while the user reached for Cancel: the file is in place.
         guard download.status != .completed else { return }
         download.status = .cancelled
@@ -168,33 +166,31 @@ actor RustDownloadJob: HTTPDownloadJob {
         await onStateChange(download)
     }
 
+    /// Stop for app shutdown: keep the partial and persisted pieces. A running
+    /// download is recorded as `paused`; launch re-queues it if
+    /// `resumeOnLaunch` is on.
     func suspend() async {
-        if let fallback = await runningFallback() { return await fallback.suspend() }
         if download.status == .downloading { download.status = .paused }
         await stop()
         await onStateChange(download)
     }
 
+    /// Connection bonding was switched on or off, or its links changed.
     func updateBonding(_ settings: BondingSettings) async {
-        if settings != bonding { bondingChanged = true }
         bonding = settings
-        if let fallback = await runningFallback() { return await fallback.updateBonding(settings) }
         await refreshLinks()
     }
 
+    /// Live-adjust the number of connections.
     func adjustThreadCount(_ target: Int) async {
-        if let fallback = await runningFallback() { return await fallback.adjustThreadCount(target) }
         download.threadCount = max(1, min(Download.maxThreadCount, target))
         session?.send(.setConnections(download.threadCount))
         await onStateChange(download)
     }
 
-    func diagnosticsReport() async -> String {
-        if let fallback {
-            let note = run.fallback.map { "\nRust engine handed over: \($0.kind), \($0.detail)" } ?? ""
-            return await fallback.diagnosticsReport() + note
-        }
-        return DownloadDiagnostics.report(
+    /// Plain-text report for "Copy diagnostics".
+    func diagnosticsReport() -> String {
+        DownloadDiagnostics.report(
             for: download,
             activeWorkers: latest?.workers ?? 0,
             effectiveThreads: effectiveThreads,
@@ -205,20 +201,10 @@ actor RustDownloadJob: HTTPDownloadJob {
         )
     }
 
-    func engineRun() async -> EngineRun {
-        guard let fallback else { return run }
-        var theirs = await fallback.engineRun()
-        theirs.fallback = run.fallback
-        return theirs
-    }
+    func engineRun() -> EngineRun { run }
 
-    func currentRecord() async -> Download {
-        if let fallback { return await fallback.currentRecord() }
-        return download
-    }
-
-    func inspectionSnapshot() async -> DownloadInspection {
-        if let fallback { return await fallback.inspectionSnapshot() }
+    /// Live per-piece state for the inspector's segment map.
+    func inspectionSnapshot() -> DownloadInspection {
         let active = Set((latest?.pieces ?? []).filter { $0.active == true }.compactMap { chunkIDs[$0.id] })
         return DownloadInspection(
             id: download.id,
@@ -259,14 +245,6 @@ actor RustDownloadJob: HTTPDownloadJob {
         await runTask?.value
     }
 
-    /// The fallback once it has started, so a pause that arrives during the
-    /// handover can't reach it before its `start`.
-    private func runningFallback() async -> (any HTTPDownloadJob)? {
-        guard let fallback else { return nil }
-        await runTask?.value
-        return fallback
-    }
-
     private func runToEnd() async {
         repeat {
             restartRequested = false
@@ -282,7 +260,8 @@ actor RustDownloadJob: HTTPDownloadJob {
             guard !stopRequested else { return }
             session = try startSession(spec)
         } catch {
-            await finish(.fallBack(error))
+            // No session to try again with: a proxy that can't be worked out.
+            await finish(.fail(error))
             return
         }
         self.session = session
@@ -294,7 +273,7 @@ actor RustDownloadJob: HTTPDownloadJob {
         self.session = nil
         // The bridge always delivers a terminal event; without one the row
         // would read "Downloading" forever.
-        if !ended { await finish(.fallBack(Self.internalError("no terminal event"))) }
+        if !ended { await finish(.internalError(Self.internalError("no terminal event"))) }
     }
 
     private static func internalError(_ message: String) -> RustEngineError {
@@ -312,7 +291,9 @@ actor RustDownloadJob: HTTPDownloadJob {
             idleTimeoutMs: Int(idleTimeout * 1000)
         )
         // Connecting directly would go around the user's proxy.
-        guard let route = await resolveProxy(download.url) else { throw Self.internalError("a proxy the engine can't use") }
+        guard let route = await resolveProxy(download.url) else { 
+            throw RustEngineError(failure: .init(kind: .unsupported, message: "a proxy the engine can't use", httpStatus: nil, pieces: []))
+         }
         connectsDirectly = route.hops == [.direct]
         if !connectsDirectly { spec.proxies = route.hops.map(RustSpec.Proxy.init) }
         if route.perAddress { spec.proxyPerOrigin = true }
@@ -329,7 +310,7 @@ actor RustDownloadJob: HTTPDownloadJob {
         guard connectsDirectly, let linkProvider, bonding.enabled else { return [] }
         currentLinks = await linkProvider.usableLinks()
         for link in currentLinks { knownLinkNames[link.id] = (link.displayName, link.kind) }
-        return BondingPolicy.activeLinks(currentLinks, settings: bonding, excluded: [])
+        return BondingPolicy.activeLinks(currentLinks, settings: bonding)
             .map { RustLink(id: $0.id, default: $0.isDefaultRoute) }
     }
 
@@ -341,7 +322,7 @@ actor RustDownloadJob: HTTPDownloadJob {
         session?.send(.setLinks(links))
     }
 
-    /// The per-link breakdown, as `DownloadCoordinator` builds it.
+    /// The per-link breakdown.
     private func linkStats() async -> [LinkStat] {
         // The engine names the default route once it knows its interface.
         let reported = (latest?.links ?? []).filter { knownLinkNames[$0.id] != nil }
@@ -411,7 +392,7 @@ actor RustDownloadJob: HTTPDownloadJob {
             await onStateChange(download)
         case .stopped(let pieces):
             record(pieces)
-            await finish(ending ?? .fallBack(Self.internalError("stopped unasked")))
+            await finish(ending ?? .internalError(Self.internalError("stopped unasked")))
         case .failed(let failure):
             record(failure.pieces)
             Log.engine.error("Rust engine failed \(self.download.id, privacy: .public): \(failure.kind.rawValue, privacy: .public) \(failure.message)")
@@ -421,20 +402,19 @@ actor RustDownloadJob: HTTPDownloadJob {
 
     private func response(to failure: RustEvent.Failure) -> Ending {
         let error = RustEngineError(failure: failure)
-        // The engine asks the server about the file at every start; the Swift
-        // engine skips that on a resume. A server that is busy or out of reach
+        // The engine asks the server about the file at every start. A server that is busy or out of reach
         // for a moment must not fail a download that was already under way.
         if isTemporary(failure), download.totalBytes != nil, !download.chunks.isEmpty { return .stalled }
         switch failure.kind {
-        case .unsupported, .internal:
-            return .fallBack(error)
+        case .internal:
+            return .internalError(error)
         case .validatorChanged, .partialMismatch:
             // What is on disk is no use for this file: start over, once.
             return didRestart ? .fail(error) : .startOver
         case .disk:
             // Not the server's doing and nothing is lost: wait for the user.
             return .pause(DownloadFiles.runningOutOfSpace(download)?.errorDescription ?? error.errorDescription)
-        case .authRequired, .httpStatus, .wrongContentRange, .tlsCertificate, .truncated, .badURL, .network, .attemptsExhausted:
+        case .unsupported, .authRequired, .httpStatus, .wrongContentRange, .tlsCertificate, .truncated, .badURL, .network, .attemptsExhausted:
             return .fail(error)
         }
     }
@@ -442,9 +422,9 @@ actor RustDownloadJob: HTTPDownloadJob {
     private func isTemporary(_ failure: RustEvent.Failure) -> Bool {
         switch failure.kind {
         case .network: true
-        // A server error, or one of the 4xx that mean "try later". Unlike in
-        // the Swift engine's workers, any other 4xx here is the answer to a
-        // plain question about the file and won't change by waiting.
+        // A server error, or one of the 4xx that mean "try later". Any
+        // other 4xx is the answer to a plain question about the file and won't
+        // change by waiting.
         case .httpStatus: failure.httpStatus.map { $0 >= 500 || $0 == 408 || $0 == 429 } ?? false
         default: false
         }
@@ -515,7 +495,7 @@ actor RustDownloadJob: HTTPDownloadJob {
     private func apply(_ progress: RustEvent.Progress) async {
         latest = progress
         if progress.total == nil {
-            // As in the Swift engine: one piece without an end holds the count.
+            // One piece without an end holds the count.
             download.chunks = [Chunk(id: openChunkID, startByte: 0, endByte: -1, bytesWritten: progress.bytes)]
         } else {
             record(progress.pieces)
@@ -573,7 +553,7 @@ actor RustDownloadJob: HTTPDownloadJob {
         case .stalled:
             Log.engine.warning("Download \(self.download.id, privacy: .public) stalled; waiting to retry.")
             download.status = .paused
-            download.error = HTTPDownloadJobMessages.waitingToRetry
+            download.error = Self.waitingToRetry
             await onStalled?()
         case .fail(let error):
             download.status = .failed
@@ -585,37 +565,35 @@ actor RustDownloadJob: HTTPDownloadJob {
         case .startOver:
             Log.engine.warning("\(self.download.filename) changed on the server. Starting over.")
             didRestart = true
-            restartRequested = true
             try? FileManager.default.removeItem(at: download.partialFileURL)
             download.chunks = []
             download.totalBytes = nil
             download.etag = nil
             download.lastModified = nil
-            ending = nil
-            latest = nil
-            chunkIDs = [:]
-            linkMeters = [:]
+            startAgain()
             await speedMeter.reset()
             return
-        case .fallBack(let error):
-            guard let makeFallback else {
+        case .internalError(let error):
+            guard !didRetryInternalError else {
                 await finish(.fail(error))
                 return
             }
-            let reason = EngineRun.Fallback(
-                kind: EngineRun.failureKind(of: error),
-                detail: (error as? RustEngineError)?.failure.message ?? error.localizedDescription)
-            run.fallback = reason
-            Log.engine.warning("Download \(self.download.id, privacy: .public) falls back to the Swift engine: \(reason.kind, privacy: .public), \(reason.detail)")
-            let job = makeFallback(download)
-            fallback = job
-            await job.start()
-            // It was built with the settings this download started with.
-            if bondingChanged { await job.updateBonding(bonding) }
+            Log.engine.error("Download \(self.download.id, privacy: .public) had an engine error; trying once more.")
+            didRetryInternalError = true
+            startAgain()
             return
         }
         await publishSnapshot()
         await onStateChange(download)
+    }
+
+    /// Another session once this one is done, with what is recorded by then.
+    private func startAgain() {
+        restartRequested = true
+        ending = nil
+        latest = nil
+        chunkIDs = [:]
+        linkMeters = [:]
     }
 
     private func publishSnapshot() async {

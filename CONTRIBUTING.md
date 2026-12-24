@@ -76,7 +76,7 @@ architecture is documented in [`docs/architecture.md`](docs/architecture.md).
 - **The `Engine/` directory is high-stakes code.** Any change there **must** come
   with unit tests, and must respect the actor / `@Sendable` model. The engine is
   the heart of the app — bugs here corrupt downloads.
-- **Concurrency:** `DownloadEngine`, `DownloadCoordinator`, `FileWriter`,
+- **Concurrency:** `DownloadEngine`, `RustDownloadJob`,
   `SpeedMeter`, `DownloadStore`, and `HostCapStore` are **actors**. View models are
   `@MainActor @Observable`. Mutate engine state only through engine actor methods —
   never mutate a `Download` from the UI.
@@ -87,9 +87,10 @@ architecture is documented in [`docs/architecture.md`](docs/architecture.md).
   way.
 - **Logging:** use `Log.app/engine/ui/net` from `Supporting/Logger+MacGet.swift`
   (subsystem `com.macget`). Don't `print`.
-- **Networking:** use `URLSessionFactory.shared` everywhere — don't construct
-  ad-hoc `URLSession`s. For network-touching tests, inject a stub `session:`
-  (the engine types all accept one) rather than hitting the live network.
+- **Networking:** downloads run on the Rust engine in `engine/`. For anything else
+  use `URLSessionFactory`; don't construct ad-hoc `URLSession`s. Tests never hit
+  the live network: inject `startSession:` (see `ScriptedDownloads`) or a stub
+  `URLSession`.
 
 ## Tests
 
@@ -98,7 +99,7 @@ suite while iterating:
 
 ```bash
 xcodebuild test -project Macget.xcodeproj -scheme Macget -destination 'platform=macOS' \
-    -only-testing:MacgetTests/ChunkPlannerTests
+    -only-testing:MacgetTests/FilenameResolverTests
 ```
 
 ## Commit messages

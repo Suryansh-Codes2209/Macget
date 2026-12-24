@@ -3,7 +3,7 @@ import os
 
 /// The Rust download engine (`engine/`), linked in as a static library. Its C
 /// interface is `engine/macget-ffi/include/macget.h`, the bridging header.
-/// `EngineRouter` decides which downloads use it.
+/// `RustDownloadJob` drives it.
 enum RustEngine {
     static var version: String { String(cString: mg_version()) }
 

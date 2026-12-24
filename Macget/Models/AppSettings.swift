@@ -76,7 +76,7 @@ struct AppSettings: Codable, Equatable, Sendable {
 
     init(
         defaultDestination: URL = AppSettings.systemDownloadsFolder(),
-        defaultThreadCount: Int = 8,
+        defaultThreadCount: Int = Download.maxThreadCount,
         maxConcurrentDownloads: Int = 3,
         clipboardWatchEnabled: Bool = false,
         startDownloadsAutomatically: Bool = true,

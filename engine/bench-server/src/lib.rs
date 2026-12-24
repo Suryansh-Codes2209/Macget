@@ -694,3 +694,28 @@ async fn proxy_connection(mut client: tokio::net::TcpStream, cfg: ProxyConfig) -
     tokio::io::copy_bidirectional(&mut client, &mut server).await?;
     Ok(())
 }
+
+/// A new empty folder for a test, deleted with everything in it when the test
+/// program ends. (Downloads add up: these used to stay in the temporary folder.)
+pub fn test_dir(name: &str) -> std::path::PathBuf {
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    extern "C" fn clean_up() {
+        if let Some(root) = ROOT.get() {
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+    extern "C" {
+        fn atexit(f: extern "C" fn()) -> std::ffi::c_int;
+    }
+    let root = ROOT.get_or_init(|| {
+        // SAFETY: `clean_up` doesn't unwind, and std's file calls work in exit handlers.
+        unsafe { atexit(clean_up) };
+        std::env::temp_dir().join(format!("macget-tests-{}", std::process::id()))
+    });
+    let dir = root.join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}

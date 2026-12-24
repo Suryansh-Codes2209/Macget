@@ -19,9 +19,7 @@ async fn start(cfg: ServerConfig) -> (std::net::SocketAddr, Arc<std::sync::Mutex
 }
 
 fn partial(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("macget-redirect-test-{}-{}", std::process::id(), name));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = bench_server::test_dir(name);
     dir.join(".out.bin.macget-partial")
 }
 

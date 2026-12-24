@@ -55,8 +55,7 @@ fn version_is_the_crate_version() {
 fn a_download_runs_end_to_end_through_the_c_abi() {
     let addr = bench();
     let size = 8 * 1024 * 1024 + 1;
-    let dir = std::env::temp_dir().join(format!("macget-ffi-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = bench_server::test_dir("ffi");
     let partial = dir.join(".f.bin.macget-partial");
     let (h, rx, _keep) = start(&serde_json::json!({"url": format!("http://{addr}/gen/{size}.bin"), "connections": 4, "headers": [["Referer", "https://example.com/"]]}));
     assert_ne!(h, 0);

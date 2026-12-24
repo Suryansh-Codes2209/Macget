@@ -27,6 +27,10 @@ final class AppSettingsDecodeClampTests: XCTestCase {
         XCTAssertEqual(settings.maxConcurrentDownloads, 3)
     }
 
+    func test_newInstallsUseEveryConnection() {
+        XCTAssertEqual(AppSettings().defaultThreadCount, 16)
+    }
+
     func test_missingThreadKeysFallBackToDefaults() throws {
         let settings = try decode("{}")
         XCTAssertEqual(settings.defaultThreadCount, AppSettings().defaultThreadCount)

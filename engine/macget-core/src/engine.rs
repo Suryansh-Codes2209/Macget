@@ -163,6 +163,8 @@ struct Ctx {
     /// Default-link workers that got a good response head and are reading its
     /// body right now. The host's real connection allowance when it throttles.
     streaming: AtomicU64,
+    /// The most there have been at once: the host takes at least that many.
+    peak: AtomicU64,
     /// The same over every link.
     receiving: AtomicU64,
     /// Responses with a good head, ever. Drives the ramp.
@@ -336,7 +338,7 @@ enum Ev {
     /// An attempt on the default link failed having moved < 16 KiB.
     NoProgress,
     /// A worker on the default link got 429/503.
-    Throttled { id: u64 },
+    Throttled { id: u64, wait: Duration },
 }
 
 /// A piece's bytes, shared with the worker moving them. The coordinator can
@@ -982,7 +984,8 @@ async fn exchange(ctx: &Ctx, target: &Target, link: &LinkState, sender: &mut Sen
     ctx.receiving.fetch_add(1, Ordering::AcqRel);
     let _receiving = Streaming(&ctx.receiving);
     let _streaming = (!link.pinned).then(|| {
-        ctx.streaming.fetch_add(1, Ordering::AcqRel);
+        let now = ctx.streaming.fetch_add(1, Ordering::AcqRel) + 1;
+        ctx.peak.fetch_max(now, Ordering::AcqRel);
         Streaming(&ctx.streaming)
     });
     let limit = end + 1;
@@ -1119,13 +1122,14 @@ async fn worker(ctx: Arc<Ctx>, id: u64, slice: Arc<Slice>, reach: u64, link: Arc
             }
             Err(e @ (FetchErr::Retryable(_) | FetchErr::LostToo(_) | FetchErr::Again(_) | FetchErr::SignIn(_) | FetchErr::Throttled { .. })) => {
                 let mut floor = Duration::ZERO;
+                let refused = matches!(e, FetchErr::Throttled { .. });
                 match e {
                     FetchErr::Throttled { status, retry_after } => {
                         debug(format_args!("piece {id} attempt {attempt}: HTTP {status}, Retry-After {retry_after:?}"));
                         ctx.throttled.fetch_add(1, Ordering::Relaxed);
                         floor = retry_after.unwrap_or_default();
                         if !link.pinned {
-                            let _ = tx.send(Ev::Throttled { id });
+                            let _ = tx.send(Ev::Throttled { id, wait: floor });
                         }
                     }
                     FetchErr::Retryable(m) | FetchErr::LostToo(m) | FetchErr::Again(m) | FetchErr::SignIn(m) => {
@@ -1141,7 +1145,8 @@ async fn worker(ctx: Arc<Ctx>, id: u64, slice: Arc<Slice>, reach: u64, link: Arc
                     ctx.start_over(&slice);
                 }
                 // Only default-link workers feed demotion (pinned links say nothing about the host).
-                if !link.pinned && got < plan::PROGRESS_CUTOFF {
+                // A refusal has its own rule (`Coordinator::refused`).
+                if !link.pinned && !refused && got < plan::PROGRESS_CUTOFF {
                     let _ = tx.send(Ev::NoProgress);
                 }
                 if attempt >= ctx.max_attempts && link.pinned {
@@ -1169,7 +1174,7 @@ struct Caps {
     host: Option<usize>,
     /// Halved after rapid failures while bytes still flowed.
     demoted: Option<usize>,
-    /// The workers still receiving when the host answered 429/503.
+    /// What the host showed it takes when it answered 429/503.
     throttled: Option<usize>,
     /// No Range support: always one stream.
     single: bool,
@@ -1239,6 +1244,23 @@ struct Coordinator {
     splits: u64,
     /// Workers started so far.
     spawned: usize,
+    /// The host refused a request: start nothing before this.
+    quiet_until: Option<Instant>,
+    /// `Ctx::peak` at the last refusal.
+    refused_peak: usize,
+    /// Tries for more workers in a row that brought none.
+    fruitless: u32,
+    /// Another try is due.
+    try_more: bool,
+    /// Refusals in a row, with no answer in between.
+    strikes: u32,
+    /// The worker started last after a refusal, and `heads_ok` at the time:
+    /// the next one waits for its answer.
+    asking: Option<(u64, u64)>,
+    /// The least time between requests while something is coming in: the
+    /// host's wait after a refusal, halved with every request it accepts.
+    pace: Duration,
+    asked_at: Instant,
 }
 
 impl LinkSlot {
@@ -1246,6 +1268,12 @@ impl LinkSlot {
         LinkSlot { id: id.into(), state, status: LinkStatus::Active, strikes: VecDeque::new(), moved: false }
     }
 }
+
+/// Tries for one more worker before the host's limit counts as learned.
+const MAX_FRUITLESS: u32 = 3;
+/// The wait after a refusal that names none.
+const MIN_QUIET: Duration = Duration::from_secs(1);
+const MAX_PACE: Duration = Duration::from_secs(10);
 
 const MAX_CHUNK_ATTEMPTS_FACTOR: u32 = 5; // maxChunkAttempts = maxAttemptsPerChunk × 5
 
@@ -1267,6 +1295,98 @@ impl Coordinator {
             return true;
         }
         false
+    }
+
+    /// Extra links have their own share of the budget, and what they can take
+    /// has nothing to do with the default link's refusals.
+    fn default_only(&self) -> bool {
+        !self.bonded && self.offered.iter().all(|&i| !self.links[i].state.pinned)
+    }
+
+    /// The host answered a worker on the default link with 429/503. It limits
+    /// either connections or how often we may ask. Streams it served at once
+    /// are proof for the first, so the cap never falls below their number;
+    /// for the second, nothing new is asked until the wait is over, while
+    /// those running take over what they can.
+    async fn refused(&mut self, id: u64, wait: Duration, events: &mpsc::UnboundedSender<Event>) {
+        if let Some(r) = self.inflight.get_mut(&id) {
+            r.refused = true;
+        }
+        let peak = self.ctx.peak.load(Ordering::Acquire) as usize;
+        // With extra links only the default route's share is too big, and
+        // splitting the smaller budget again shrinks it: this converges over
+        // a few answers.
+        let own_cap = peak.max(1);
+        let new_cap = own_cap + self.pinned_inflight();
+        let lowered = new_cap < self.cap;
+        if lowered {
+            debug(format_args!("throttled: cap {} -> {new_cap}", self.cap));
+        }
+        self.caps.throttled = Some(new_cap);
+        self.cap = self.caps.effective();
+        if !self.default_only() {
+            if lowered {
+                let _ = events.send(Event::CapLearned { cap: self.cap.min(own_cap), reason: CapReason::Throttled });
+            }
+        } else {
+            let now = Instant::now();
+            self.pace = wait.clamp(MIN_QUIET, MAX_PACE);
+            // Several workers refused at once are one try.
+            if self.quiet_until.is_none() {
+                if peak > self.refused_peak {
+                    self.fruitless = 0;
+                } else if self.ctx.streaming.load(Ordering::Acquire) as usize >= peak {
+                    self.fruitless += 1; // else it was no try for more
+                }
+                self.refused_peak = peak;
+                self.strikes += 1;
+                self.try_more = self.fruitless < MAX_FRUITLESS;
+                if self.fruitless == MAX_FRUITLESS {
+                    debug(format_args!("throttled: the host takes {own_cap}"));
+                    let _ = events.send(Event::CapLearned { cap: self.cap.min(own_cap), reason: CapReason::Throttled });
+                }
+            }
+            // Some hosts block a client that goes on asking.
+            let until = now + wait.max(MIN_QUIET) * (1 << self.strikes.saturating_sub(1).min(3));
+            self.quiet_until = Some(self.quiet_until.map_or(until, |q| q.max(until)));
+            // It would only sleep, and a running one may take its piece. With
+            // nothing running, one stays to ask again.
+            let another = self.inflight.iter().any(|(i, r)| *i != id && r.refused);
+            if another || self.ctx.streaming.load(Ordering::Acquire) > 0 {
+                self.cancel(id).await;
+            }
+        }
+        self.cancel_excess().await;
+        let merged = self.coalesce_unstarted();
+        if merged > 0 {
+            debug(format_args!("throttled: merged {merged} unstarted pieces, {} left", self.pieces.len()));
+        }
+    }
+
+    /// Once the wait after a refusal is over: tries one more worker, and twice
+    /// as many as soon as the host takes them. True if there may be work to
+    /// start.
+    fn ask_again(&mut self) -> bool {
+        if self.quiet_until.is_some_and(|t| Instant::now() < t) {
+            return false;
+        }
+        // First of all, whatever else holds: nothing starts until this ends.
+        let over = self.quiet_until.take().is_some();
+        let Some(cap) = self.caps.throttled.filter(|_| self.default_only()) else { return over };
+        let streaming = self.ctx.streaming.load(Ordering::Acquire) as usize;
+        // Only once those it had are back.
+        let more = if self.try_more && streaming >= cap {
+            self.try_more = false;
+            cap + 1
+        } else if streaming >= cap && streaming > self.refused_peak {
+            cap * 2
+        } else {
+            return over;
+        };
+        self.caps.throttled = Some(more.min(plan::MAX_THREADS));
+        self.cap = self.caps.effective();
+        debug(format_args!("throttled: trying {} workers", self.cap));
+        true
     }
 
     fn spans(&self) -> Vec<Span> {
@@ -1550,6 +1670,8 @@ impl Coordinator {
         let state = self.links[link].state.clone();
         self.bonded |= state.pinned;
         let handle = tokio::spawn(worker(self.ctx.clone(), p.id, p.slice.clone(), reach, state, self.tx.clone()));
+        // Also what the request covers if a split takes some of it away.
+        let reach = reach.max(p.slice.end());
         self.inflight.insert(id, Running { handle, link, reach, refused: false });
     }
 
@@ -1567,7 +1689,25 @@ impl Coordinator {
     /// Fills free slots: steal the next outstanding piece, else split the
     /// largest in-flight one, until the cap is reached or nothing is left.
     async fn fill_idle_slots(&mut self) {
+        if self.quiet_until.is_some() {
+            return; // `ask_again` ends it
+        }
         loop {
+            if self.caps.throttled.is_some() && self.default_only() {
+                let ok = self.ctx.heads_ok.load(Ordering::Acquire);
+                match self.asking {
+                    Some((id, before)) if ok == before && self.inflight.contains_key(&id) => return,
+                    Some((_, before)) if ok > before => {
+                        self.strikes = 0;
+                        self.pace /= 2;
+                    }
+                    _ => {}
+                }
+                self.asking = None;
+                if self.ctx.streaming.load(Ordering::Acquire) > 0 && self.asked_at.elapsed() < self.pace {
+                    return; // the next tick looks again
+                }
+            }
             let spans = self.spans();
             let inflight = &self.inflight;
             let action = plan::next_action(
@@ -1580,7 +1720,11 @@ impl Coordinator {
             );
             match action {
                 plan::SlotAction::None => return,
-                plan::SlotAction::Spawn(id) => self.spawn(id),
+                plan::SlotAction::Spawn(id) => {
+                    self.asking = Some((id, self.ctx.heads_ok.load(Ordering::Acquire)));
+                    self.asked_at = Instant::now();
+                    self.spawn(id)
+                }
                 plan::SlotAction::Split(id) => {
                     // `applySplit`. The worker keeps its request and stops at
                     // the new end, unless a new connection may do better:
@@ -1610,6 +1754,8 @@ impl Coordinator {
                         self.pieces[idx].attempts = 0;
                         self.spawn(id);
                     }
+                    self.asking = Some((new_id, self.ctx.heads_ok.load(Ordering::Acquire)));
+                    self.asked_at = Instant::now();
                     self.spawn(new_id);
                 }
             }
@@ -1925,6 +2071,7 @@ pub(crate) async fn run(spec: Spec, answers: Arc<Answers>, cmds: &mut mpsc::Unbo
         retries: AtomicU64::new(0),
         throttled: AtomicU64::new(0),
         streaming: AtomicU64::new(0),
+        peak: AtomicU64::new(0),
         receiving: AtomicU64::new(0),
         heads_ok: AtomicU64::new(0),
     });
@@ -1949,6 +2096,14 @@ pub(crate) async fn run(spec: Spec, answers: Arc<Answers>, cmds: &mut mpsc::Unbo
         cap,
         ramp: if spec.ramp { 2 } else { plan::MAX_THREADS },
         ramp_mark: 0,
+        quiet_until: None,
+        refused_peak: 0,
+        fruitless: 0,
+        try_more: false,
+        strikes: 0,
+        asking: None,
+        pace: Duration::ZERO,
+        asked_at: Instant::now(),
         next_id,
         splits: 0,
         spawned: 0,
@@ -2002,7 +2157,7 @@ pub(crate) async fn run(spec: Spec, answers: Arc<Answers>, cmds: &mut mpsc::Unbo
                 let spans = co.spans();
                 let next = spans.iter().find(|s| !s.is_complete() && !co.inflight.contains_key(&s.id)).map(|s| s.id);
                 match next {
-                    Some(id) if co.inflight.len() < co.limit() => co.spawn(id),
+                    Some(id) if co.inflight.len() < co.limit() && co.quiet_until.is_none() => co.spawn(id),
                     // Held back by the ramp: keep ticking until it opens up.
                     Some(_) if co.inflight.len() < co.cap => {}
                     _ => staggering = false,
@@ -2088,31 +2243,9 @@ pub(crate) async fn run(spec: Spec, answers: Arc<Answers>, cmds: &mut mpsc::Unbo
                             co.cancel_excess().await;
                         }
                     }
-                    Ev::Throttled { id } => {
-                        if let Some(r) = co.inflight.get_mut(&id) {
-                            r.refused = true;
-                        }
-                        // The host limits connections per client. Keep only as
-                        // many workers as are actually receiving data (the
-                        // app remembers the cap across downloads).
-                        // Never raised again within this download.
-                        let active = ctx.streaming.load(Ordering::Acquire) as usize;
-                        // With extra links only the default route's share is
-                        // too big, and splitting the smaller budget again
-                        // shrinks it: this converges over a few answers.
-                        let own_cap = active.max(1);
-                        let new_cap = own_cap + co.pinned_inflight();
-                        if new_cap < co.cap {
-                            debug(format_args!("throttled: cap {} -> {new_cap} ({active} workers receiving)", co.cap));
-                            co.caps.throttled = Some(new_cap);
-                            co.cap = co.caps.effective();
-                            let _ = events.send(Event::CapLearned { cap: co.cap.min(own_cap), reason: CapReason::Throttled });
-                            co.cancel_excess().await;
-                        }
-                        let merged = co.coalesce_unstarted();
-                        if merged > 0 {
-                            debug(format_args!("throttled: merged {merged} unstarted pieces, {} left", co.pieces.len()));
-                        }
+                    Ev::Throttled { id, wait } => {
+                        staggering = false;
+                        co.refused(id, wait, &events).await;
                     }
                 }
             }
@@ -2122,6 +2255,10 @@ pub(crate) async fn run(spec: Spec, answers: Arc<Answers>, cmds: &mut mpsc::Unbo
                 samples.push_back((now, co.default_bytes()));
                 ticks += 1;
                 if !staggering && co.grow_ramp(ctx.heads_ok.load(Ordering::Acquire), ctx.receiving.load(Ordering::Acquire)) {
+                    co.fill_idle_slots().await;
+                }
+                // One worker at a time from here on, so every tick may start one.
+                if co.ask_again() || co.caps.throttled.is_some() {
                     co.fill_idle_slots().await;
                 }
                 if ticks % 20 == 0 {

@@ -46,9 +46,7 @@ fn spec(addr: std::net::SocketAddr, path: &str, links: Vec<LinkRef>) -> Spec {
 }
 
 fn partial(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("macget-links-test-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = bench_server::test_dir(name);
     dir.join(".out.bin.macget-partial")
 }
 

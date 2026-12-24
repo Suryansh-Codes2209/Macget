@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use macget_core::net::HttpMode;
-use macget_core::session::{CapReason, Credential, Event, FailureKind, Headers, LimitedBy, LinkRef, LinkStatus, PieceState, Proxy, ProxyKind, Resume, Spec};
+use macget_core::session::{CapReason, Credential, Event, FailureKind, Headers, LimitedBy, LinkRef, LinkStatus, Login, PieceState, Proxy, ProxyKind, Resume, Spec};
 use serde_json::{json, Map, Value};
 
 /// A command for a running session.
@@ -53,8 +53,8 @@ fn links_from_json(v: &Value) -> Result<Vec<LinkRef>, String> {
     v.as_array().ok_or("`links` must be an array")?.iter().map(link).collect()
 }
 
-/// `[{kind: "direct"} | {kind?: "http"|"socks5", host, port}]`, in the order to
-/// try them. `None` is a direct connection.
+/// `[{kind: "direct"} | {kind?: "http"|"socks5", host, port, credential?: {user,
+/// password}}]`, in the order to try them. `None` is a direct connection.
 fn proxies_from_json(v: &Value) -> Result<Vec<Option<Proxy>>, String> {
     let proxy = |v: &Value| {
         let p = v.as_object().ok_or("a proxy must be an object")?;
@@ -69,9 +69,20 @@ fn proxies_from_json(v: &Value) -> Result<Vec<Option<Proxy>>, String> {
             kind,
             host: str_field(p, "host")?.filter(|h| !h.is_empty()).ok_or("proxy `host` is required")?,
             port: port.ok_or("proxy `port` must be 1 to 65535")?,
+            login: credential_field(p)?.map(Login::new),
         }))
     };
     v.as_array().ok_or("`proxies` must be an array")?.iter().map(proxy).collect()
+}
+
+/// `credential?: {user, password}`.
+fn credential_field(o: &Map<String, Value>) -> Result<Option<Credential>, String> {
+    let Some(c) = o.get("credential").filter(|c| !c.is_null()) else { return Ok(None) };
+    let c = c.as_object().ok_or("`credential` must be an object")?;
+    Ok(Some(Credential {
+        user: str_field(c, "user")?.ok_or("`credential.user` is required")?,
+        password: str_field(c, "password")?.unwrap_or_default(),
+    }))
 }
 
 fn ms_field(o: &Map<String, Value>, k: &str) -> Result<Option<Duration>, String> {
@@ -81,7 +92,7 @@ fn ms_field(o: &Map<String, Value>, k: &str) -> Result<Option<Duration>, String>
 /// The start spec:
 /// `{url, connections?, max_attempts?, user_agent?, headers?: [[name, value]],
 ///   credential?: {user, password}, links?: [{id, default?}],
-///   proxies?: [{kind: "direct"} | {kind?: "http"|"socks5", host, port}], proxy_per_origin?: bool, http?: "auto"|"1.1",
+///   proxies?: [{kind: "direct"} | {kind?: "http"|"socks5", host, port, credential?}], proxy_per_origin?: bool, http?: "auto"|"1.1",
 ///   stall_timeout_ms?, header_timeout_ms?, idle_timeout_ms?}`.
 pub fn spec_from_json(v: &Value) -> Result<Spec, String> {
     let o = v.as_object().ok_or("the spec must be an object")?;
@@ -107,13 +118,7 @@ pub fn spec_from_json(v: &Value) -> Result<Spec, String> {
         }
         s.headers = Headers(list);
     }
-    if let Some(c) = o.get("credential").filter(|c| !c.is_null()) {
-        let c = c.as_object().ok_or("`credential` must be an object")?;
-        s.credential = Some(Credential {
-            user: str_field(c, "user")?.ok_or("`credential.user` is required")?,
-            password: str_field(c, "password")?.unwrap_or_default(),
-        });
-    }
+    s.credential = credential_field(o)?;
     if let Some(l) = o.get("links").filter(|l| !l.is_null()) {
         s.links = links_from_json(l)?;
     }
@@ -245,8 +250,9 @@ pub fn event_to_json(e: &Event) -> Value {
             },
         }),
         Event::Stopped { pieces } => json!({"type": "stopped", "pieces": pieces_json(pieces)}),
-        Event::Failed { kind, message, http_status, pieces } => json!({
-            "type": "failed", "kind": failure_kind_name(*kind), "message": message, "http_status": http_status, "pieces": pieces_json(pieces),
+        Event::Failed { kind, message, http_status, proxy, pieces } => json!({
+            "type": "failed", "kind": failure_kind_name(*kind), "message": message, "http_status": http_status,
+            "proxy": proxy.as_ref().map(|(host, port)| json!({"host": host, "port": port})), "pieces": pieces_json(pieces),
         }),
     }
 }

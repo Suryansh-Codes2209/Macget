@@ -111,7 +111,7 @@ final class RustDownloadJobTests: XCTestCase {
             makeFallback: fallback.map { job in { job.received($0); return job } },
             onStateChange: { [log] in await log.state($0) },
             onSnapshot: { [log] in await log.snapshot($0) },
-            onAuthRequired: { [log] in await log.ask("auth") },
+            onAuthRequired: { [log] in await log.ask($0.key) },
             onStalled: { [log] in await log.ask("stalled") }
         )
     }
@@ -387,7 +387,40 @@ final class RustDownloadJobTests: XCTestCase {
         let failed = try await state(.failed)
         XCTAssertEqual(failed.error, "This download requires a username and password.")
         let asked = await log.asked
-        XCTAssertEqual(asked, ["auth"])
+        XCTAssertEqual(asked, ["example.com"])
+    }
+
+    func test_aProxyThatWantsAPasswordAsksForTheProxys() async throws {
+        let session = ScriptedSession()
+        let job = job(download(), session)
+        await job.start()
+        session.emit(.failed(.init(kind: .authRequired, message: "HTTP 407", httpStatus: 407, proxy: .init(host: "proxy.local", port: 8080), pieces: [])))
+        let failed = try await state(.failed)
+        XCTAssertEqual(failed.error, "Proxy authentication required.")
+        let asked = await log.asked
+        XCTAssertEqual(asked, ["proxy://proxy.local:8080"])
+    }
+
+    /// In the spec and in the answer about a redirect's server.
+    func test_storedProxyPasswordsGoWithTheProxy() async throws {
+        let host = "\(UUID().uuidString.lowercased()).local"
+        CredentialStore.shared.saveSession(host: SignIn.proxy(host: host, port: 1).key, user: "me", password: "SECRET")
+        let route = ProxyRoute(hops: [.http(host: host, port: 1), .socks(host: host, port: 1), .http(host: host, port: 2)], perAddress: true)
+        let session = ScriptedSession()
+        let job = job(download(), session, proxy: route, routes: ["https://cdn.test:443": route])
+        await job.start()
+        try await eventually("a session") { session.spec != nil }
+        let me = RustSpec.Credential(user: "me", password: "SECRET")
+        let expected: [RustSpec.Proxy] = [.init(host: host, port: 1, credential: me), .init(kind: .socks5, host: host, port: 1, credential: me), .init(host: host, port: 2)]
+        XCTAssertEqual(session.spec?.proxies, expected)
+        XCTAssertNil(session.spec?.credential)
+        session.emit(.routeNeeded(origin: "https://cdn.test:443"))
+        let answer = RustCommand.setRoute(origin: "https://cdn.test:443", proxies: expected)
+        try await eventually("an answer") { session.commands == [answer] }
+        var dumped = ""
+        dump(answer, to: &dumped)
+        for text in ["\(answer)", String(reflecting: answer), dumped] { XCTAssertFalse(text.contains("SECRET"), text) }
+        await job.pause()
     }
 
     // MARK: Falling back to Swift

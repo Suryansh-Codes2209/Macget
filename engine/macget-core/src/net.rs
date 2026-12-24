@@ -18,10 +18,14 @@ use bytes::Bytes;
 use http_body_util::Empty;
 use hyper::body::Incoming;
 use hyper::client::conn::{http1, http2};
+use hyper::header::HeaderValue;
 use hyper::{Request, Response, Uri};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpSocket;
+
+pub use crate::auth::Login;
+use crate::auth::{self, Verdict};
 
 /// Which HTTP versions to offer in ALPN.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +131,25 @@ pub struct Proxy {
     pub kind: ProxyKind,
     pub host: String,
     pub port: u16,
+    pub login: Option<Login>,
+}
+
+impl Proxy {
+    /// What a 407 means: `Ok` to ask again, now signed. `sent`: the request's
+    /// `Proxy-Authorization`. `offers`: the `Proxy-Authenticate` values.
+    pub fn on_refused<'a>(&self, sent: Option<&HeaderValue>, offers: impl IntoIterator<Item = &'a str>) -> Result<(), ProxyRefused> {
+        let why = match &self.login {
+            Some(login) => match login.on_refused(sent, offers) {
+                Verdict::Retry => return Ok(()),
+                Verdict::Refused => Refusal::Password,
+                Verdict::Unsupported => Refusal::Scheme,
+            },
+            None if auth::is_supported(offers) => Refusal::Password,
+            // Asking for a password wouldn't help.
+            None => Refusal::Scheme,
+        };
+        Err(ProxyRefused { host: self.host.clone(), port: self.port, why })
+    }
 }
 
 /// How to reach a download's servers.
@@ -165,17 +188,32 @@ impl std::fmt::Display for ProxyNotUnderstood {
 
 impl std::error::Error for ProxyNotUnderstood {}
 
-/// The proxy wants a password, which the engine doesn't have.
+/// The proxy won't let us through without signing in.
 #[derive(Debug)]
-pub struct ProxyAuthRequired;
+pub struct ProxyRefused {
+    pub host: String,
+    pub port: u16,
+    pub why: Refusal,
+}
 
-impl std::fmt::Display for ProxyAuthRequired {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// It wants a password, and we have none or the wrong one.
+    Password,
+    /// It wants one in a way the engine doesn't do, such as NTLM.
+    Scheme,
+}
+
+impl std::fmt::Display for ProxyRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the proxy asks for a password")
+        f.write_str(match self.why {
+            Refusal::Password => "the proxy asks for a password",
+            Refusal::Scheme => "the proxy asks for a password in a way other than Basic or Digest",
+        })
     }
 }
 
-impl std::error::Error for ProxyAuthRequired {}
+impl std::error::Error for ProxyRefused {}
 
 #[derive(Debug, Clone)]
 pub struct Target {
@@ -209,6 +247,12 @@ impl Target {
     /// (Not inside a tunnel: https, or anything through SOCKS.)
     pub fn needs_absolute_form(&self) -> bool {
         self.proxy.as_ref().is_some_and(|p| p.kind == ProxyKind::Http) && !self.tls
+    }
+
+    /// `Proxy-Authorization` for a request the proxy reads.
+    pub fn proxy_authorization(&self, method: &str) -> Option<HeaderValue> {
+        // Browsers sign the path only, although the request line has the whole URL.
+        self.proxy.as_ref().filter(|_| self.needs_absolute_form())?.login.as_ref()?.sign(method, &self.path_and_query())
     }
 
     /// `Host` header value.
@@ -301,6 +345,10 @@ pub enum Conn {
     H2(http2::SendRequest<Empty<Bytes>>),
 }
 
+/// How often in a row one request is signed again. A right password can take a
+/// few: a nonce may run out while others use it too.
+pub const MAX_SIGN_INS: usize = 4;
+
 /// How long one address gets before the next one is tried alongside it.
 pub const ADDRESS_STAGGER: std::time::Duration = std::time::Duration::from_millis(250);
 
@@ -335,13 +383,20 @@ pub async fn connect_any(addrs: &[SocketAddr], link: &Link) -> anyhow::Result<to
     }
 }
 
-/// Asks an HTTP proxy on `tcp` for a tunnel to `target`. Sends nothing about the
-/// download but the server's name and port.
-async fn open_tunnel(tcp: &mut tokio::net::TcpStream, target: &Target) -> anyhow::Result<()> {
+/// Asks an HTTP `proxy` on `tcp` for a tunnel to `target`. Sends nothing about
+/// the download but the server's name and port. `false`: ask again, on a new
+/// connection.
+async fn open_tunnel(tcp: &mut tokio::net::TcpStream, proxy: &Proxy, target: &Target) -> anyhow::Result<bool> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let host = if target.host.contains(':') { format!("[{}]", target.host) } else { target.host.clone() };
     let to = format!("{host}:{}", target.port);
-    tcp.write_all(format!("CONNECT {to} HTTP/1.1\r\nHost: {to}\r\n\r\n").as_bytes()).await?;
+    let auth = proxy.login.as_ref().and_then(|l| l.sign("CONNECT", &to));
+    let mut ask = format!("CONNECT {to} HTTP/1.1\r\nHost: {to}\r\n").into_bytes();
+    if let Some(a) = &auth {
+        ask.extend([b"Proxy-Authorization: ", a.as_bytes(), b"\r\n"].concat());
+    }
+    ask.extend(b"\r\n");
+    tcp.write_all(&ask).await?;
     // One byte at a time: whatever follows the head belongs to the tunnel.
     let mut head = Vec::with_capacity(256);
     while !head.ends_with(b"\r\n\r\n") {
@@ -350,11 +405,16 @@ async fn open_tunnel(tcp: &mut tokio::net::TcpStream, target: &Target) -> anyhow
         }
         head.push(tcp.read_u8().await.context("proxy: closed before answering CONNECT")?);
     }
-    let line = String::from_utf8_lossy(&head);
-    let status = line.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok());
+    let head = String::from_utf8_lossy(&head);
+    let status = head.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok());
     match status {
-        Some(200..=299) => Ok(()),
-        Some(407) => Err(ProxyAuthRequired.into()),
+        Some(200..=299) => Ok(true),
+        Some(407) => {
+            let fields = head.lines().skip(1).filter_map(|l| l.split_once(':'));
+            let offers = fields.filter(|(name, _)| name.eq_ignore_ascii_case("proxy-authenticate")).map(|(_, v)| v);
+            proxy.on_refused(auth.as_ref(), offers)?;
+            Ok(false)
+        }
         Some(st) => bail!("proxy: CONNECT answered {st}"),
         None => bail!("proxy: unreadable answer to CONNECT"),
     }
@@ -362,15 +422,20 @@ async fn open_tunnel(tcp: &mut tokio::net::TcpStream, target: &Target) -> anyhow
 
 /// Asks a SOCKS 5 proxy on `tcp` for a tunnel to `target`. The proxy looks the
 /// name up.
-async fn open_socks5(tcp: &mut tokio::net::TcpStream, target: &Target) -> anyhow::Result<()> {
+async fn open_socks5(tcp: &mut tokio::net::TcpStream, proxy: &Proxy, target: &Target) -> anyhow::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    // Version 5, one way to sign in: none.
-    tcp.write_all(&[5, 1, 0]).await?;
+    // Version 5, and the ways to sign in: none, or a password if there is one.
+    // Offering one we don't have would make some proxies insist on it.
+    tcp.write_all(if proxy.login.is_some() { &[5, 2, 0, 2] } else { &[5, 1, 0] }).await?;
     let mut chosen = [0u8; 2];
     tcp.read_exact(&mut chosen).await.context("proxy: closed during the SOCKS greeting")?;
     match chosen {
         [5, 0] => {}
-        [5, _] => return Err(ProxyAuthRequired.into()),
+        [5, 2] if proxy.login.is_some() => socks5_sign_in(tcp, proxy).await?,
+        [5, _] => {
+            let why = if proxy.login.is_some() { Refusal::Scheme } else { Refusal::Password };
+            return Err(ProxyRefused { host: proxy.host.clone(), port: proxy.port, why }.into());
+        }
         _ => return Err(ProxyNotUnderstood.into()),
     }
     let mut ask = vec![5, 1, 0]; // connect
@@ -419,12 +484,41 @@ async fn open_socks5(tcp: &mut tokio::net::TcpStream, target: &Target) -> anyhow
     Ok(())
 }
 
+/// User name and password for a SOCKS 5 proxy that chose them (RFC 1929).
+async fn socks5_sign_in(tcp: &mut tokio::net::TcpStream, proxy: &Proxy) -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let refused = || ProxyRefused { host: proxy.host.clone(), port: proxy.port, why: Refusal::Password };
+    let Some(credential) = proxy.login.as_ref().map(Login::credential) else { return Err(refused().into()) };
+    let mut ask = vec![1];
+    for part in [&credential.user, &credential.password] {
+        // Longer than the protocol can carry, so it can't be right.
+        ask.push(u8::try_from(part.len()).map_err(|_| refused())?);
+        ask.extend(part.as_bytes());
+    }
+    tcp.write_all(&ask).await?;
+    let mut answer = [0u8; 2];
+    tcp.read_exact(&mut answer).await.context("proxy: closed during the SOCKS sign-in")?;
+    if answer[1] != 0 {
+        return Err(refused().into());
+    }
+    Ok(())
+}
+
 /// Opens a connection over `link` (HTTP/2 when ALPN says so) and spawns its driver task.
 pub async fn connect(target: &Target, addrs: &[SocketAddr], link: &Link, mode: HttpMode) -> anyhow::Result<Conn> {
     let mut tcp = connect_any(addrs, link).await.context(NotReached)?;
-    match target.proxy.as_ref().map(|p| p.kind) {
-        Some(ProxyKind::Socks5) => open_socks5(&mut tcp, target).await?,
-        Some(ProxyKind::Http) if target.tls => open_tunnel(&mut tcp, target).await?,
+    match &target.proxy {
+        Some(p) if p.kind == ProxyKind::Socks5 => open_socks5(&mut tcp, p, target).await?,
+        Some(p) if target.tls => {
+            let mut tries = 0;
+            while !open_tunnel(&mut tcp, p, target).await? {
+                tries += 1;
+                if tries > MAX_SIGN_INS {
+                    bail!("proxy: still asks for a password after {tries} tries");
+                }
+                tcp = connect_any(addrs, link).await.context(NotReached)?;
+            }
+        }
         _ => {}
     }
     if !target.tls {

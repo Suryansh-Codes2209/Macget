@@ -1,31 +1,50 @@
 import Foundation
 import Observation
 
-/// Drives the username/password sheet shown when a download needs HTTP auth.
+/// Drives the username/password sheet shown when a server or proxy wants one.
 /// `AppEnvironment` wires `onSubmit` to store the credential and resume.
 @MainActor
 @Observable
 final class AuthPromptModel {
     struct Request: Equatable {
-        let downloadID: UUID
-        let host: String
+        /// Everything that waits for this password.
+        var downloadIDs: [UUID]
+        let signIn: SignIn
         let suggestedUser: String
+
+        var host: String {
+            switch signIn {
+            case .server(let host): host
+            case .proxy(let host, let port): "\(host):\(port)"
+            }
+        }
+
+        var title: String {
+            switch signIn {
+            case .server: "Sign in"
+            case .proxy: "Sign in to your proxy"
+            }
+        }
     }
 
     var request: Request?
     var isPresented: Bool { request != nil }
 
     /// Called with the entered credentials and whether to persist them.
-    var onSubmit: ((_ user: String, _ password: String, _ remember: Bool) -> Void)?
+    var onSubmit: ((_ request: Request, _ user: String, _ password: String, _ remember: Bool) -> Void)?
 
-    func present(downloadID: UUID, host: String, suggestedUser: String) {
-        // One prompt at a time; ignore additional requests while one is open.
-        guard request == nil else { return }
-        request = Request(downloadID: downloadID, host: host, suggestedUser: suggestedUser)
+    func present(downloadID: UUID, signIn: SignIn, suggestedUser: String) {
+        // One prompt at a time. Downloads that wait for the same password join
+        // it (a proxy stops them all at once); others are ignored.
+        if let open = request {
+            if open.signIn == signIn, !open.downloadIDs.contains(downloadID) { request?.downloadIDs.append(downloadID) }
+            return
+        }
+        request = Request(downloadIDs: [downloadID], signIn: signIn, suggestedUser: suggestedUser)
     }
 
     func submit(user: String, password: String, remember: Bool) {
-        onSubmit?(user, password, remember)
+        if let request { onSubmit?(request, user, password, remember) }
         reset()
     }
 

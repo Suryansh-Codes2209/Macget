@@ -6,4 +6,5 @@
 {"type":"stalled"}
 {"bytes":1000,"stats":{"bonded":false,"final_workers":4,"link_bytes":[{"bytes":1000,"link":"default"}],"pieces_final":3,"pieces_planned":2,"protocol":"h2","retries":0,"splits":1,"supports_range":true,"throttled":0},"type":"done"}
 {"pieces":[{"active":false,"end":999,"id":1,"start":0,"written":10}],"type":"stopped"}
-{"http_status":200,"kind":"validator_changed","message":"the file changed","pieces":[],"type":"failed"}
+{"http_status":200,"kind":"validator_changed","message":"the file changed","pieces":[],"proxy":null,"type":"failed"}
+{"http_status":407,"kind":"auth_required","message":"the proxy asks for a password","pieces":[],"proxy":{"host":"proxy.local","port":8080},"type":"failed"}

@@ -9,6 +9,8 @@ struct RustEngineError: Error, LocalizedError {
 
     var errorDescription: String? {
         switch failure.kind {
+        case .authRequired where failure.proxy != nil:
+            return ChunkError.authRequired(code: 407).errorDescription
         case .authRequired:
             return RangeProbeError.authRequired(failure.httpStatus ?? 401).errorDescription
         case .httpStatus where failure.httpStatus == 200:
@@ -66,7 +68,7 @@ actor RustDownloadJob: HTTPDownloadJob {
     private let makeFallback: MakeFallback?
     private let onStateChange: @Sendable (Download) async -> Void
     private let onSnapshot: @Sendable (DownloadSnapshot) async -> Void
-    private let onAuthRequired: (@Sendable () async -> Void)?
+    private let onAuthRequired: (@Sendable (SignIn) async -> Void)?
     private let onStalled: (@Sendable () async -> Void)?
 
     private var runTask: Task<Void, Never>?
@@ -122,7 +124,7 @@ actor RustDownloadJob: HTTPDownloadJob {
         makeFallback: MakeFallback? = nil,
         onStateChange: @escaping @Sendable (Download) async -> Void,
         onSnapshot: @escaping @Sendable (DownloadSnapshot) async -> Void,
-        onAuthRequired: (@Sendable () async -> Void)? = nil,
+        onAuthRequired: (@Sendable (SignIn) async -> Void)? = nil,
         onStalled: (@Sendable () async -> Void)? = nil
     ) {
         self.download = download
@@ -300,14 +302,13 @@ actor RustDownloadJob: HTTPDownloadJob {
     }
 
     private func makeSpec() async throws -> RustSpec {
-        let credential = download.url.host.flatMap { CredentialStore.shared.credential(forHost: $0) }
         var spec = RustSpec(
             url: download.url.absoluteString,
             connections: download.threadCount,
             maxAttempts: maxAttempts,
             userAgent: URLSessionFactory.userAgent,
             headers: download.requestHeaders?.sorted { $0.key < $1.key }.map { [$0.key, $0.value] },
-            credential: credential.flatMap { c in c.user.map { .init(user: $0, password: c.password ?? "") } },
+            credential: download.url.host.flatMap { .stored(for: .server(host: $0)) },
             idleTimeoutMs: Int(idleTimeout * 1000)
         )
         // Connecting directly would go around the user's proxy.
@@ -578,7 +579,9 @@ actor RustDownloadJob: HTTPDownloadJob {
             download.status = .failed
             download.error = error.localizedDescription
             run.failureKind = EngineRun.failureKind(of: error)
-            if (error as? RustEngineError)?.failure.kind == .authRequired { await onAuthRequired?() }
+            if let failure = (error as? RustEngineError)?.failure, failure.kind == .authRequired {
+                await onAuthRequired?(failure.proxy.map { .proxy(host: $0.host, port: $0.port) } ?? .server(host: download.url.host ?? ""))
+            }
         case .startOver:
             Log.engine.warning("\(self.download.filename) changed on the server. Starting over.")
             didRestart = true

@@ -1,19 +1,18 @@
 //! What goes on every request of one download: the caller's headers, the
-//! user agent, Basic credentials and cookies, and the rules for when they
-//! may cross to another origin. Mirrors the Swift pinned transport's rules
-//! (`ChunkWorker.swift`): `Authorization` and `Cookie` go only to the origin
-//! the download started at, and https never downgrades to http.
+//! user agent, the sign-in and cookies, and the rules for when they
+//! may cross to another origin: `Authorization` and `Cookie` go only to the
+//! one the download started at. The same host over http is another origin.
 //!
 //! Nothing here logs a header value.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 
+use crate::auth::{self, Login, Verdict};
 use crate::net::Target;
 
-/// Basic credentials. `Debug` never prints the password.
+/// A user name and password. `Debug` never prints the password.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Credential {
     pub user: String,
@@ -76,11 +75,11 @@ fn reserved(name: &HeaderName) -> bool {
 /// What a 401 means for this download.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Challenge {
-    /// Basic, and we hold a credential we haven't offered yet: send it and retry.
+    /// We hold a password it hasn't refused yet: send the request again, signed.
     Retry,
     /// Ask the user for (other) credentials.
     AuthRequired,
-    /// A scheme the engine doesn't speak (Digest, NTLM, ...).
+    /// A scheme the engine doesn't speak (NTLM, ...).
     Unsupported,
 }
 
@@ -150,11 +149,9 @@ impl Jar {
 pub struct Policy {
     user_agent: String,
     headers: Vec<(HeaderName, HeaderValue)>,
-    credential: Option<Credential>,
+    login: Option<Login>,
     /// Where `Authorization` and the caller's `Cookie` may go.
     home: Origin,
-    /// The home origin asked for Basic: send the credential even over http.
-    challenged: AtomicBool,
     jar: Mutex<Jar>,
 }
 
@@ -174,7 +171,7 @@ impl Policy {
             }
             list.push((name, value));
         }
-        Policy { user_agent, headers: list, credential, home: Origin::of(home), challenged: AtomicBool::new(false), jar: Mutex::default() }
+        Policy { user_agent, headers: list, login: credential.map(Login::new), home: Origin::of(home), jar: Mutex::default() }
     }
 
     /// The same policy with cookies of its own from here on. An extra link has
@@ -183,9 +180,8 @@ impl Policy {
         Policy {
             user_agent: self.user_agent.clone(),
             headers: self.headers.clone(),
-            credential: self.credential.clone(),
+            login: self.login.as_ref().map(Login::fork),
             home: self.home.clone(),
-            challenged: AtomicBool::new(self.challenged.load(Ordering::Acquire)),
             jar: Mutex::new(self.jar.lock().unwrap().clone()),
         }
     }
@@ -194,9 +190,15 @@ impl Policy {
     pub fn apply(&self, mut rb: hyper::http::request::Builder, t: &Target) -> hyper::http::request::Builder {
         let home = Origin::of(t) == self.home;
         rb = rb.header(header::USER_AGENT, self.user_agent.as_str()).header(header::ACCEPT, "*/*");
+        let captured = self.headers.iter().any(|(n, _)| *n == header::AUTHORIZATION);
+        let signed = self.login.as_ref().filter(|_| home).and_then(|login| {
+            let method = rb.method_ref().map_or("GET", |m| m.as_str()).to_string();
+            // Before the server asked, only over TLS, where nobody else sees it.
+            login.sign(&method, &t.path_and_query()).or_else(|| login.basic().filter(|_| t.tls && !captured))
+        });
         let mut cookie: Option<String> = None;
         for (n, v) in &self.headers {
-            if *n == header::AUTHORIZATION && !home {
+            if *n == header::AUTHORIZATION && (!home || signed.is_some()) {
                 continue;
             }
             if *n == header::COOKIE {
@@ -216,12 +218,8 @@ impl Policy {
         if let Some(c) = cookie {
             rb = rb.header(header::COOKIE, c);
         }
-        if let Some(cred) = &self.credential {
-            // Preemptively only over TLS; over http only once the home
-            // origin asked for it (as URLSession answers a challenge).
-            if home && (t.tls || self.challenged.load(Ordering::Acquire)) {
-                rb = rb.header(header::AUTHORIZATION, basic(&cred.user, &cred.password));
-            }
+        if let Some(a) = signed {
+            rb = rb.header(header::AUTHORIZATION, a);
         }
         rb
     }
@@ -236,22 +234,18 @@ impl Policy {
         }
     }
 
-    /// Decides what a 401 from `t` means.
-    pub fn on_unauthorized(&self, t: &Target, h: &HeaderMap) -> Challenge {
-        let basic = h
-            .get_all(header::WWW_AUTHENTICATE)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .any(|v| v.trim_start().get(..5).is_some_and(|s| s.eq_ignore_ascii_case("basic")));
-        let any = h.get(header::WWW_AUTHENTICATE).is_some();
-        if any && !basic {
-            return Challenge::Unsupported;
+    /// Decides what a 401 from `t` means. `sent`: the request's `Authorization`.
+    pub fn on_unauthorized(&self, t: &Target, sent: Option<&HeaderValue>, h: &HeaderMap) -> Challenge {
+        let offers = h.get_all(header::WWW_AUTHENTICATE).iter().filter_map(|v| v.to_str().ok());
+        match &self.login {
+            Some(login) if Origin::of(t) == self.home => match login.on_refused(sent.filter(|v| v.is_sensitive()), offers) {
+                Verdict::Retry => Challenge::Retry,
+                Verdict::Refused => Challenge::AuthRequired,
+                Verdict::Unsupported => Challenge::Unsupported,
+            },
+            _ if auth::is_supported(offers) => Challenge::AuthRequired,
+            _ => Challenge::Unsupported,
         }
-        let home = Origin::of(t) == self.home;
-        if home && self.credential.is_some() && !t.tls && !self.challenged.swap(true, Ordering::AcqRel) {
-            return Challenge::Retry;
-        }
-        Challenge::AuthRequired
     }
 }
 
@@ -364,13 +358,43 @@ mod tests {
         assert!(headers_of(&p, &home).get(header::AUTHORIZATION).is_none());
         let mut challenge = HeaderMap::new();
         challenge.insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"x\""));
-        assert_eq!(p.on_unauthorized(&home, &challenge), Challenge::Retry);
-        assert!(headers_of(&p, &home).get(header::AUTHORIZATION).is_some());
+        assert_eq!(p.on_unauthorized(&home, None, &challenge), Challenge::Retry);
+        let sent = headers_of(&p, &home).remove(header::AUTHORIZATION);
+        assert!(sent.is_some());
         // A second 401 means the credential is wrong.
-        assert_eq!(p.on_unauthorized(&home, &challenge), Challenge::AuthRequired);
-        let mut digest = HeaderMap::new();
-        digest.insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Digest realm=\"x\", nonce=\"n\""));
-        assert_eq!(p.on_unauthorized(&home, &digest), Challenge::Unsupported);
+        assert_eq!(p.on_unauthorized(&home, sent.as_ref(), &challenge), Challenge::AuthRequired);
+    }
+
+    /// Digest replaces the Basic sent on the off chance, and stays at home.
+    #[test]
+    fn digest_over_https() {
+        let home = t("https://a.example/f?q");
+        let p = Policy::new(&home, "ua", &Headers::default(), Some(Credential { user: "u".into(), password: "p".into() }));
+        let sent = headers_of(&p, &home).remove(header::AUTHORIZATION).unwrap();
+        assert!(sent.as_bytes().starts_with(b"Basic "));
+        let mut asks = HeaderMap::new();
+        asks.insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Digest realm=\"x\", nonce=\"n\""));
+        assert_eq!(p.on_unauthorized(&home, Some(&sent), &asks), Challenge::Retry);
+        let sent = headers_of(&p, &home).remove(header::AUTHORIZATION).unwrap();
+        assert!(sent.to_str().unwrap().contains("uri=\"/f?q\""), "{sent:?}");
+        assert_eq!(p.on_unauthorized(&home, Some(&sent), &asks), Challenge::AuthRequired);
+        let other = t("https://b.example/f");
+        assert!(headers_of(&p, &other).get(header::AUTHORIZATION).is_none());
+        assert_eq!(p.on_unauthorized(&other, None, &asks), Challenge::AuthRequired);
+    }
+
+    /// A header captured in the browser goes first; the password takes over
+    /// when the server refuses it.
+    #[test]
+    fn a_captured_authorization_is_tried_before_the_password() {
+        let home = t("https://a.example/f");
+        let headers = Headers(vec![("Authorization".into(), "Basic eDp5".into())]);
+        let p = Policy::new(&home, "ua", &headers, Some(Credential { user: "u".into(), password: "p".into() }));
+        let sent = headers_of(&p, &home).remove(header::AUTHORIZATION).unwrap();
+        assert_eq!(sent, "Basic eDp5");
+        assert_eq!(p.on_unauthorized(&home, Some(&sent), &HeaderMap::new()), Challenge::Retry);
+        let h = headers_of(&p, &home);
+        assert_eq!(h.get_all(header::AUTHORIZATION).iter().collect::<Vec<_>>(), [&basic("u", "p")]);
     }
 
     #[test]

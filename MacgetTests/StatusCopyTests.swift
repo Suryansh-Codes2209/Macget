@@ -58,6 +58,13 @@ final class StatusCopyTests: XCTestCase {
         XCTAssertEqual(c.primary, .tryNow)
     }
 
+    func test_proxyPassword_saysItIsTheProxy() {
+        let c = copy(makeRow("x", status: .failed), .failed("Proxy authentication required."))
+        XCTAssertEqual(c.status, "Needs a password")
+        XCTAssertTrue(c.message.contains("proxy"), c.message)
+        XCTAssertEqual(c.primary, .tryNow)
+    }
+
     func test_unknownFailure_isGenericButHonest() {
         let c = copy(makeRow("x", status: .failed), .failed("Chunk not found in download."))
         XCTAssertEqual(c.status, "Couldn’t download")

@@ -2,6 +2,21 @@ import Foundation
 import Security
 import OSLog
 
+/// Who wants a user name and password.
+enum SignIn: Equatable, Sendable {
+    case server(host: String)
+    case proxy(host: String, port: Int)
+
+    /// What `CredentialStore` files the password under. A proxy's never matches
+    /// a server's, even on the same machine: neither may see the other's.
+    var key: String {
+        switch self {
+        case .server(let host): host
+        case .proxy(let host, let port): "proxy://\(host.lowercased()):\(port)"
+        }
+    }
+}
+
 /// Keychain-backed store for HTTP auth credentials, keyed by host. Used to answer
 /// Basic/Digest/NTLM challenges and to persist credentials the user enters so
 /// authenticated downloads keep working across launches.
@@ -22,6 +37,15 @@ final class CredentialStore: @unchecked Sendable {
     func credential(forHost host: String) -> URLCredential? {
         guard let entry = lookup(host) else { return nil }
         return URLCredential(user: entry.user, password: entry.password, persistence: .forSession)
+    }
+
+    func credential(for signIn: SignIn) -> URLCredential? { credential(forHost: signIn.key) }
+
+    /// What to answer `challenge` with: a proxy gets its own password, and never
+    /// the one for the server behind it.
+    func answer(to challenge: URLAuthenticationChallenge, server: URLCredential?) -> URLCredential? {
+        let space = challenge.protectionSpace
+        return space.isProxy() ? credential(for: .proxy(host: space.host, port: space.port)) : server
     }
 
     /// The stored username for `host` (to prefill the prompt), if any.
@@ -117,7 +141,7 @@ final class AuthChallengeResponder: NSObject, URLSessionTaskDelegate, @unchecked
             completionHandler(.performDefaultHandling, nil)
             return
         }
-        if let credential, challenge.previousFailureCount == 0 {
+        if challenge.previousFailureCount == 0, let credential = CredentialStore.shared.answer(to: challenge, server: credential) {
             completionHandler(.useCredential, credential)
         } else {
             completionHandler(.cancelAuthenticationChallenge, nil)

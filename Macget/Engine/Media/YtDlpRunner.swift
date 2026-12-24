@@ -112,9 +112,34 @@ actor YtDlpRunner {
 
     // MARK: - Download
 
-    /// Download `pageURL` at `formatSelector` into `destinationFolder`, muxing with
-    /// ffmpeg when needed. Returns the final on-disk file URL.
+    /// Finds the streams of `pageURL` for `formatSelector`, without downloading.
+    func resolve(
+        pageURL: URL, formatSelector: String, destinationFolder: URL, headers: [String: String]?
+    ) async throws -> MediaPlan {
+        let extra = try sourceArgs(.page(pageURL), headers: headers, pageURL: pageURL)
+        defer { extra.cleanUp() }
+        let (status, stdout, stderr) = try await execute(
+            arguments: ["-J"] + commonArgs(formatSelector, in: destinationFolder) + extra.args, onLine: nil)
+        guard status == 0 else {
+            throw MediaError.ytDlpFailed(status: status, message: Self.tail(stderr))
+        }
+        do {
+            return try MediaPlan(info: Data(stdout.utf8))
+        } catch {
+            throw MediaError.decodeFailed(error.localizedDescription)
+        }
+    }
+
+    enum Source {
+        case page(URL)
+        /// Streams that are in the folder already: yt-dlp only joins them.
+        case downloaded(MediaPlan, [MediaPlan.Stream])
+    }
+
+    /// Downloads (or only joins) into `destinationFolder`, muxing with ffmpeg
+    /// when needed. Returns the final on-disk file URL.
     func download(
+        _ source: Source,
         pageURL: URL,
         formatSelector: String,
         destinationFolder: URL,
@@ -125,28 +150,26 @@ actor YtDlpRunner {
     ) async throws -> URL {
         try FileManager.default.createDirectory(at: destinationFolder, withIntermediateDirectories: true)
 
+        // Exactly the streams that were found: the selector could pick others.
+        let selector = if case .downloaded(_, let streams) = source {
+            streams.map(\.formatID).joined(separator: "+")
+        } else {
+            formatSelector
+        }
         var args = [
             // `--print` implies `--quiet`, which otherwise suppresses ALL
             // `--progress-template` output — so the progress lines below would
             // never be emitted. `--progress` forces them even under quiet mode.
-            "--no-config", "--no-playlist", "--newline", "--no-simulate", "--progress",
-            "--restrict-filenames",
+            "--newline", "--no-simulate", "--progress",
             "--progress-template",
             "\(Self.progressPrefix)%(progress.downloaded_bytes)s/%(progress.total_bytes)s/%(progress.total_bytes_estimate)s/%(progress.speed)s/%(progress.eta)s",
             "--print", "after_move:filepath",
-            "-f", formatSelector,
-            "-o", destinationFolder.appendingPathComponent("%(title)s.%(ext)s").path,
         ]
+        args += commonArgs(selector, in: destinationFolder)
         args += mediaOptionArgs(options)
-        if let ffmpegDir = tools.ffmpegDir {
-            args += ["--ffmpeg-location", ffmpegDir.path]
-        }
-        args += jsRuntimeArgs()
-        args += Self.headerArgs(headers)
-        let cookies = cookieArgs(headers, pageURL: pageURL)
-        defer { if let dir = cookies.cleanup { try? FileManager.default.removeItem(at: dir) } }
-        args += cookies.args
-        args.append(pageURL.absoluteString)
+        let extra = try sourceArgs(source, headers: headers, pageURL: pageURL)
+        defer { extra.cleanUp() }
+        args += extra.args
 
         let (status, stdout, stderr) = try await execute(arguments: args) { line in
             if let p = Self.parseProgress(line) {
@@ -164,6 +187,53 @@ actor YtDlpRunner {
             throw MediaError.noOutputFile
         }
         return URL(fileURLWithPath: finalPath)
+    }
+
+    /// What finding and downloading must agree on, so both pick the same names.
+    private func commonArgs(_ formatSelector: String, in folder: URL) -> [String] {
+        var args = ["--no-config", "--no-playlist", "--restrict-filenames",
+                    "-f", formatSelector,
+                    "-o", folder.appendingPathComponent("%(title)s.%(ext)s").path]
+        if let ffmpegDir = tools.ffmpegDir { args += ["--ffmpeg-location", ffmpegDir.path] }
+        return args + jsRuntimeArgs()
+    }
+
+    private struct SourceArgs {
+        var args: [String]
+        var folders: [URL]
+        func cleanUp() { for folder in folders { try? FileManager.default.removeItem(at: folder) } }
+    }
+
+    private func sourceArgs(_ source: Source, headers: [String: String]?, pageURL: URL) throws -> SourceArgs {
+        let cookies = cookieArgs(headers, pageURL: pageURL)
+        var result = SourceArgs(args: Self.headerArgs(headers) + cookies.args, folders: cookies.cleanup.map { [$0] } ?? [])
+        switch source {
+        case .page(let url):
+            result.args.append(url.absoluteString)
+        case .downloaded(let plan, _):
+            do {
+                let file = try Self.privateFile(plan.info, folder: "macget-video", name: "info.json")
+                result.folders.append(file.deletingLastPathComponent())
+                result.args += ["--load-info-json", file.path]
+            } catch {
+                result.cleanUp()
+                throw error
+            }
+        }
+        return result
+    }
+
+    /// A file only this user can read, in a folder of its own.
+    private static func privateFile(_ data: Data, folder: String, name: String) throws -> URL {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("\(folder)-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let file = dir.appendingPathComponent(name)
+        guard fm.createFile(atPath: file.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+            try? fm.removeItem(at: dir)
+            throw CocoaError(.fileWriteUnknown)
+        }
+        return file
     }
 
     func cancel() {
@@ -275,24 +345,16 @@ actor YtDlpRunner {
               let jar = Self.netscapeCookieJar(cookieHeader: cookie, pageURL: pageURL)
         else { return ([], nil) }
 
-        let dir = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent("macget-cookies-\(UUID().uuidString)", isDirectory: true)
-        let file = dir.appendingPathComponent("cookies.txt")
+        let file: URL
         do {
-            try FileManager.default.createDirectory(
-                at: dir, withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700])
-            try jar.write(to: file, atomically: true, encoding: .utf8)
-            try FileManager.default.setAttributes(
-                [.posixPermissions: 0o600], ofItemAtPath: file.path)
+            file = try Self.privateFile(Data(jar.utf8), folder: "macget-cookies", name: "cookies.txt")
         } catch {
             // Better to download anonymously than to fail outright — and better
             // than falling back to the header, which is what 403s.
             Log.engine.error("Could not write cookie jar: \(error.localizedDescription, privacy: .public)")
-            try? FileManager.default.removeItem(at: dir)
             return ([], nil)
         }
-        return (["--cookies", file.path], dir)
+        return (["--cookies", file.path], file.deletingLastPathComponent())
     }
 
     /// Runs yt-dlp, streaming **both** stdout and stderr lines to `onLine` and
@@ -347,12 +409,12 @@ actor YtDlpRunner {
 
         Log.engine.info("yt-dlp launching \(proc.executableURL?.path ?? "nil", privacy: .public)")
         Log.engine.info("yt-dlp argv: \(Self.redactedArgv(arguments), privacy: .public)")
-        try proc.run()
+        let running = try RunningProcess(proc)
 
         for await line in lines {
             await onLine?(line)
         }
-        proc.waitUntilExit()          // both pipes closed → process is exiting
+        await running.ended()
         self.process = nil
 
         let stdout = String(data: stdoutAll.takeAll(), encoding: .utf8) ?? ""

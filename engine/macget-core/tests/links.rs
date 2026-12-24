@@ -195,14 +195,16 @@ async fn links_can_be_switched_on_and_off_while_running() {
     let mut step = 0;
     let mut after_off = Vec::new();
     let r = run("onoff", spec(serve(ServerConfig { rate_per_conn: Some(5 << 20), ..Default::default() }).await, "/gen", vec![]), |s, links, bytes| {
-        let on = links.iter().find(|l| l.id == "onoff1").map_or(0, |l| l.connections);
+        let (on, moved) = links.iter().find(|l| l.id == "onoff1").map_or((0, 0), |l| (l.connections, l.bytes));
         match step {
             0 if bytes > 0 => {
                 assert!(links.is_empty());
                 s.set_links(with(&["onoff1"]));
                 step = 1;
             }
-            1 if on > 0 => {
+            // A connection counts from the moment it is planned, so wait for
+            // its first bytes.
+            1 if on > 0 && moved > 0 => {
                 s.set_links(vec![]);
                 step = 2;
             }

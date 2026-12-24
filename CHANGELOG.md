@@ -13,11 +13,18 @@ All notable changes to Macget. Format follows [Keep a Changelog](https://keepach
 - **Torrents are built in.** MacGet has its own torrent engine now, so there is nothing to install any more, and torrents already in your queue carry on. You can change which files to download without restarting a torrent. "Also combine connections for torrents" is gone: torrents use your main connection.
 - **A torrent never replaces a file you already have.** If a file with the same name is in the folder, MacGet stops and tells you.
 
+- **Video downloads keep working when sites change.** MacGet now gets newer versions of yt-dlp, the tool that finds the videos, from its official page, at most once a day and only if you download videos. If a video fails and there is a newer version, MacGet tries again with it. You can turn this off in Settings.
+- **Videos download on MacGet's own engine.** Most videos now pause and carry on where they stopped, also after a restart, and follow your speed limit and combined connections. Live videos and sites that send video in small pieces still work as before.
+
 ### Fixed
+- **A video could stay on "Downloading" forever** although it had finished.
+- **Your download list is saved even after the disk was full.** MacGet now tries again until it works, instead of waiting for the next change.
+- **Pausing a video no longer shows it as failed.**
 - **Servers that limit how often MacGet may ask.** A few refusals could leave a download on a single connection until the end. MacGet now keeps the connections it has, waits as long as the server says, and then tries for more.
 - **Adding the same file twice is safe.** Both downloads used one hidden file, so removing one of them destroyed the other.
 - **Private torrents reach their other trackers** when the first one is down.
 - **Seeding limits work as described.** Setting the time limit to 0 now skips that limit instead of ending the seeding at once.
+- **YouTube downloads work again.** YouTube refuses the version of yt-dlp that came with MacGet 1.7.0. MacGet now includes a current one.
 - **A crash no longer loses your progress.** MacGet now saves how far each download has got every few seconds. Before, a crash, force-quit or power cut meant starting the download again from where it last started or was paused.
 - **Downloads no longer get stuck on servers that limit connections.** After a server refused a connection, MacGet could keep retrying on that same refused connection and never get through, even once the server had room.
 

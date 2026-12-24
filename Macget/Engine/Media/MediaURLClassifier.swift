@@ -9,7 +9,7 @@ import Foundation
 /// pages that would fail a yt-dlp probe, so routing them to the picker would be
 /// surprising. Extend `mediaHostSuffixes` to support more sites.
 ///
-/// `MediaExtractionJob.needsJSRuntime(_:)` is the narrower, YouTube-only check
+/// `YtDlp.needsJSRuntime(_:)` is the narrower, YouTube-only check
 /// (it decides whether to fetch Deno for signature solving); this is the broader
 /// "should this be a media download at all" gate.
 enum MediaURLClassifier {

@@ -206,14 +206,12 @@ enum DefaultGateway {
                 let pipe = Pipe()
                 process.standardOutput = pipe
                 process.standardError = FileHandle.nullDevice
-                do {
-                    try process.run()
-                } catch {
+                guard let running = try? RunningProcess(process) else {
                     continuation.resume(returning: nil)
                     return
                 }
                 let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                process.waitUntilExit()
+                running.waitUntilEnded()
                 continuation.resume(returning: NATPMP.parseDefaultGateway(routeOutput: String(decoding: data, as: UTF8.self)))
             }
         }

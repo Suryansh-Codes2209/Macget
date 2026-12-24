@@ -51,6 +51,9 @@ struct Download: Identifiable, Codable, Sendable, Equatable {
     /// For `.torrent`: the `.torrent` file, so a resume after a relaunch can start it
     /// again. For a magnet, what its peers sent, so it isn't looked up twice.
     var torrentFileData: Data?
+    /// For `.media`: the streams the Rust engine downloads before yt-dlp joins
+    /// them, each with its own pieces, so a paused video carries on.
+    var mediaParts: [Download]?
 
     /// The partial's name carries this download's id, so the same file added
     /// twice doesn't share one. False for rows from MacGet 1.7 and older, whose
@@ -83,7 +86,8 @@ struct Download: Identifiable, Codable, Sendable, Equatable {
         torrentInfoHash: String? = nil,
         torrentFiles: [TorrentFileEntry]? = nil,
         uploadedBytes: Int64? = nil,
-        torrentFileData: Data? = nil
+        torrentFileData: Data? = nil,
+        mediaParts: [Download]? = nil
     ) {
         self.id = id
         self.url = url
@@ -111,6 +115,7 @@ struct Download: Identifiable, Codable, Sendable, Equatable {
         self.torrentFiles = torrentFiles
         self.uploadedBytes = uploadedBytes
         self.torrentFileData = torrentFileData
+        self.mediaParts = mediaParts
         self.hasOwnPartial = true
     }
 
@@ -126,7 +131,7 @@ struct Download: Identifiable, Codable, Sendable, Equatable {
         case expectedChecksum, checksumAlgorithm
         case priority
         case torrentInfoHash, torrentFiles, uploadedBytes, torrentFileData
-        case hasOwnPartial
+        case mediaParts, hasOwnPartial
     }
 
     init(from decoder: Decoder) throws {
@@ -157,6 +162,7 @@ struct Download: Identifiable, Codable, Sendable, Equatable {
         torrentFiles = try c.decodeIfPresent([TorrentFileEntry].self, forKey: .torrentFiles)
         uploadedBytes = try c.decodeIfPresent(Int64.self, forKey: .uploadedBytes)
         torrentFileData = try c.decodeIfPresent(Data.self, forKey: .torrentFileData)
+        mediaParts = try c.decodeIfPresent([Download].self, forKey: .mediaParts)
         hasOwnPartial = try c.decodeIfPresent(Bool.self, forKey: .hasOwnPartial) ?? false
     }
 
@@ -190,6 +196,7 @@ struct Download: Identifiable, Codable, Sendable, Equatable {
         try c.encodeIfPresent(torrentFiles, forKey: .torrentFiles)
         try c.encodeIfPresent(uploadedBytes, forKey: .uploadedBytes)
         try c.encodeIfPresent(torrentFileData, forKey: .torrentFileData)
+        try c.encodeIfPresent(mediaParts, forKey: .mediaParts)
         try c.encode(hasOwnPartial, forKey: .hasOwnPartial)
     }
 

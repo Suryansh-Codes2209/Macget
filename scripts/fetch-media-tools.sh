@@ -22,7 +22,7 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 # Pinned versions — bump intentionally.
-YTDLP_VERSION="2026.06.09"
+YTDLP_VERSION="2026.12.12"
 FFMPEG_TAG="b6.1.1"
 FF_BASE="https://github.com/eugeneware/ffmpeg-static/releases/download/${FFMPEG_TAG}"
 

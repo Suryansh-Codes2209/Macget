@@ -1,6 +1,6 @@
 # Torrents and video on Rust
 
-Date: 2026-12-23. Status: torrents are done (T1 to T5); video is next.
+Date: 2026-12-23. Status: done (T1 to T5, V1, V2).
 
 ## Decisions
 

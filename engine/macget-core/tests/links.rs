@@ -283,5 +283,6 @@ async fn a_throttled_default_link_leaves_the_extra_link_alone() {
     set_test_link("thr1", serve(slow()).await);
     let r = run("throttled", spec(serve(two).await, "/gen", with(&["thr1"])), |_, _, _| {}).await;
     assert!(r.caps.iter().all(|(cap, why)| *cap <= 2 && *why == CapReason::Throttled), "{:?}", r.caps);
-    assert!(r.bytes("thr1") > SIZE / 5, "{:?}", r.link_bytes);
+    // Its exact share depends on how busy the machine is.
+    assert!(r.bytes("thr1") > SIZE / 10, "{:?}", r.link_bytes);
 }

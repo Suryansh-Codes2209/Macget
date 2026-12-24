@@ -91,6 +91,11 @@ pub fn set_test_link(name: &str, to: SocketAddr) {
 }
 
 impl Link {
+    /// Bound to an interface, unlike the default route.
+    pub fn is_pinned(&self) -> bool {
+        self.ifindex.is_some() || self.to.is_some()
+    }
+
     pub fn default_route() -> Self {
         Link { name: "default".into(), ifindex: None, to: None }
     }
@@ -127,12 +132,25 @@ pub struct Proxy {
 /// How to reach a download's servers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Route {
-    /// `None` = connect directly.
-    pub proxy: Option<Proxy>,
-    /// `proxy` was worked out for the download's own server only (the system
-    /// settings can differ per address), so a redirect to another one can't be
-    /// followed: guessing could go around a proxy the user relies on.
+    /// What to try, in order; `None` = connect directly. The next one is only
+    /// for when this one can't be reached. Empty = directly.
+    pub proxies: Vec<Option<Proxy>>,
+    /// `proxies` were worked out for the download's own server only (the system
+    /// settings can differ per address), so the caller is asked about any other
+    /// ([`crate::session::Event::RouteNeeded`]): guessing could go around a
+    /// proxy the user relies on.
     pub per_origin: bool,
+}
+
+/// Nothing answered at the address connected to: the proxy's, or the server's
+/// without one.
+#[derive(Debug)]
+pub struct NotReached;
+
+impl std::fmt::Display for NotReached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("can't connect")
+    }
 }
 
 /// The proxy speaks something else, such as SOCKS 4.
@@ -165,7 +183,8 @@ pub struct Target {
     pub host: String,
     pub port: u16,
     pub tls: bool,
-    pub route: Route,
+    /// `None` = connect directly.
+    pub proxy: Option<Proxy>,
 }
 
 impl Target {
@@ -178,18 +197,18 @@ impl Target {
         };
         let host = uri.host().ok_or_else(|| anyhow!("URL has no host"))?.trim_matches(['[', ']']).to_string();
         let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
-        Ok(Target { uri, host, port, tls, route: Route::default() })
+        Ok(Target { uri, host, port, tls, proxy: None })
     }
 
-    /// The same address reached over `route`.
-    pub fn via(self, route: Route) -> Self {
-        Target { route, ..self }
+    /// The same address reached through `proxy`.
+    pub fn via(self, proxy: Option<Proxy>) -> Self {
+        Target { proxy, ..self }
     }
 
     /// Requests go to a proxy that reads them, so they need the whole URL.
     /// (Not inside a tunnel: https, or anything through SOCKS.)
     pub fn needs_absolute_form(&self) -> bool {
-        self.route.proxy.as_ref().is_some_and(|p| p.kind == ProxyKind::Http) && !self.tls
+        self.proxy.as_ref().is_some_and(|p| p.kind == ProxyKind::Http) && !self.tls
     }
 
     /// `Host` header value.
@@ -229,7 +248,7 @@ fn tls_config(mode: HttpMode) -> anyhow::Result<Arc<rustls::ClientConfig>> {
 /// interface can reach). Behind a proxy that is the proxy; it looks up the
 /// target itself, and the name is never sent to the local DNS.
 pub async fn resolve(target: &Target) -> anyhow::Result<Vec<SocketAddr>> {
-    let (host, port) = match &target.route.proxy {
+    let (host, port) = match &target.proxy {
         Some(p) => (p.host.trim_matches(['[', ']']), p.port),
         None => (target.host.as_str(), target.port),
     };
@@ -402,8 +421,8 @@ async fn open_socks5(tcp: &mut tokio::net::TcpStream, target: &Target) -> anyhow
 
 /// Opens a connection over `link` (HTTP/2 when ALPN says so) and spawns its driver task.
 pub async fn connect(target: &Target, addrs: &[SocketAddr], link: &Link, mode: HttpMode) -> anyhow::Result<Conn> {
-    let mut tcp = connect_any(addrs, link).await?;
-    match target.route.proxy.as_ref().map(|p| p.kind) {
+    let mut tcp = connect_any(addrs, link).await.context(NotReached)?;
+    match target.proxy.as_ref().map(|p| p.kind) {
         Some(ProxyKind::Socks5) => open_socks5(&mut tcp, target).await?,
         Some(ProxyKind::Http) if target.tls => open_tunnel(&mut tcp, target).await?,
         _ => {}
@@ -577,7 +596,7 @@ impl Pool {
             }
             Err(_) => {
                 self.connect_failed();
-                Err(anyhow!("connect timed out after {CONNECT_TIMEOUT:?}"))
+                Err(anyhow!("connect timed out after {CONNECT_TIMEOUT:?}").context(NotReached))
             }
         }
     }

@@ -1,4 +1,4 @@
 {"url":"https://example.com/f.bin"}
 {"url":"https://example.com/f.bin","connections":8,"max_attempts":5,"user_agent":"Macget/1.8 (macOS 26.4)","headers":[["Cookie","sid=1"],["Referer","https://example.com/"]],"credential":{"user":"u","password":"p"},"links":[{"id":"en0","default":true},{"id":"en7","default":false}],"http":"auto","stall_timeout_ms":30000,"header_timeout_ms":15000,"idle_timeout_ms":20000}
-{"url":"https://example.com/f.bin","proxy":{"host":"proxy.local","port":8080},"proxy_per_origin":true}
-{"url":"https://example.com/f.bin","proxy":{"kind":"socks5","host":"proxy.local","port":1080}}
+{"url":"https://example.com/f.bin","proxies":[{"host":"proxy.local","port":8080},{"kind":"socks5","host":"proxy.local","port":1080},{"kind":"direct"}],"proxy_per_origin":true}
+{"url":"https://example.com/f.bin","proxies":[{"kind":"socks5","host":"proxy.local","port":1080}]}

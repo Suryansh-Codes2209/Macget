@@ -38,7 +38,7 @@ impl std::fmt::Debug for Headers {
 }
 
 /// scheme + host + port.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Origin {
     tls: bool,
     host: String,
@@ -48,6 +48,18 @@ pub struct Origin {
 impl Origin {
     pub fn of(t: &Target) -> Self {
         Origin { tls: t.tls, host: t.host.to_ascii_lowercase(), port: t.port }
+    }
+}
+
+/// `https://host:port`, the port always there.
+impl std::fmt::Display for Origin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let scheme = if self.tls { "https" } else { "http" };
+        if self.host.contains(':') {
+            write!(f, "{scheme}://[{}]:{}", self.host, self.port)
+        } else {
+            write!(f, "{scheme}://{}:{}", self.host, self.port)
+        }
     }
 }
 
@@ -261,7 +273,7 @@ pub fn redirect_target(from: &Target, location: &str) -> anyhow::Result<Target> 
         };
         format!("{scheme}://{}{path}", from.authority())
     };
-    Ok(Target::parse(&abs)?.via(from.route.clone()))
+    Ok(Target::parse(&abs)?.via(from.proxy.clone()))
 }
 
 /// `Basic <base64(user:password)>`.

@@ -24,6 +24,7 @@ use tokio::task::JoinHandle;
 use crate::net::{self, HttpMode, Link, Pool, Sender, Target};
 use crate::plan::{self, Span};
 use crate::request::{self, Challenge, Policy};
+use crate::routes::{self, Answers, Routes};
 use crate::session::{CapReason, Command, Event, FailureKind, LimitedBy, LinkProgress, LinkRef, LinkStatus, PieceState, Probed, Progress, Resume, Session, Spec, Stats};
 
 #[derive(Debug, Clone)]
@@ -136,6 +137,7 @@ struct Ctx {
     redirected: AtomicBool,
     /// Where the download starts, before redirects.
     start: Target,
+    routes: Routes,
     total: u64,
     etag: Option<String>,
     probe_deadline: Duration,
@@ -220,7 +222,7 @@ impl LinkState {
         if let Some(d) = own.as_ref() {
             return Ok(d.clone());
         }
-        let probing = probe(&ctx.start, &self.link, &self.pool, &self.policy, ctx.http);
+        let probing = probe(&ctx.start, &ctx.routes, &self.link, &self.pool, &self.policy, ctx.http);
         let (pr, dest, _) = match tokio::time::timeout(ctx.probe_deadline, probing).await {
             Ok(Ok(p)) => p,
             Ok(Err(f)) => {
@@ -273,11 +275,13 @@ pub struct Fail {
     pub http_status: Option<u16>,
     /// The answer's `Retry-After` (429/503 to a probe).
     retry_after: Option<Duration>,
+    /// Nothing answered there, so another way to the server is worth a try.
+    unreached: bool,
 }
 
 impl Fail {
     fn new(kind: FailureKind, message: impl Into<String>, http_status: Option<u16>) -> Self {
-        Fail { kind, message: message.into(), http_status, retry_after: None }
+        Fail { kind, message: message.into(), http_status, retry_after: None, unreached: false }
     }
 
     /// A status the download can't get past.
@@ -523,7 +527,7 @@ fn connect_fail(what: &str, e: anyhow::Error) -> Fail {
         return Fail::new(FailureKind::Unsupported, net::ProxyNotUnderstood.to_string(), None);
     }
     let kind = if request::is_certificate_error(&e) { FailureKind::TlsCertificate } else { FailureKind::Network };
-    Fail::new(kind, format!("{what}: {e:#}"), None)
+    Fail { unreached: e.is::<net::NotReached>(), ..Fail::new(kind, format!("{what}: {e:#}"), None) }
 }
 
 /// One probe request's answer.
@@ -544,9 +548,6 @@ fn follow(from: &Target, h: &hyper::HeaderMap) -> Result<Target, Fail> {
     let to = request::redirect_target(from, &loc).map_err(|e| Fail::new(FailureKind::BadUrl, format!("redirect: {e:#}"), None))?;
     if from.tls && !to.tls {
         return Err(Fail::new(FailureKind::Unsupported, "redirect from https to http", None));
-    }
-    if from.route.per_origin && request::Origin::of(from) != request::Origin::of(&to) {
-        return Err(Fail::new(FailureKind::Unsupported, "redirect to another server, which may need another proxy", None));
     }
     Ok(to)
 }
@@ -575,7 +576,8 @@ fn is_busy(st: u16) -> bool {
 }
 
 /// One hop: HEAD, then `GET Range: bytes=0-0` if HEAD fails or isn't allowed.
-async fn probe_hop(t: &Target, addrs: &[SocketAddr], link: &Link, pool: &Pool, policy: &Policy, mode: HttpMode) -> Result<Hop, Fail> {
+/// `others`: there is another way to this server.
+async fn probe_hop(t: &Target, others: bool, addrs: &[SocketAddr], link: &Link, pool: &Pool, policy: &Policy, mode: HttpMode) -> Result<Hop, Fail> {
     let head = async {
         let mut s = match pool.take() {
             Some(s) => s,
@@ -606,7 +608,7 @@ async fn probe_hop(t: &Target, addrs: &[SocketAddr], link: &Link, pool: &Pool, p
         // the connection after it, and the GET would then report that instead.
         Ok((st, h)) if st == StatusCode::PROXY_AUTHENTICATION_REQUIRED && t.needs_absolute_form() => return probe_status(t, policy, st, &h),
         Ok((st, _)) => debug(format_args!("probe: HEAD returned {st}, trying a ranged GET")),
-        Err(e) if is_final_connect_error(&e) => return Err(connect_fail("probe", e)),
+        Err(e) if is_final_connect_error(&e) || (others && e.is::<net::NotReached>()) => return Err(connect_fail("probe", e)),
         Err(e) => debug(format_args!("probe: HEAD failed ({e:#}), trying a ranged GET")),
     }
     // Fallback: tiny ranged GET. Only the head matters. An HTTP/1.1
@@ -636,17 +638,59 @@ async fn probe_hop(t: &Target, addrs: &[SocketAddr], link: &Link, pool: &Pool, p
     }
 }
 
+/// The ways to reach `t`, in the order to try them.
+async fn ways_to(t: &Target, routes: &Routes, link: &Link) -> Result<VecDeque<Option<net::Proxy>>, Fail> {
+    let mut ways = routes.to(t).await;
+    if ways.is_empty() {
+        return Err(Fail::new(FailureKind::Unsupported, "no telling which proxy leads to the server", None));
+    }
+    if link.is_pinned() {
+        // An extra link must go the way the default one does, and it can't
+        // through a proxy, which needn't be reachable from there.
+        ways.truncate(1);
+        if ways[0].is_some() {
+            return Err(Fail::new(FailureKind::Unsupported, "extra links don't go through a proxy", None));
+        }
+    }
+    Ok(ways.into())
+}
+
+/// Takes the first of `ways` whose address is known.
+async fn next_way(t: &Target, ways: &mut VecDeque<Option<net::Proxy>>) -> Result<(Target, Vec<SocketAddr>), Fail> {
+    let mut last = Fail::new(FailureKind::Network, "no way to the server left", None);
+    while let Some(proxy) = ways.pop_front() {
+        let t = t.clone().via(proxy);
+        match net::resolve(&t).await {
+            Ok(addrs) => return Ok((t, addrs)),
+            Err(e) => last = Fail::new(FailureKind::Network, format!("{e:#}"), None),
+        }
+    }
+    Err(last)
+}
+
 /// `RangeProbe.probe`, following up to 5 redirects. Returns the answer and
 /// where workers should go. `pool` ends up holding connections to that
 /// final origin only.
-async fn probe(start: &Target, link: &Link, pool: &Pool, policy: &Policy, mode: HttpMode) -> Result<(ProbeResult, Dest, bool), Fail> {
-    let mut t = start.clone();
-    let mut addrs = net::resolve(&t).await.map_err(|e| Fail::new(FailureKind::Network, format!("{e:#}"), None))?;
+async fn probe(start: &Target, routes: &Routes, link: &Link, pool: &Pool, policy: &Policy, mode: HttpMode) -> Result<(ProbeResult, Dest, bool), Fail> {
+    let mut ways = ways_to(start, routes, link).await?;
+    let (mut t, mut addrs) = next_way(start, &mut ways).await?;
     let mut hops = 0;
     let mut tries = 0;
     loop {
         tries += 1;
-        match probe_hop(&t, &addrs, link, pool, policy, mode).await? {
+        let hop = match probe_hop(&t, !ways.is_empty(), &addrs, link, pool, policy, mode).await {
+            Err(f) if f.unreached && !ways.is_empty() => {
+                debug(format_args!("probe: {}, trying the next way there", f.message));
+                (t, addrs) = next_way(&t, &mut ways).await?;
+                tries -= 1;
+                continue;
+            }
+            hop => hop?,
+        };
+        if !link.is_pinned() {
+            routes.worked(&t);
+        }
+        match hop {
             Hop::Done(pr) => return Ok((pr, Dest { target: t, addrs }, hops > 0)),
             Hop::Again if tries <= MAX_REDIRECTS + 2 => {}
             Hop::Again => return Err(Fail::status(401)),
@@ -658,9 +702,11 @@ async fn probe(start: &Target, link: &Link, pool: &Pool, policy: &Policy, mode: 
                 debug(format_args!("probe: redirect {hops}"));
                 if request::Origin::of(&next) != request::Origin::of(&t) {
                     pool.reset();
-                    addrs = net::resolve(&next).await.map_err(|e| Fail::new(FailureKind::Network, format!("{e:#}"), None))?;
+                    ways = ways_to(&next, routes, link).await?;
+                    (t, addrs) = next_way(&next, &mut ways).await?;
+                } else {
+                    t = next;
                 }
-                t = next;
             }
         }
     }
@@ -669,12 +715,12 @@ async fn probe(start: &Target, link: &Link, pool: &Pool, policy: &Policy, mode: 
 /// `probe`, asking again while the host answers 429/503, as workers do: up to
 /// `max_attempts` times, waiting at least `Retry-After`. Gives up rather than
 /// wait past `stall_timeout` in all; coming back later is the caller's call.
-async fn patient_probe(start: &Target, link: &Link, pool: &Pool, policy: &Policy, spec: &Spec, deadline: Duration) -> Result<(ProbeResult, Dest, bool), Fail> {
+async fn patient_probe(start: &Target, routes: &Routes, link: &Link, pool: &Pool, policy: &Policy, spec: &Spec, deadline: Duration) -> Result<(ProbeResult, Dest, bool), Fail> {
     let began = Instant::now();
     let mut attempt = 0;
     loop {
         attempt += 1;
-        let fail = match tokio::time::timeout(deadline, probe(start, link, pool, policy, spec.http)).await {
+        let fail = match tokio::time::timeout(deadline, probe(start, routes, link, pool, policy, spec.http)).await {
             Ok(Ok(p)) => return Ok(p),
             Ok(Err(f)) => f,
             Err(_) => return Err(Fail::new(FailureKind::Network, format!("probe: no answer in {deadline:?}"), None)),
@@ -1325,7 +1371,7 @@ impl Coordinator {
     /// `refreshLinks` / `updateBonding`: the links that can be used now.
     async fn set_links(&mut self, refs: &[LinkRef]) {
         // A proxy must not be bypassed, and one stream can't be shared out.
-        if self.caps.single || self.ctx.start.route.proxy.is_some() {
+        if self.caps.single || self.ctx.routes.any_proxy() {
             return;
         }
         if let Some(d) = refs.iter().find(|r| r.default) {
@@ -1621,7 +1667,7 @@ pub async fn download(opts: Options) -> anyhow::Result<Report> {
             Event::Stopped { .. } if stalled => bail!("stalled: no data received"),
             Event::Stopped { .. } => bail!("stopped"),
             Event::Failed { kind, message, .. } => bail!("{message} ({kind:?})"),
-            Event::Progress(_) | Event::CapLearned { .. } => {}
+            Event::Progress(_) | Event::CapLearned { .. } | Event::RouteNeeded { .. } => {}
         }
     }
     bail!("session ended without a result")
@@ -1666,12 +1712,12 @@ fn failed(f: Fail, pieces: Vec<PieceState>) -> Event {
 /// Runs one session to its terminal event (returned, not sent; the caller
 /// sends it). Non-terminal events go to `events`. A closed command channel
 /// counts as `Cancel`.
-pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>, events: &mpsc::UnboundedSender<Event>) -> Event {
+pub(crate) async fn run(spec: Spec, answers: Arc<Answers>, cmds: &mut mpsc::UnboundedReceiver<Command>, events: &mpsc::UnboundedSender<Event>) -> Event {
     if spec.url == TEST_PANIC_URL {
         panic!("test panic requested");
     }
     let target = match Target::parse(&spec.url) {
-        Ok(t) => t.via(spec.route.clone()),
+        Ok(t) => t,
         Err(e) => return failed(Fail::new(FailureKind::BadUrl, format!("{e:#}"), None), Vec::new()),
     };
     let policy = Policy::new(&target, &spec.user_agent, &spec.headers, spec.credential.clone());
@@ -1691,10 +1737,15 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
     let mut links = spec.links.clone();
 
     // Probe, cancellable. Connect (10 s) plus two request heads bounds one try.
-    let probe_deadline = net::CONNECT_TIMEOUT + spec.header_timeout * 2;
+    // Each further way there costs another connect, and asking takes a moment.
+    let mut probe_deadline = net::CONNECT_TIMEOUT * spec.route.proxies.len().max(1) as u32 + spec.header_timeout * 2;
+    if spec.route.per_origin {
+        probe_deadline += routes::ANSWER_TIMEOUT;
+    }
+    let routes = Routes::new(&target, spec.route.clone(), answers, events.clone());
     let mut pending_connections = None;
     let probed = {
-        let probing = patient_probe(&target, &base.link, &base.pool, &base.policy, &spec, probe_deadline);
+        let probing = patient_probe(&target, &routes, &base.link, &base.pool, &base.policy, &spec, probe_deadline);
         tokio::pin!(probing);
         loop {
             tokio::select! {
@@ -1813,6 +1864,7 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
         dest: std::sync::RwLock::new(Arc::new(dest)),
         redirected: AtomicBool::new(redirected),
         start: target.clone(),
+        routes,
         total,
         etag: pr.etag.clone(),
         probe_deadline,
@@ -1936,7 +1988,7 @@ pub(crate) async fn run(spec: Spec, cmds: &mut mpsc::UnboundedReceiver<Command>,
                                 co.abort_all().await;
                                 co.reset_links();
                                 let main = co.links[co.default].state.clone();
-                                let again = tokio::time::timeout(probe_deadline, probe(&target, &main.link, &main.pool, &main.policy, spec.http)).await;
+                                let again = tokio::time::timeout(probe_deadline, probe(&target, &ctx.routes, &main.link, &main.pool, &main.policy, spec.http)).await;
                                 match again {
                                     Ok(Ok((p2, d2, r2))) => {
                                         if p2.total != pr.total || (pr.etag.is_some() && p2.etag != pr.etag) {

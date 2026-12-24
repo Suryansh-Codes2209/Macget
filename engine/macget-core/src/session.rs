@@ -19,11 +19,14 @@
 //! ```
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
 
-use crate::net::HttpMode;
+use crate::net::{HttpMode, Target};
+use crate::request::Origin;
+use crate::routes::Answers;
 pub use crate::net::{Proxy, ProxyKind, Route};
 pub use crate::request::{Credential, Headers};
 
@@ -50,7 +53,7 @@ pub struct Spec {
     pub headers: Headers,
     /// Basic: sent up front over https, and over http once the server asks.
     pub credential: Option<Credential>,
-    /// The proxy to go through, if any. `links` are then ignored.
+    /// The proxies to go through, if any. `links` are then ignored.
     pub route: Route,
     pub http: HttpMode,
     /// Most HTTP/2 connections per link.
@@ -276,6 +279,10 @@ pub struct Stats {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Probed(Probed),
+    /// A redirect led to a server the caller hasn't given a route for
+    /// ([`Route::per_origin`]). The session waits for [`Session::set_route`]
+    /// with this `origin` (`https://host:port`). Can come at any time.
+    RouteNeeded { origin: String },
     Progress(Progress),
     CapLearned { cap: usize, reason: CapReason },
     /// No bytes through 3 stall restarts. Followed by `Stopped`; retrying
@@ -299,6 +306,7 @@ impl Event {
 pub struct Session {
     commands: mpsc::UnboundedSender<Command>,
     events: mpsc::UnboundedReceiver<Event>,
+    answers: Arc<Answers>,
 }
 
 impl Session {
@@ -307,8 +315,10 @@ impl Session {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         let terminal_tx = ev_tx.clone();
+        let answers = Arc::<Answers>::default();
+        let shared = answers.clone();
         tokio::spawn(async move {
-            let run = tokio::spawn(async move { crate::engine::run(spec, &mut cmd_rx, &ev_tx).await });
+            let run = tokio::spawn(async move { crate::engine::run(spec, shared, &mut cmd_rx, &ev_tx).await });
             let last = match run.await {
                 Ok(ev) if ev.is_terminal() => ev,
                 Ok(ev) => internal(format!("session ended on a non-terminal event: {ev:?}")),
@@ -317,7 +327,7 @@ impl Session {
             };
             let _ = terminal_tx.send(last);
         });
-        Session { commands: cmd_tx, events: ev_rx }
+        Session { commands: cmd_tx, events: ev_rx, answers }
     }
 
     /// Sends `Command::Begin`. Ignored unless the session is waiting after `Probed`.
@@ -333,6 +343,15 @@ impl Session {
     /// Sends `Command::SetLinks`.
     pub fn set_links(&self, links: Vec<LinkRef>) {
         let _ = self.commands.send(Command::SetLinks(links));
+    }
+
+    /// Answers [`Event::RouteNeeded`]: the ways to reach `origin`, in the order
+    /// to try them. None at all: the caller doesn't know, and the session ends
+    /// as `Unsupported` rather than guess.
+    pub fn set_route(&self, origin: &str, proxies: Vec<Option<Proxy>>) {
+        if let Ok(t) = Target::parse(origin) {
+            self.answers.set(Origin::of(&t), proxies);
+        }
     }
 
     pub fn cancel(&self) {

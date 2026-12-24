@@ -16,6 +16,7 @@ final class RustEngineMessagesTests: XCTestCase {
         XCTAssertEqual(events, [
             .probed(.init(total: 1000, ranges: true, etag: "\"abc\"", lastModified: "Mon, 07 Dec 2026 00:00:00 GMT",
                           contentDisposition: "attachment; filename=\"f.bin\"", contentType: "application/octet-stream", protocol: "h2")),
+            .routeNeeded(origin: "https://cdn.example.com:443"),
             .progress(.init(bytes: 600, total: 1000,
                             pieces: [.init(id: 1, start: 0, end: 499, written: 500, active: false),
                                      .init(id: 2, start: 500, end: 999, written: 100, active: true)],
@@ -29,7 +30,7 @@ final class RustEngineMessagesTests: XCTestCase {
             .stopped(pieces: [.init(id: 1, start: 0, end: 999, written: 10, active: false)]),
             .failed(.init(kind: .validatorChanged, message: "the file changed", httpStatus: 200, pieces: [])),
         ])
-        XCTAssertEqual(events.map(\.isTerminal), [false, false, false, false, false, true, true, true])
+        XCTAssertEqual(events.map(\.isTerminal), [false, false, false, false, false, false, true, true, true])
     }
 
     func test_commandsEncodeAsInFixture() throws {
@@ -41,6 +42,8 @@ final class RustEngineMessagesTests: XCTestCase {
                                           .init(id: 2, start: 500, end: 999, written: 0)], etag: "\"abc\"")),
             .setConnections(8),
             .setLinks([.init(id: "en0", default: true), .init(id: "en7")]),
+            .setRoute(origin: "https://cdn.example.com:443", proxies: [.init(host: "proxy.local", port: 8080), .direct]),
+            .setRoute(origin: "https://cdn.example.com:443", proxies: []),
             .cancel,
         ]
         XCTAssertEqual(try commands.map { try object(JSONEncoder().encode($0)) }, try fixture("commands.jsonl").map(object))
@@ -57,9 +60,10 @@ final class RustEngineMessagesTests: XCTestCase {
         let expected = NSMutableDictionary(dictionary: lines[1])
         expected.removeObjects(forKeys: ["http", "stall_timeout_ms", "header_timeout_ms"])
         XCTAssertEqual(try object(JSONEncoder().encode(full)), expected)
-        let proxied = RustSpec(url: "https://example.com/f.bin", proxy: .init(host: "proxy.local", port: 8080), proxyPerOrigin: true)
+        let proxied = RustSpec(url: "https://example.com/f.bin", proxies: [.init(host: "proxy.local", port: 8080), .init(kind: .socks5, host: "proxy.local", port: 1080), .direct],
+                               proxyPerOrigin: true)
         XCTAssertEqual(try object(JSONEncoder().encode(proxied)), lines[2])
-        let socks = RustSpec(url: "https://example.com/f.bin", proxy: .init(kind: .socks5, host: "proxy.local", port: 1080))
+        let socks = RustSpec(url: "https://example.com/f.bin", proxies: [.init(kind: .socks5, host: "proxy.local", port: 1080)])
         XCTAssertEqual(try object(JSONEncoder().encode(socks)), lines[3])
     }
 

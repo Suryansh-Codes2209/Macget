@@ -17,6 +17,7 @@ pub enum WireCommand {
     Begin { partial_path: String, initial_cap: Option<usize>, resume: Option<Resume> },
     SetConnections(usize),
     SetLinks(Vec<LinkRef>),
+    SetRoute { origin: String, proxies: Vec<Option<Proxy>> },
     Cancel,
 }
 
@@ -52,6 +53,27 @@ fn links_from_json(v: &Value) -> Result<Vec<LinkRef>, String> {
     v.as_array().ok_or("`links` must be an array")?.iter().map(link).collect()
 }
 
+/// `[{kind: "direct"} | {kind?: "http"|"socks5", host, port}]`, in the order to
+/// try them. `None` is a direct connection.
+fn proxies_from_json(v: &Value) -> Result<Vec<Option<Proxy>>, String> {
+    let proxy = |v: &Value| {
+        let p = v.as_object().ok_or("a proxy must be an object")?;
+        let kind = match str_field(p, "kind")?.as_deref() {
+            Some("direct") => return Ok(None),
+            None | Some("http") => ProxyKind::Http,
+            Some("socks5") => ProxyKind::Socks5,
+            Some(k) => return Err(format!("unknown proxy kind {k}")),
+        };
+        let port = u64_field(p, "port")?.and_then(|n| u16::try_from(n).ok()).filter(|n| *n > 0);
+        Ok(Some(Proxy {
+            kind,
+            host: str_field(p, "host")?.filter(|h| !h.is_empty()).ok_or("proxy `host` is required")?,
+            port: port.ok_or("proxy `port` must be 1 to 65535")?,
+        }))
+    };
+    v.as_array().ok_or("`proxies` must be an array")?.iter().map(proxy).collect()
+}
+
 fn ms_field(o: &Map<String, Value>, k: &str) -> Result<Option<Duration>, String> {
     Ok(u64_field(o, k)?.map(Duration::from_millis))
 }
@@ -59,7 +81,7 @@ fn ms_field(o: &Map<String, Value>, k: &str) -> Result<Option<Duration>, String>
 /// The start spec:
 /// `{url, connections?, max_attempts?, user_agent?, headers?: [[name, value]],
 ///   credential?: {user, password}, links?: [{id, default?}],
-///   proxy?: {host, port, kind?: "http"|"socks5"}, proxy_per_origin?: bool, http?: "auto"|"1.1",
+///   proxies?: [{kind: "direct"} | {kind?: "http"|"socks5", host, port}], proxy_per_origin?: bool, http?: "auto"|"1.1",
 ///   stall_timeout_ms?, header_timeout_ms?, idle_timeout_ms?}`.
 pub fn spec_from_json(v: &Value) -> Result<Spec, String> {
     let o = v.as_object().ok_or("the spec must be an object")?;
@@ -95,19 +117,8 @@ pub fn spec_from_json(v: &Value) -> Result<Spec, String> {
     if let Some(l) = o.get("links").filter(|l| !l.is_null()) {
         s.links = links_from_json(l)?;
     }
-    if let Some(p) = o.get("proxy").filter(|p| !p.is_null()) {
-        let p = p.as_object().ok_or("`proxy` must be an object")?;
-        let port = u64_field(p, "port")?.and_then(|n| u16::try_from(n).ok()).filter(|n| *n > 0);
-        let kind = match str_field(p, "kind")?.as_deref() {
-            None | Some("http") => ProxyKind::Http,
-            Some("socks5") => ProxyKind::Socks5,
-            Some(k) => return Err(format!("unknown proxy kind {k}")),
-        };
-        s.route.proxy = Some(Proxy {
-            kind,
-            host: str_field(p, "host")?.filter(|h| !h.is_empty()).ok_or("`proxy.host` is required")?,
-            port: port.ok_or("`proxy.port` must be 1 to 65535")?,
-        });
+    if let Some(p) = o.get("proxies").filter(|p| !p.is_null()) {
+        s.route.proxies = proxies_from_json(p)?;
     }
     s.route.per_origin = bool_field(o, "proxy_per_origin")?;
     if let Some(h) = str_field(o, "http")? {
@@ -136,7 +147,8 @@ fn piece_from_json(v: &Value) -> Result<PieceState, String> {
 }
 
 /// `{type: "begin", partial_path, initial_cap?, resume?: {pieces, etag?, last_modified?}}`,
-/// `{type: "set_connections", n}`, `{type: "set_links", links: [{id, default?}]}` or `{type: "cancel"}`.
+/// `{type: "set_connections", n}`, `{type: "set_links", links: [{id, default?}]}`,
+/// `{type: "set_route", origin, proxies: [as in the spec]}` or `{type: "cancel"}`.
 pub fn command_from_json(v: &Value) -> Result<WireCommand, String> {
     let o = v.as_object().ok_or("a command must be an object")?;
     match str_field(o, "type")?.as_deref() {
@@ -161,6 +173,10 @@ pub fn command_from_json(v: &Value) -> Result<WireCommand, String> {
         }
         Some("set_connections") => Ok(WireCommand::SetConnections(u64_field(o, "n")?.ok_or("`n` is required")? as usize)),
         Some("set_links") => Ok(WireCommand::SetLinks(links_from_json(o.get("links").ok_or("`links` is required")?)?)),
+        Some("set_route") => Ok(WireCommand::SetRoute {
+            origin: str_field(o, "origin")?.ok_or("`origin` is required")?,
+            proxies: proxies_from_json(o.get("proxies").ok_or("`proxies` is required")?)?,
+        }),
         Some("cancel") => Ok(WireCommand::Cancel),
         Some(other) => Err(format!("unknown command {other:?}")),
         None => Err("`type` is required".into()),
@@ -205,6 +221,7 @@ pub fn event_to_json(e: &Event) -> Value {
             "type": "probed", "total": p.total, "ranges": p.ranges, "etag": p.etag, "last_modified": p.last_modified,
             "content_disposition": p.content_disposition, "content_type": p.content_type, "protocol": p.protocol,
         }),
+        Event::RouteNeeded { origin } => json!({"type": "route_needed", "origin": origin}),
         Event::Progress(p) => json!({
             "type": "progress", "bytes": p.bytes, "total": p.total, "pieces": pieces_json(&p.pieces), "workers": p.workers,
             "cap": p.cap, "limited_by": limited_by_name(p.limited_by), "protocol": p.protocol,

@@ -128,6 +128,7 @@ fn run_jsonl() -> anyhow::Result<()> {
                         Ok(macget_ffi::wire::WireCommand::Begin { partial_path, initial_cap, resume }) => session.begin(partial_path, initial_cap, resume),
                         Ok(macget_ffi::wire::WireCommand::SetConnections(n)) => session.set_connections(n),
                         Ok(macget_ffi::wire::WireCommand::SetLinks(l)) => session.set_links(l),
+                        Ok(macget_ffi::wire::WireCommand::SetRoute { origin, proxies }) => session.set_route(&origin, proxies),
                         Ok(macget_ffi::wire::WireCommand::Cancel) => session.cancel(),
                         Err(e) => eprintln!("ignored command: {e}"),
                     },

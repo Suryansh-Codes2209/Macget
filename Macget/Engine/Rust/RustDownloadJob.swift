@@ -46,6 +46,7 @@ struct RustEngineError: Error, LocalizedError {
 /// From then on this job only forwards to it.
 actor RustDownloadJob: HTTPDownloadJob {
     typealias StartSession = @Sendable (RustSpec) throws -> any RustSessionHandle
+    typealias ResolveProxy = @Sendable (URL) async -> ProxyRoute?
     typealias MakeFallback = @Sendable (Download) -> any HTTPDownloadJob
 
     private(set) var download: Download
@@ -54,7 +55,9 @@ actor RustDownloadJob: HTTPDownloadJob {
     private let maxAttempts: Int
     private let idleTimeout: TimeInterval
     private let autoSortByType: Bool
-    private let proxy: ProxyRoute
+    private let resolveProxy: ResolveProxy
+    /// This run's route to the download's own server has no proxy.
+    private var connectsDirectly = false
     private let linkProvider: (any LinkProvider)?
     private var bonding: BondingSettings
     private var bondingChanged = false
@@ -111,7 +114,7 @@ actor RustDownloadJob: HTTPDownloadJob {
         maxAttemptsPerChunk: Int = 5,
         idleTimeout: TimeInterval = 30,
         autoSortByType: Bool = false,
-        proxy: ProxyRoute = .direct(perAddress: false),
+        resolveProxy: @escaping ResolveProxy = { _ in .direct },
         linkProvider: (any LinkProvider)? = nil,
         bonding: BondingSettings = BondingSettings(),
         hostCapStore: HostCapStore = .shared,
@@ -126,7 +129,7 @@ actor RustDownloadJob: HTTPDownloadJob {
         self.maxAttempts = maxAttemptsPerChunk
         self.idleTimeout = idleTimeout
         self.autoSortByType = autoSortByType
-        self.proxy = proxy
+        self.resolveProxy = resolveProxy
         self.linkProvider = linkProvider
         self.bonding = bonding
         self.hostCapStore = hostCapStore
@@ -307,18 +310,11 @@ actor RustDownloadJob: HTTPDownloadJob {
             credential: credential.flatMap { c in c.user.map { .init(user: $0, password: c.password ?? "") } },
             idleTimeoutMs: Int(idleTimeout * 1000)
         )
-        switch proxy {
-        case .direct(perAddress: false): break
-        case .direct(perAddress: true): spec.proxyPerOrigin = true
-        case let .http(host, port, perAddress):
-            spec.proxy = .init(host: host, port: port)
-            if perAddress { spec.proxyPerOrigin = true }
-        case let .socks(host, port, perAddress):
-            spec.proxy = .init(kind: .socks5, host: host, port: port)
-            if perAddress { spec.proxyPerOrigin = true }
         // Connecting directly would go around the user's proxy.
-        case .other: throw Self.internalError("a proxy the engine can't use")
-        }
+        guard let route = await resolveProxy(download.url) else { throw Self.internalError("a proxy the engine can't use") }
+        connectsDirectly = route.hops == [.direct]
+        if !connectsDirectly { spec.proxies = route.hops.map(RustSpec.Proxy.init) }
+        if route.perAddress { spec.proxyPerOrigin = true }
         offeredLinks = await usableLinks()
         if !offeredLinks.isEmpty { spec.links = offeredLinks }
         return spec
@@ -329,7 +325,7 @@ actor RustDownloadJob: HTTPDownloadJob {
     /// The links the engine may combine: those that are up and that the user
     /// allows. None through a proxy, which an extra link would go around.
     private func usableLinks() async -> [RustLink] {
-        guard case .direct = proxy, let linkProvider, bonding.enabled else { return [] }
+        guard connectsDirectly, let linkProvider, bonding.enabled else { return [] }
         currentLinks = await linkProvider.usableLinks()
         for link in currentLinks { knownLinkNames[link.id] = (link.displayName, link.kind) }
         return BondingPolicy.activeLinks(currentLinks, settings: bonding, excluded: [])
@@ -373,6 +369,12 @@ actor RustDownloadJob: HTTPDownloadJob {
         case .probed(let probed):
             run.transport = probed.protocol
             await begin(probed)
+        case .routeNeeded(let origin):
+            // Not awaited: a slow proxy script mustn't hold up other events.
+            Task { [session, resolveProxy] in
+                let route = if let url = URL(string: origin) { await resolveProxy(url) } else { ProxyRoute?.none }
+                session?.send(.setRoute(origin: origin, proxies: route?.hops.map(RustSpec.Proxy.init) ?? []))
+            }
         case .progress(let progress):
             await apply(progress)
         case .capLearned(let cap, let reason):
